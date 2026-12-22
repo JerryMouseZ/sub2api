@@ -97,6 +97,7 @@ func (o *usageOutbox) writeLoop() {
 
 func (o *usageOutbox) close() error {
 	currentUsageOutbox.CompareAndSwap(o, nil)
+	currentWalletJournal.CompareAndSwap(o, nil)
 	w := &o.writer
 	w.mu.Lock()
 	if !w.closed {
@@ -105,6 +106,9 @@ func (o *usageOutbox) close() error {
 	}
 	w.mu.Unlock()
 	<-w.stopped
+	if o.pg != nil {
+		return o.pg.Close()
+	}
 	return o.db.Close()
 }
 
@@ -119,6 +123,26 @@ func (o *usageOutbox) commitWrites(batch []*outboxWrite) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), outboxWriteTimeout)
 	defer cancel()
+	var err error
+	if o.pg != nil {
+		err = o.commitPostgres(ctx, batch)
+	} else {
+		err = o.commitSQLite(ctx, batch)
+	}
+	if err != nil {
+		return err
+	}
+	o.writer.transactions.Add(1)
+	o.writer.operations.Add(uint64(len(batch)))
+	for cur := o.writer.largest.Load(); uint64(len(batch)) > cur; cur = o.writer.largest.Load() {
+		if o.writer.largest.CompareAndSwap(cur, uint64(len(batch))) {
+			break
+		}
+	}
+	return nil
+}
+
+func (o *usageOutbox) commitSQLite(ctx context.Context, batch []*outboxWrite) error {
 	tx, err := o.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -190,13 +214,6 @@ func (o *usageOutbox) commitWrites(batch []*outboxWrite) error {
 	o.staged.Add(uint64(added))
 	o.pending.Add(added - removed - blocked)
 	o.blocked.Add(blocked)
-	o.writer.transactions.Add(1)
-	o.writer.operations.Add(uint64(len(batch)))
-	for cur := o.writer.largest.Load(); uint64(len(batch)) > cur; cur = o.writer.largest.Load() {
-		if o.writer.largest.CompareAndSwap(cur, uint64(len(batch))) {
-			break
-		}
-	}
 	return nil
 }
 

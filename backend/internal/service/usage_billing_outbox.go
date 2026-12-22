@@ -18,11 +18,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// PostgreSQL remains the monetary authority. This outbox covers the interval
-// between observing a priced personal request and committing its atomic
-// receipt. It is deliberately independent of the (possibly exhausted) PG pool.
-// Entries never contain the request body, authorization material or relations.
+// The primary journal is in PostgreSQL. Only a failed durable intake falls
+// back to the independent SQLite file. Entries contain no request bodies,
+// authentication material or relation objects.
 type usageOutbox struct {
+	pg                                            WalletJournal
+	fallbacks                                     atomic.Uint64
 	writer                                        outboxWriter
 	db                                            *sql.DB
 	staged, recovered, storageErrors, retryErrors atomic.Uint64
@@ -46,6 +47,7 @@ const (
 var currentUsageOutbox atomic.Pointer[usageOutbox]
 
 type UsageOutboxStats struct {
+	Fallbacks         uint64 `json:"fallbacks"`
 	WriteTransactions uint64 `json:"write_transactions"`
 	WriteOperations   uint64 `json:"write_operations"`
 	MaxBatchSize      uint64 `json:"max_batch_size"`
@@ -63,7 +65,8 @@ func (o *usageOutbox) stats() UsageOutboxStats {
 		return UsageOutboxStats{}
 	}
 	return UsageOutboxStats{
-		Enabled: true, Pending: o.pending.Load(), Blocked: o.blocked.Load(), Staged: o.staged.Load(),
+		Fallbacks: o.fallbacks.Load(),
+		Enabled:   true, Pending: o.pending.Load(), Blocked: o.blocked.Load(), Staged: o.staged.Load(),
 		Recovered: o.recovered.Load(), StorageErrors: o.storageErrors.Load(), RetryErrors: o.retryErrors.Load(),
 		WriteTransactions: o.writer.transactions.Load(), WriteOperations: o.writer.operations.Load(), MaxBatchSize: o.writer.largest.Load(),
 	}
@@ -132,7 +135,13 @@ CREATE INDEX IF NOT EXISTS usage_outbox_due ON usage_outbox(due_ms,id) WHERE sta
 
 func (o *usageOutbox) refresh(ctx context.Context) error {
 	var pending, blocked int64
-	if err := o.db.QueryRowContext(ctx, "SELECT count(*) FILTER (WHERE state IN (0,1)), count(*) FILTER (WHERE state=2) FROM usage_outbox").Scan(&pending, &blocked); err != nil {
+	var err error
+	if o.pg != nil {
+		pending, blocked, err = o.pg.WalletBacklog(ctx)
+	} else {
+		err = o.db.QueryRowContext(ctx, "SELECT count(*) FILTER (WHERE state IN (0,1)), count(*) FILTER (WHERE state=2) FROM usage_outbox").Scan(&pending, &blocked)
+	}
+	if err != nil {
 		return err
 	}
 	o.pending.Store(pending)
@@ -210,7 +219,11 @@ func (o *usageOutbox) stage(parent context.Context, c *UsageBillingCommand, u *U
 
 func (o *usageOutbox) storageError(err error) {
 	if n := o.storageErrors.Add(1); n == 1 || n%100 == 0 {
-		logger.LegacyPrintf("usage_billing.outbox", "durable storage unavailable (errors=%d, type=%T)", n, err)
+		source := "sqlite"
+		if o.pg != nil {
+			source = "postgres"
+		}
+		logger.LegacyPrintf("usage_billing.outbox", "durable storage unavailable (errors=%d, type=%T, store=%s)", n, err, source)
 	}
 }
 
@@ -264,41 +277,65 @@ func (o *usageOutbox) claimBatch(ctx context.Context, tickets []outboxTicket) ([
 	return claimed, nil
 }
 
-// ApplyUsage runs on the normal direct-settlement path. A failed receipt
-// lookup leaves the exact priced event pending. Errors remain visible even
-// when the outbox accepted them; no second upstream call is made.
+// A validated ordinary quote is journaled BEFORE entering the settlement
+// transaction. Once a durable owner exists we never create a second journal
+// for a payment failure. A lost intake COMMIT can leave two recovery tickets;
+// the primary request key and fingerprint remain authoritative in both cases.
 func (r *upstreamUsageBillingLanes) ApplyUsage(ctx context.Context, cmd *UsageBillingCommand, u *UsageLog) (*UsageBillingRecovery, error) {
-	o := r.outbox
-	if o == nil || !ordinaryWalletUsage(cmd, u) {
+	if !ordinaryWalletUsage(cmd, u) || (r.primary == nil && r.outbox == nil) {
 		return r.UsageSettlementRepository.ApplyUsage(ctx, cmd, u)
 	}
-	id, err := o.stage(ctx, cmd, u)
-	if err != nil {
-		if errors.Is(err, ErrUsageBillingRequestConflict) || errors.Is(err, ErrUsageBillingOutcomeUnknown) {
+	var storageErr error
+	if pg := r.primary; pg != nil {
+		id, err := pg.stage(ctx, cmd, u)
+		if err == nil {
+			return settleJournalTicket(ctx, pg.pg, pg, id, cmd, u)
+		}
+		if isTicketConflict(err) {
 			return nil, AtBillingStage(BillingStageOutbox, err)
 		}
-		// Never discard a priced request solely because local storage is full.
-		// The live PostgreSQL transaction is still safe and idempotent.
-		o.storageError(err)
-		recovered, applyErr := r.UsageSettlementRepository.ApplyUsage(ctx, cmd, u)
-		if applyErr != nil {
-			return nil, errors.Join(applyErr, AtBillingStage(BillingStageOutbox, err))
-		}
-		return recovered, nil
+		pg.storageError(err)
+		storageErr = err
 	}
-	rec, err := r.UsageSettlementRepository.ApplyUsage(ctx, cmd, u)
-	if id > 0 {
-		switch {
-		case err == nil && rec != nil && rec.Settled:
-			o.update(id, outboxDone, 0)
-		case BillingReceiptConfirmed(err):
-			o.update(id, outboxCacheOnly, 0)
-		case errors.Is(err, ErrUsageBillingRequestConflict) || err == nil:
-			// An archived claim alone does not authorize a new debit.
-			o.update(id, outboxBlocked, 0)
-		default:
-			o.update(id, outboxPending, 2*time.Second)
+	if local := r.outbox; local != nil {
+		id, err := local.stage(ctx, cmd, u)
+		if err == nil {
+			if r.primary != nil {
+				r.primary.fallbacks.Add(1)
+			}
+			return settleJournalTicket(ctx, r.UsageSettlementRepository, local, id, cmd, u)
 		}
+		if isTicketConflict(err) {
+			return nil, AtBillingStage(BillingStageOutbox, err)
+		}
+		local.storageError(err)
+		storageErr = errors.Join(storageErr, err)
+	}
+	// Even if all journals failed, try the original atomic transaction.
+	// A double failure remains visible; never manufacture a successful receipt.
+	rec, err := r.UsageSettlementRepository.ApplyUsage(ctx, cmd, u)
+	if err != nil {
+		return nil, errors.Join(err, AtBillingStage(BillingStageOutbox, storageErr))
+	}
+	return rec, nil
+}
+
+func isTicketConflict(err error) bool {
+	return errors.Is(err, ErrUsageBillingRequestConflict) || errors.Is(err, ErrUsageBillingOutcomeUnknown)
+}
+
+func settleJournalTicket(ctx context.Context, repo UsageSettlementRepository, o *usageOutbox, id int64, cmd *UsageBillingCommand, u *UsageLog) (*UsageBillingRecovery, error) {
+	rec, err := repo.ApplyUsage(ctx, cmd, u)
+	switch {
+	case err == nil && rec != nil && rec.Settled:
+		o.update(id, outboxDone, 0)
+	case BillingReceiptConfirmed(err):
+		o.update(id, outboxCacheOnly, 0)
+	case errors.Is(err, ErrUsageBillingRequestConflict) || err == nil:
+		// An archived claim alone does not authorize a new debit.
+		o.update(id, outboxBlocked, 0)
+	default:
+		o.update(id, outboxPending, 2*time.Second)
 	}
 	return rec, err
 }
@@ -399,11 +436,15 @@ func (o *usageOutbox) recoverBatch(ctx context.Context, repo UsageSettlementRepo
 }
 
 func (p *UsageRecordWorkerPool) startUsageOutbox(ctx context.Context, r *upstreamUsageBillingLanes, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {
-	o := r.outbox
+	p.primary, p.outbox = r.primary, r.outbox
+	p.startJournalRecovery(ctx, r.primary, r.UsageSettlementRepository, cache, auth)
+	p.startJournalRecovery(ctx, r.outbox, r.UsageSettlementRepository, cache, auth)
+}
+
+func (p *UsageRecordWorkerPool) startJournalRecovery(ctx context.Context, o *usageOutbox, repo UsageSettlementRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {
 	if o == nil {
 		return
 	}
-	p.outbox = o
 	p.lifecycleWg.Add(1)
 	go func() {
 		defer p.lifecycleWg.Done()
@@ -412,7 +453,11 @@ func (p *UsageRecordWorkerPool) startUsageOutbox(ctx context.Context, r *upstrea
 		cycles := 0
 		for {
 			cycle, stop := context.WithTimeout(ctx, 5*time.Second)
-			o.recoverBatch(cycle, r.UsageSettlementRepository, cache, auth)
+			if o.pg != nil {
+				o.recoverPostgres(cycle, cache, auth)
+			} else {
+				o.recoverBatch(cycle, repo, cache, auth)
+			}
 			// Reconcile local counters after a handover between processes.
 			cycles++
 			if cycles%60 == 0 && cycle.Err() == nil {
@@ -435,14 +480,31 @@ func (p *UsageRecordWorkerPool) startUsageOutbox(ctx context.Context, r *upstrea
 func ProvideConfiguredUsageBillingRepository(lanes *UsageBillingLaneCombiner, cfg *config.Config) (UsageBillingRepository, error) {
 	repo := ProvideUsageBillingRepository(lanes)
 	r, ok := repo.(*upstreamUsageBillingLanes)
-	if !ok || cfg == nil || !cfg.Billing.UsageOutboxEnabled {
+	if !ok || cfg == nil {
 		return repo, nil
 	}
-	o, err := openUsageOutbox(cfg.Billing.UsageOutboxDirectory, cfg.Database)
-	if err != nil {
-		return nil, fmt.Errorf("open billing usage outbox: %w", err)
+	provider, ok := lanes.repo.(WalletJournalProvider)
+	if !ok {
+		return nil, errors.New("PostgreSQL wallet journal unavailable")
 	}
-	r.outbox = o
-	currentUsageOutbox.Store(o)
+	store, err := provider.OpenWalletJournal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	primary, err := openWalletJournal(store)
+	if err != nil {
+		return nil, err
+	}
+	r.primary = primary
+	if cfg.Billing.UsageOutboxEnabled {
+		local, err := openUsageOutbox(cfg.Billing.UsageOutboxDirectory, cfg.Database)
+		if err != nil {
+			_ = primary.close()
+			return nil, fmt.Errorf("open billing fallback outbox: %w", err)
+		}
+		r.outbox = local
+		currentUsageOutbox.Store(local)
+	}
+	currentWalletJournal.Store(primary)
 	return repo, nil
 }

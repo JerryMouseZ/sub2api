@@ -1416,7 +1416,10 @@ pricing:
 # 计费配置
 # =============================================================================
 billing:
-  # Persist priced personal token charges before PostgreSQL admission.
+  # PostgreSQL first. Additional pool per process for durable intake and
+  # ordinary wallet settlement (0 shares the main pool, maximum 256).
+  usage_journal_connections: 16
+  # SQLite is used for failed durable intake and recovery of old local tickets.
   # Use a persistent local directory private to this deployment. Do not
   # copy it between environments. Empty uses DATA_DIR/billing-outbox.
   usage_outbox_enabled: true

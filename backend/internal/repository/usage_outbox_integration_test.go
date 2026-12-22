@@ -12,8 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Force a crash-equivalent boundary between the local journal and the primary
-// transaction. A new worker sees only the on-disk event and the migrated DB.
+// Force a crash-equivalent boundary between the PostgreSQL journal and the monetary
+// transaction. A new worker sees only the committed event and the migrated DB.
 func TestUsageOutboxPostgresRestartAndDuplicate(t *testing.T) {
 	for _, merge := range []bool{false, true} {
 		label := "direct"
@@ -44,7 +44,8 @@ func TestUsageOutboxPostgresRestartAndDuplicate(t *testing.T) {
 			cancel()
 			_, err := repo.ApplyUsage(canceled, &cmd, &usage)
 			require.ErrorIs(t, err, context.Canceled)
-			require.EqualValues(t, 1, service.UsageBillingFailureStats().Outbox.Pending)
+			require.EqualValues(t, 1, service.UsageBillingFailureStats().PostgresJournal.Pending)
+			require.Zero(t, service.UsageBillingFailureStats().Outbox.Staged)
 			stop()
 			var before string
 			require.NoError(t, db.QueryRowContext(ctx, "SELECT balance::text FROM users WHERE id=$1", cmd.UserID).Scan(&before))
@@ -53,9 +54,9 @@ func TestUsageOutboxPostgresRestartAndDuplicate(t *testing.T) {
 			repo, _ = start(&usageBillingRepository{db: db})
 			require.Eventually(t, func() bool {
 				var ok bool
-				return db.QueryRowContext(ctx, "SELECT balance=99 AND NOT EXISTS(SELECT FROM billing_balance_settlements WHERE user_id=$1) FROM users WHERE id=$1", cmd.UserID).Scan(&ok) == nil && ok && service.UsageBillingFailureStats().Outbox.Pending == 0
+				return db.QueryRowContext(ctx, "SELECT balance=99 AND NOT EXISTS(SELECT FROM billing_balance_settlements WHERE user_id=$1) FROM users WHERE id=$1", cmd.UserID).Scan(&ok) == nil && ok && service.UsageBillingFailureStats().PostgresJournal.Pending == 0
 			}, 15*time.Second, 75*time.Millisecond)
-			require.EqualValues(t, 1, service.UsageBillingFailureStats().Outbox.Recovered)
+			require.EqualValues(t, 1, service.UsageBillingFailureStats().PostgresJournal.Recovered)
 			replay, err := repo.ApplyUsage(ctx, &cmd, &usage)
 			require.NoError(t, err)
 			require.True(t, replay.Settled)
@@ -105,7 +106,8 @@ func TestUsageOutboxTransactionRollbackAndRecovery(t *testing.T) {
    AND NOT EXISTS (SELECT FROM usage_logs WHERE request_id=$1)
    AND (SELECT quota_used=0 FROM api_keys WHERE id=$3) FROM users WHERE id=$2`, c.RequestID, c.UserID, c.APIKeyID).Scan(&clean))
 	require.True(t, clean)
-	require.EqualValues(t, 1, service.UsageBillingFailureStats().Outbox.Pending)
+	require.EqualValues(t, 1, service.UsageBillingFailureStats().PostgresJournal.Pending)
+	require.Zero(t, service.UsageBillingFailureStats().Outbox.Staged)
 	_, err = db.ExecContext(ctx, "DROP TRIGGER fail_outbox ON usage_logs")
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
@@ -114,6 +116,6 @@ func TestUsageOutboxTransactionRollbackAndRecovery(t *testing.T) {
    AND (SELECT count(*) FROM usage_logs WHERE request_id=$1)=1
    AND (SELECT count(*) FROM usage_billing_quotes WHERE request_id=$1 AND wallet_debit=1)=1
    AND (SELECT quota_used=1 FROM api_keys WHERE id=$3) FROM users WHERE id=$2`, c.RequestID, c.UserID, c.APIKeyID).Scan(&settled)
-		return err == nil && settled && service.UsageBillingFailureStats().Outbox.Pending == 0
+		return err == nil && settled && service.UsageBillingFailureStats().PostgresJournal.Pending == 0
 	}, 15*time.Second, 75*time.Millisecond)
 }

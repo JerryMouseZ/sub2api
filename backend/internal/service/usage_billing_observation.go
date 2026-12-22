@@ -174,6 +174,7 @@ func ObserveBillingTransaction(started time.Time, err error) func() {
 }
 
 type BillingFailureStats struct {
+	PostgresJournal  UsageOutboxStats  `json:"postgres_journal"`
 	RouteReads       AdmissionStats    `json:"routing_reads"`
 	ChatStreams      ChatDeliveryStats `json:"chat_streams"`
 	Outbox           UsageOutboxStats  `json:"outbox"`
@@ -187,6 +188,7 @@ type BillingFailureStats struct {
 
 func UsageBillingFailureStats() BillingFailureStats {
 	stats := BillingFailureStats{
+		PostgresJournal: currentWalletJournal.Load().stats(),
 		RouteReads:      routeReadTimings.snapshot(),
 		ChatStreams:     chatDeliverySnapshot(),
 		Outbox:          currentUsageOutbox.Load().stats(),

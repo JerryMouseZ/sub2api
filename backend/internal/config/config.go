@@ -1037,8 +1037,9 @@ func normalizeProxyProbeURLs(targets []ProbeURLConfig) ([]ProbeURLConfig, error)
 }
 
 type BillingConfig struct {
-	// A local write-ahead outbox persists ordinary balance usage before the
-	// database admission gate. Give each deployment its own persistent volume.
+	// PostgreSQL journals ordinary wallet usage before settlement. Zero shares
+	// the application pool. The optional local outbox covers intake failures.
+	UsageJournalConnections       int                  `mapstructure:"usage_journal_connections"`
 	UsageOutboxEnabled            bool                 `mapstructure:"usage_outbox_enabled"`
 	UsageOutboxDirectory          string               `mapstructure:"usage_outbox_directory"`
 	BalanceMergeSettlementEnabled bool                 `mapstructure:"balance_merge_settlement_enabled"`
@@ -2716,6 +2717,7 @@ func setDefaults() {
 	viper.SetDefault("billing.balance_merge_settlement_user_ids", []int64{})
 	viper.SetDefault("billing.user_platform_quota_cache_ttl_seconds", 86400)
 	viper.SetDefault("billing.user_platform_quota_sentinel_ttl_seconds", 3600)
+	viper.SetDefault("billing.usage_journal_connections", 16)
 	viper.SetDefault("billing.usage_outbox_enabled", true)
 	viper.SetDefault("billing.usage_outbox_directory", "")
 	viper.SetDefault("billing.inflight_reservation.enabled", true)
@@ -3794,6 +3796,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Billing.MinimumBalanceReserve < 0 {
 		return fmt.Errorf("billing.minimum_balance_reserve must be non-negative")
+	}
+	if n := c.Billing.UsageJournalConnections; n < 0 || n > 256 {
+		return fmt.Errorf("billing.usage_journal_connections must be between 0 and 256")
 	}
 	for _, id := range c.Billing.BalanceMergeSettlementUserIDs {
 		if id <= 0 {

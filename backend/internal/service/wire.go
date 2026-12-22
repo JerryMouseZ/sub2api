@@ -1245,7 +1245,8 @@ func ProvideUsageBillingRepository(lanes *UsageBillingLaneCombiner) UsageBilling
 }
 
 type upstreamUsageBillingLanes struct {
-	outbox *usageOutbox
+	primary *usageOutbox
+	outbox  *usageOutbox
 	*durableUsageBillingLanes
 	UsageSettlementRepository
 }

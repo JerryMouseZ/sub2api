@@ -21,6 +21,9 @@ func (r *usageBillingRepository) EnableBalanceMerge(scope service.BalanceMergeSc
 }
 
 func (r *usageBillingRepository) balanceMergeEnabled(id int64) bool {
+	if r.mergeOwner != nil {
+		r = r.mergeOwner
+	}
 	scope := r.mergeScope.Load()
 	return scope != nil && scope.Includes(id)
 }

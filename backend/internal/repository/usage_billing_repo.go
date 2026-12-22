@@ -16,6 +16,7 @@ import (
 )
 
 type usageBillingRepository struct {
+	mergeOwner   *usageBillingRepository // share the live merge policy across SQL pools
 	db           *sql.DB
 	mergeScope   atomic.Pointer[service.BalanceMergeScope] // hot-reloaded by the settlement consumer
 	admission    billingAdmission

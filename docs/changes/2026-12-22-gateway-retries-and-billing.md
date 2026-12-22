@@ -1,6 +1,6 @@
 # 网关 429 重试、计费诊断和大请求处理
 
-本分支已合入 2.31.0，新增第 441 号余额预测索引迁移。旧版本升级仍需执行 2.31.0 自带的迁移。
+本分支已合入 2.31.0，新增第 441 号余额预测索引迁移和第 442 号普通钱包计费队列迁移。旧版本升级仍需执行 2.31.0 自带的迁移。
 
 ## 设置 429 重试上限
 
@@ -25,23 +25,25 @@
 
 ## 普通钱包计费持久化
 
-网关算出价格并生成去重键后，在借用主库连接之前把个人余额的有价 token 结算事件写入本机 SQLite。已有资金租约、团队、订阅、代理计价、图片和视频等专门结算路径保持原样。没有完整用量或尚未生成报价的请求不能凭错误日志自动补扣。
+个人余额的有价 token 请求在生成报价和去重键后先写 PostgreSQL。SQLite 默认为故障兜底。已有资金租约、团队、订阅、代理计价、图片和视频的专用结算路径保持不变。
 
 ```yaml
 billing:
+  usage_journal_connections: 16
   usage_outbox_enabled: true
   usage_outbox_directory: ""
 ```
 
-- 默认开启。未指定目录时依次使用 `DATA_DIR/billing-outbox`、容器的 `/app/data/billing-outbox` 或当前工作目录下的 `data/billing-outbox`。首次启用前确认运行账号有权限，并提供独立的本地持久卷。进程启动时验证可打开队列。禁止多台机器通过网络文件系统共享 SQLite。
-- 使用 WAL 和 FULL 同步。每个主库地址、端口和库名对应独立文件。切换数据库、清理磁盘、缩容、改目录或停用前，先让原实例排空可恢复事件，核对隔离记录。禁止把旧库的队列文件复制到新环境。升级时保留该实例的数据卷。
-- 本地写入按到达顺序合并，首条开始等 5 毫秒，满 128 个操作立即提交。每批一个 WAL 事务，保持 FULL 同步。连续的完成回执按本地行 ID 批量删除，恢复任务批量领取和确认。旧回执不能删除同一请求号的新事件。写入成功以事务完成为准，关闭时先排空已接收操作。
-- 写入的快照保留原报价、已量化的金额、计费模型、用量、服务档位、请求与归属标识、原始观察时间。移除用户、密钥和上游账号对象，以及客户端 IP、User-Agent 和会话字段。未保存请求正文。
-- PostgreSQL 仍负责幂等、合并扣费、额度、凭据和用量这一组原子操作。正常提交后删除本地事件。已确认入账但回执丢失的事件仅重试缓存失效。其他失败按原去重键重试，既不重新定价也不请求模型。
-- 进程在写入快照后突然退出时，未完成的首笔任务最多保留约一分钟的正常处理宽限期，再由恢复任务接手。每秒取最多 32 条，恢复时短暂领取任务。失败采用有上限的指数退避。冲突、数据损坏、超过重试预算或超过 24 小时的事件停止自动重放，留作人工核销。
-- 运行期间本地写入失败会记录存储错误并尝试原 PostgreSQL 事务。本地存储和主库同时不可写、机器丢失未同步的数据卷、报价前进程退出时，不能保证自动恢复。请对存储错误和隔离记录告警。
-- `outbox.write_operations`、`write_transactions`、`max_batch_size` 分别统计成功提交的暂存和确认操作数、所用事务数、单批最多操作数。不含恢复领取事务。可用同一时间窗的操作增量除以事务增量估算实际合并程度，128 是上限。
-- 管理接口 `GET /api/v1/admin/ops/runtime/billing` 的 `outbox` 提供开关、待处理条数、隔离条数、累计暂存与恢复次数、存储与重试错误次数。待处理数会包含刚写入、尚未提交的正常请求。结合趋势和原有主库结算积压观察。其他累计值随进程重启重置。
+- 第 442 号迁移创建有 WAL 保护的短期队列表 `billing_wallet_journal`。启动时验证队列可用，支持 `migration_mode: validate` 的部署需先单独执行迁移。老版 `usage_billing_events` 的消费者有独立的租约与余额语义，继续处理原有工作。没有历史数据回填。
+- 默认在每个进程中额外开一个上限为 16 的 PostgreSQL 连接池，供新队列与普通钱包直接结算使用。配置 `usage_journal_connections: 0` 改为共享现有池。评估主库总连接预算时计入滚动升级期间两个进程的并存。合并开关及用户范围沿用现有动态设置。
+- PostgreSQL 队列每批最多 128 个写入或确认操作，首条等待最多约 5 毫秒收集同批请求。提交使用 `SET LOCAL synchronous_commit = on`。调用方取得持久化回执后发起结算，正常路径不向 SQLite 暂存或确认。余额合并仍通过原有的 `billing_balance_settlements` 和 `billing_balance_pending` 执行，每 250 毫秒最多处理 256 条，满批时继续处理。无需等待凑满。
+- 只有首次持久化遇到存储错误或超时才会尝试 SQLite。相同请求正在处理或指纹冲突均不会改走备用队列。若主库已持久化，后续结算或确认失败由主库恢复。两端都不能暂存时仍尝试原 PostgreSQL 原子事务；若也失败，返回错误并告警。此时、报价前退出或首次写入尚未完成时发生故障，不能保证自动恢复。
+- 快照保留原报价、量化金额、计费模型、用量、服务档位、请求与归属标识及原始观察时间。移除关联对象、客户端 IP、User-Agent 和会话字段，不保存请求正文。正常结算确认后清理对应行。若丢失提交回执，两端可能各有一份事件。通过同一请求号、API Key ID、指纹和数据库去重凭据防重扣。已确认结算的事件只恢复缓存失效操作，不重算价格、不重发上游请求。
+- 主库恢复按到期时间用 `FOR UPDATE SKIP LOCKED` 领取，单次上限 128 个事件，最多 4 个并行恢复任务。领取事务在结算前释放。领取租约为 30 秒，首写后留约一分钟处理宽限期，失败后指数退避。超过尝试次数或 24 小时以及冲突、损坏事件进入人工核对。高频单笔结算由原有用量工作池处理。
+- `usage_outbox_enabled` 只控制 SQLite 兜底及旧本地队列的恢复。默认保留，正常运行仍会检查未完成事件。投产时沿用原来的本地持久卷。未指定目录时使用 `DATA_DIR/billing-outbox`、容器的 `/app/data/billing-outbox` 或当前工作目录下的 `data/billing-outbox`。每个数据库目标有独立文件。禁止将 SQLite 放在多机共享的网络文件系统上或复制到别的数据库环境。
+- SQLite 保持 WAL 和 FULL 同步，按同样的 5 毫秒或 128 个操作合并事务。按行 ID 批量确认，延迟回执不能删除新事件。恢复任务每秒最多领取 32 条。主库可用时，这一恢复任务也会排空升级前遗留的 SQLite 事件。
+- `GET /api/v1/admin/ops/runtime/billing` 通过 `postgres_journal` 和 `outbox` 分别展示主库队列和 SQLite 兜底。比较同一进程的 `write_operations` 与 `write_transactions` 增量，配合 `max_batch_size` 看实际合并程度。主库的 `fallbacks` 计数表示实际转入本地队列的次数，不能折算成漏扣笔数。待处理数包含正在结算的请求，并在后台定期重新校准。应监控存储错误、积压趋势和隔离事件。
+- 回退或停用前，先停止向待退版本分配新请求，待已接收的请求、两端待处理事件和余额结算队列排空，并核对隔离记录。保留原数据库与本地卷。旧版本不消费第 442 号表，不能在仍有待恢复事件时直接停止所有新版本消费者。不要清空队列或按错误日志补扣。
 
 ## 排查计费问题
 
@@ -94,7 +96,7 @@ billing:
 可在 `backend` 目录用合成数据复核关键路径。
 
 ```sh
-go test -tags=unit ./internal/service ./internal/repository ./internal/handler ./internal/handler/admin ./internal/server/routes ./internal/pkg/apicompat -run 'Test(UsageOutbox|ChatWire|Gateway429|Admin429|GatewayVideoReadFailoverBoundary|GatewayRequest|GatewayRoute|BillingFailure|BillingCommit|VerifyUsageReceipt|Timezone|CanonicalChatText|CompatSeed|SamplingFastPath|UpstreamGzip|GzipUpstream)'
+go test -tags=unit ./internal/service ./internal/repository ./internal/handler ./internal/handler/admin ./internal/server/routes ./internal/pkg/apicompat -run 'Test(PostgresWallet|UsageOutbox|ChatWire|Gateway429|Admin429|GatewayVideoReadFailoverBoundary|GatewayRequest|GatewayRoute|BillingFailure|BillingCommit|VerifyUsageReceipt|Timezone|CanonicalChatText|CompatSeed|SamplingFastPath|UpstreamGzip|GzipUpstream)'
 go test -tags=unit ./internal/service ./internal/repository -run '^$' -bench 'Benchmark(UsageOutbox|TimezoneWire|ChatHotPath|ChatHistoryShapes|UpstreamGzipWire)' -benchmem
 ```
 
@@ -104,5 +106,5 @@ go test -tags=unit ./internal/service ./internal/repository -run '^$' -bench 'Be
 在隔离 PostgreSQL 和测试缓存上运行以下集成用例，确认迁移已完成，输出中没有意外跳过。不要把测试连接指向生产库。
 
 ```sh
-go test -tags=integration ./internal/repository -run '^Test(UsageOutbox|UsageBillingDelivery|UsageBillingAdmission|UsageBillingRecovery|StagedBillingBatch)'
+go test -tags=integration ./internal/repository -run '^Test(WalletJournal|UsageOutbox|UsageBillingDelivery|UsageBillingAdmission|UsageBillingRecovery|StagedBillingBatch)'
 ```
