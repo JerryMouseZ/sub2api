@@ -656,6 +656,7 @@ type OpenAIGatewayService struct {
 	openAITurnAdmissionCache            openAITurnAdmissionLocalCache
 	openaiWSRetryMetrics                openAIWSRetryMetrics
 	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
+	azureResponseHeaderFilter           *responseheaders.CompiledHeaderFilter
 	codexSnapshotThrottle               *accountWriteThrottle
 	codexSnapshotMu                     sync.Mutex
 	codexSnapshotClosed                 bool
@@ -776,6 +777,9 @@ func NewOpenAIGatewayService(
 		liveAttestation:       liveattestation.NewProvider(),
 		liveAttestationCipher: newLiveAttestationCipher(cfg),
 		responseHeaderFilter:  compileResponseHeaderFilter(cfg),
+
+		azureResponseHeaderFilter: compileOpenAIAzureResponseHeaderFilter(cfg),
+
 		codexSnapshotThrottle: newAccountWriteThrottle(openAICodexSnapshotPersistMinInterval),
 		openaiModelTransient:  newOpenAIAccountModelTransientState(openAIModelTransientDefaultMax),
 
