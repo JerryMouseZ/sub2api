@@ -163,7 +163,7 @@ func TestUsageOutboxPendingConflictAndCorruptOrStale(t *testing.T) {
 			case "bad_amount":
 				row.fingerprint = "changed"
 			}
-			o.recoverOne(t.Context(), row, outboxApply(func(context.Context, *UsageBillingCommand, *UsageLog) (*UsageBillingRecovery, error) {
+			change := o.replay(t.Context(), row, outboxApply(func(context.Context, *UsageBillingCommand, *UsageLog) (*UsageBillingRecovery, error) {
 				switch kind {
 				case "conflict":
 					return nil, ErrUsageBillingRequestConflict
@@ -174,6 +174,7 @@ func TestUsageOutboxPendingConflictAndCorruptOrStale(t *testing.T) {
 					return nil, nil
 				}
 			}), nil, nil)
+			o.finishReplays([]*outboxWrite{change})
 			require.Empty(t, dueNow(t, o))
 			require.Equal(t, int64(1), o.stats().Blocked)
 		})
@@ -256,10 +257,16 @@ func TestUsageOutboxTwoWorkersClaimOneReplay(t *testing.T) {
 	require.NoError(t, err)
 	second := testUsageOutbox(t, dir)
 	row := dueNow(t, first)[0]
-	require.True(t, first.claim(t.Context(), row))
-	require.False(t, second.claim(t.Context(), row))
+	claimed, err := first.claimBatch(t.Context(), []outboxTicket{row})
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	claimed, err = second.claimBatch(t.Context(), []outboxTicket{row})
+	require.NoError(t, err)
+	require.Empty(t, claimed)
 	// Simulate an interrupted claim and the expiration of its recovery lease.
-	require.True(t, second.claim(t.Context(), dueNow(t, second)[0]))
+	claimed, err = second.claimBatch(t.Context(), dueNow(t, second))
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
 	require.True(t, second.update(row.id, outboxDone, 0))
 	require.False(t, first.update(row.id, outboxDone, 0))
 	require.NoError(t, first.refresh(t.Context()))

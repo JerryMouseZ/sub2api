@@ -1,0 +1,233 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	outboxBatchLimit = 128
+	outboxBatchWait  = 5 * time.Millisecond
+)
+
+// Senders transfer immutable data, never pointers into the caller's usage log.
+// The reply channel is also the memory barrier for the per-ticket results.
+type outboxWrite struct {
+	insert  *outboxTicket
+	id      int64
+	state   int
+	due     int64
+	changed bool
+	err     error
+	done    chan struct{}
+}
+
+type outboxWriter struct {
+	mu                                sync.RWMutex
+	closed                            bool
+	in                                chan *outboxWrite
+	stopped                           chan struct{}
+	transactions, operations, largest atomic.Uint64
+}
+
+func (o *usageOutbox) startWriter() {
+	w := &o.writer
+	w.in = make(chan *outboxWrite)
+	w.stopped = make(chan struct{})
+	go o.writeLoop()
+}
+
+// No unbounded in-memory queue. Before handoff the caller can time out; after
+// handoff it waits for the transaction outcome even if the HTTP client left.
+func (o *usageOutbox) write(x *outboxWrite) error {
+	w := &o.writer
+	w.mu.RLock()
+	if w.closed {
+		w.mu.RUnlock()
+		return sql.ErrConnDone
+	}
+	x.done = make(chan struct{})
+	timer := time.NewTimer(outboxWriteTimeout)
+	select {
+	case w.in <- x:
+		w.mu.RUnlock()
+		timer.Stop()
+	case <-timer.C:
+		w.mu.RUnlock()
+		return context.DeadlineExceeded
+	}
+	<-x.done
+	return x.err
+}
+
+func (o *usageOutbox) writeLoop() {
+	w := &o.writer
+	defer close(w.stopped)
+	for first := range w.in {
+		batch := make([]*outboxWrite, 1, outboxBatchLimit)
+		batch[0] = first
+		timer := time.NewTimer(outboxBatchWait)
+	collect:
+		for len(batch) < outboxBatchLimit {
+			select {
+			case x, ok := <-w.in:
+				if !ok {
+					break collect
+				}
+				batch = append(batch, x)
+			case <-timer.C:
+				break collect
+			}
+		}
+		timer.Stop()
+		err := o.commitWrites(batch)
+		for _, x := range batch {
+			if err != nil {
+				x.id, x.changed, x.err = 0, false, err
+			}
+			close(x.done)
+		}
+	}
+}
+
+func (o *usageOutbox) close() error {
+	currentUsageOutbox.CompareAndSwap(o, nil)
+	w := &o.writer
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		close(w.in)
+	}
+	w.mu.Unlock()
+	<-w.stopped
+	return o.db.Close()
+}
+
+// SQL failures abort the entire transaction. A duplicate key is a logical
+// result for one caller, not a reason to lose the other requests' tickets.
+func (o *usageOutbox) commitWrites(batch []*outboxWrite) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if len(batch) > outboxBatchLimit {
+		return errors.New("invalid outbox batch size")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), outboxWriteTimeout)
+	defer cancel()
+	tx, err := o.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var insert *sql.Stmt
+	var added, removed, blocked int64
+	for i := 0; i < len(batch); {
+		x := batch[i]
+		switch {
+		case x.insert != nil:
+			if insert == nil {
+				insert, err = tx.PrepareContext(ctx, `INSERT INTO usage_outbox
+                (request_id,api_key_id,fingerprint,payload,created_ms,due_ms,state)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(request_id,api_key_id) DO NOTHING RETURNING id`)
+				if err != nil {
+					return err
+				}
+			}
+			t := x.insert
+			err = insert.QueryRowContext(ctx, t.request, t.apiKey, t.fingerprint, t.payload, t.created, x.due, t.state).Scan(&x.id)
+			if errors.Is(err, sql.ErrNoRows) {
+				var fp string
+				if err = tx.QueryRowContext(ctx, "SELECT fingerprint FROM usage_outbox WHERE request_id=? AND api_key_id=?", t.request, t.apiKey).Scan(&fp); err != nil {
+					return err
+				}
+				x.err = ErrUsageBillingOutcomeUnknown
+				if fp != t.fingerprint {
+					x.err = ErrUsageBillingRequestConflict
+				}
+			} else if err != nil {
+				return err
+			} else {
+				added++
+				x.changed = true
+			}
+			i++
+		case x.state == outboxDone:
+			// Preserve command order across a late ACK and a re-insertion.
+			end := i + 1
+			for end < len(batch) && batch[end].insert == nil && batch[end].state == outboxDone {
+				end++
+			}
+			n, err := deleteOutboxTickets(ctx, tx, batch[i:end])
+			if err != nil {
+				return err
+			}
+			removed += n
+			i = end
+		default:
+			res, err := tx.ExecContext(ctx, `UPDATE usage_outbox SET state=max(state,?),attempts=attempts+1,due_ms=? WHERE id=? AND state IN (0,1)`, x.state, x.due, x.id)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			x.changed = n == 1
+			if x.changed && x.state == outboxBlocked {
+				blocked++
+			}
+			i++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	o.staged.Add(uint64(added))
+	o.pending.Add(added - removed - blocked)
+	o.blocked.Add(blocked)
+	o.writer.transactions.Add(1)
+	o.writer.operations.Add(uint64(len(batch)))
+	for cur := o.writer.largest.Load(); uint64(len(batch)) > cur; cur = o.writer.largest.Load() {
+		if o.writer.largest.CompareAndSwap(cur, uint64(len(batch))) {
+			break
+		}
+	}
+	return nil
+}
+
+// DELETE ... RETURNING identifies exactly which tickets were removed. A late
+// or duplicate ACK cannot acknowledge a replacement row with the same key.
+func deleteOutboxTickets(ctx context.Context, tx *sql.Tx, batch []*outboxWrite) (int64, error) {
+	args := make([]any, len(batch))
+	first := make(map[int64]*outboxWrite, len(batch))
+	for i, x := range batch {
+		args[i] = x.id
+		if first[x.id] == nil {
+			first[x.id] = x
+		}
+	}
+	rows, err := tx.QueryContext(ctx, "DELETE FROM usage_outbox WHERE state IN (0,1) AND id IN (?"+strings.Repeat(",?", len(args)-1)+") RETURNING id", args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var n int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, err
+		}
+		x := first[id]
+		if x == nil {
+			return 0, errors.New("unknown usage outbox ticket")
+		}
+		x.changed = true
+		n++
+	}
+	return n, rows.Err()
+}

@@ -23,6 +23,7 @@ import (
 // receipt. It is deliberately independent of the (possibly exhausted) PG pool.
 // Entries never contain the request body, authorization material or relations.
 type usageOutbox struct {
+	writer                                        outboxWriter
 	db                                            *sql.DB
 	staged, recovered, storageErrors, retryErrors atomic.Uint64
 	pending, blocked                              atomic.Int64
@@ -45,20 +46,27 @@ const (
 var currentUsageOutbox atomic.Pointer[usageOutbox]
 
 type UsageOutboxStats struct {
-	Enabled       bool   `json:"enabled"`
-	Pending       int64  `json:"pending"`
-	Blocked       int64  `json:"blocked"`
-	Staged        uint64 `json:"staged"`
-	Recovered     uint64 `json:"recovered"`
-	StorageErrors uint64 `json:"storage_errors"`
-	RetryErrors   uint64 `json:"retry_errors"`
+	WriteTransactions uint64 `json:"write_transactions"`
+	WriteOperations   uint64 `json:"write_operations"`
+	MaxBatchSize      uint64 `json:"max_batch_size"`
+	Enabled           bool   `json:"enabled"`
+	Pending           int64  `json:"pending"`
+	Blocked           int64  `json:"blocked"`
+	Staged            uint64 `json:"staged"`
+	Recovered         uint64 `json:"recovered"`
+	StorageErrors     uint64 `json:"storage_errors"`
+	RetryErrors       uint64 `json:"retry_errors"`
 }
 
 func (o *usageOutbox) stats() UsageOutboxStats {
 	if o == nil {
 		return UsageOutboxStats{}
 	}
-	return UsageOutboxStats{Enabled: true, Pending: o.pending.Load(), Blocked: o.blocked.Load(), Staged: o.staged.Load(), Recovered: o.recovered.Load(), StorageErrors: o.storageErrors.Load(), RetryErrors: o.retryErrors.Load()}
+	return UsageOutboxStats{
+		Enabled: true, Pending: o.pending.Load(), Blocked: o.blocked.Load(), Staged: o.staged.Load(),
+		Recovered: o.recovered.Load(), StorageErrors: o.storageErrors.Load(), RetryErrors: o.retryErrors.Load(),
+		WriteTransactions: o.writer.transactions.Load(), WriteOperations: o.writer.operations.Load(), MaxBatchSize: o.writer.largest.Load(),
+	}
 }
 
 // Use a persistent local volume per deployment. Two processes may share it
@@ -101,6 +109,7 @@ func openUsageOutbox(dir string, target config.DatabaseConfig) (*usageOutbox, er
 		_ = db.Close()
 		return nil, err
 	}
+	o.startWriter()
 	return o, nil
 }
 
@@ -129,11 +138,6 @@ func (o *usageOutbox) refresh(ctx context.Context) error {
 	o.pending.Store(pending)
 	o.blocked.Store(blocked)
 	return nil
-}
-
-func (o *usageOutbox) close() error {
-	currentUsageOutbox.CompareAndSwap(o, nil)
-	return o.db.Close()
 }
 
 // Keep lease-backed payments, subscriptions, media and agents on their
@@ -193,36 +197,15 @@ func (o *usageOutbox) stage(parent context.Context, c *UsageBillingCommand, u *U
 	if err != nil {
 		return 0, err
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), outboxWriteTimeout)
-	defer cancel()
 	now := time.Now()
-	// A short initial grace lets the live path finish. A crash leaves the row
-	// due without relying on an in-memory queue or shutdown callback.
-	var id int64
-	err = o.db.QueryRowContext(ctx, `INSERT INTO usage_outbox(request_id,api_key_id,fingerprint,payload,created_ms,due_ms)
- VALUES(?,?,?,?,?,?) ON CONFLICT(request_id,api_key_id) DO NOTHING RETURNING id`,
-		c.RequestID, c.APIKeyID, c.RequestFingerprint, raw, now.UnixMilli(), now.Add(time.Minute).UnixMilli()).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		var fp string
-		err = o.db.QueryRowContext(ctx, "SELECT fingerprint FROM usage_outbox WHERE request_id=? AND api_key_id=?", c.RequestID, c.APIKeyID).Scan(&fp)
-		if err == nil && fp != c.RequestFingerprint {
-			return 0, ErrUsageBillingRequestConflict
-		}
-		if err == nil {
-			return 0, ErrUsageBillingOutcomeUnknown
-		}
-		// A matching concurrent delivery may just have finished. The financial
-		// repository will still check its authoritative deduplication receipt.
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, nil
-		}
+	x := &outboxWrite{
+		insert: &outboxTicket{request: c.RequestID, apiKey: c.APIKeyID, fingerprint: c.RequestFingerprint, payload: raw, created: now.UnixMilli()},
+		due:    now.Add(time.Minute).UnixMilli(),
 	}
-	if err != nil {
+	if err := o.write(x); err != nil {
 		return 0, err
 	}
-	o.staged.Add(1)
-	o.pending.Add(1)
-	return id, nil
+	return x.id, nil
 }
 
 func (o *usageOutbox) storageError(err error) {
@@ -231,56 +214,54 @@ func (o *usageOutbox) storageError(err error) {
 	}
 }
 
+func outboxTransition(id int64, state int, delay time.Duration) *outboxWrite {
+	return &outboxWrite{id: id, state: state, due: time.Now().Add(delay).UnixMilli()}
+}
+
 func (o *usageOutbox) update(id int64, state int, delay time.Duration) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), outboxWriteTimeout)
-	defer cancel()
-	var res sql.Result
-	var err error
-	if state == outboxDone {
-		res, err = o.db.ExecContext(ctx, "DELETE FROM usage_outbox WHERE id=? AND state IN (0,1)", id)
-	} else {
-		res, err = o.db.ExecContext(ctx, `UPDATE usage_outbox SET state=max(state,?),attempts=attempts+1,due_ms=? WHERE id=? AND state IN (0,1)`, state, time.Now().Add(delay).UnixMilli(), id)
-	}
-	if err != nil {
+	x := outboxTransition(id, state, delay)
+	if err := o.write(x); err != nil {
 		o.storageError(err)
 		return false
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		o.storageError(err)
-		return false
-	}
-	if n != 1 {
-		return false
-	}
-	if state == outboxDone || state == outboxBlocked {
-		o.pending.Add(-1)
-		if state == outboxBlocked {
-			o.blocked.Add(1)
-		}
-	}
-	return true
+	return x.changed
 }
 
 // Old and new workers may briefly overlap during a graceful reload. Claim
 // only due work; if the owner stops mid-batch a new process can resume it.
 // The PostgreSQL request key remains the final at-most-once authority.
-func (o *usageOutbox) claim(ctx context.Context, t outboxTicket) bool {
+func (o *usageOutbox) claimBatch(ctx context.Context, tickets []outboxTicket) ([]outboxTicket, error) {
+	if len(tickets) == 0 {
+		return nil, nil
+	}
+	tx, err := o.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, "UPDATE usage_outbox SET due_ms=? WHERE id=? AND state=? AND attempts=? AND due_ms<=?")
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now()
-	res, err := o.db.ExecContext(ctx, "UPDATE usage_outbox SET due_ms=? WHERE id=? AND state=? AND attempts=? AND due_ms<=?",
-		now.Add(30*time.Second).UnixMilli(), t.id, t.state, t.attempts, now.UnixMilli())
-	if err != nil {
-		if ctx.Err() == nil {
-			o.storageError(err)
+	claimed := make([]outboxTicket, 0, len(tickets))
+	for _, t := range tickets {
+		res, err := stmt.ExecContext(ctx, now.Add(30*time.Second).UnixMilli(), t.id, t.state, t.attempts, now.UnixMilli())
+		if err != nil {
+			return nil, err
 		}
-		return false
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 1 {
+			claimed = append(claimed, t)
+		}
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		o.storageError(err)
-		return false
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
-	return n == 1
+	return claimed, nil
 }
 
 // ApplyUsage runs on the normal direct-settlement path. A failed receipt
@@ -342,12 +323,11 @@ func (o *usageOutbox) due(ctx context.Context) ([]outboxTicket, error) {
 // Restore the exact original command through ApplyUsage: the primary
 // transaction checks both hot and archived claims and owns the wallet merge,
 // token quote, quota changes, and usage insert. No re-pricing on recovery.
-func (o *usageOutbox) recoverOne(ctx context.Context, t outboxTicket, repo UsageSettlementRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {
+func (o *usageOutbox) replay(ctx context.Context, t outboxTicket, repo UsageSettlementRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) *outboxWrite {
 	var e outboxEnvelope
 	if json.Unmarshal(t.payload, &e) != nil || !e.matches(t.request, t.apiKey, t.fingerprint) ||
 		t.attempts >= outboxMaxAttempts || time.Since(time.UnixMilli(t.created)) >= outboxMaxAge {
-		o.update(t.id, outboxBlocked, 0)
-		return
+		return outboxTransition(t.id, outboxBlocked, 0)
 	}
 	e.Usage.SLAExcluded = e.SLAExcluded
 	state := t.state
@@ -360,8 +340,7 @@ func (o *usageOutbox) recoverOne(ctx context.Context, t outboxTicket, repo Usage
 		case BillingReceiptConfirmed(err), err == nil && rec != nil && rec.Settled:
 			state = outboxCacheOnly
 		case errors.Is(err, ErrUsageBillingRequestConflict), err == nil:
-			o.update(t.id, outboxBlocked, 0)
-			return
+			return outboxTransition(t.id, outboxBlocked, 0)
 		default:
 			failure = err
 		}
@@ -375,11 +354,20 @@ func (o *usageOutbox) recoverOne(ctx context.Context, t outboxTicket, repo Usage
 	if failure != nil {
 		o.retryErrors.Add(1)
 		delay := time.Second << min(t.attempts, 8)
-		o.update(t.id, state, delay)
+		return outboxTransition(t.id, state, delay)
+	}
+	return outboxTransition(t.id, outboxDone, 0)
+}
+
+func (o *usageOutbox) finishReplays(changes []*outboxWrite) {
+	if err := o.commitWrites(changes); err != nil {
+		o.storageError(err)
 		return
 	}
-	if o.update(t.id, outboxDone, 0) {
-		o.recovered.Add(1)
+	for _, x := range changes {
+		if x.state == outboxDone && x.changed {
+			o.recovered.Add(1)
+		}
 	}
 }
 
@@ -391,14 +379,23 @@ func (o *usageOutbox) recoverBatch(ctx context.Context, repo UsageSettlementRepo
 		}
 		return
 	}
-	for _, t := range list {
-		if ctx.Err() != nil {
-			return
+	claimed, err := o.claimBatch(ctx, list)
+	if err != nil {
+		if ctx.Err() == nil {
+			o.storageError(err)
 		}
-		if o.claim(ctx, t) {
-			o.recoverOne(ctx, t, repo, cache, auth)
-		}
+		return
 	}
+	changes := make([]*outboxWrite, 0, len(claimed))
+	for _, t := range claimed {
+		if ctx.Err() != nil {
+			break
+		}
+		changes = append(changes, o.replay(ctx, t, repo, cache, auth))
+	}
+	// Release SQLite before PostgreSQL or Redis work, then commit all ACKs
+	// together. Unfinished tickets become eligible after the claim expires.
+	o.finishReplays(changes)
 }
 
 func (p *UsageRecordWorkerPool) startUsageOutbox(ctx context.Context, r *upstreamUsageBillingLanes, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {
