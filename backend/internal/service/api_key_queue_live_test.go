@@ -314,12 +314,16 @@ func (s *liveLoopStoreStub) MarkLiveCallClosed(context.Context, string, time.Dur
 }
 
 type liveLoopUpstreamStub struct {
-	calls    int
-	failures int
+	rateLimited bool
+	calls       int
+	failures    int
 }
 
 func (s *liveLoopUpstreamStub) Do(*http.Request, string, int64, int) (*http.Response, error) {
 	s.calls++
+	if s.rateLimited {
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	}
 	if s.calls <= s.failures {
 		return nil, errors.New("live sdp transport failure")
 	}

@@ -166,7 +166,8 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		joint = liveJointLease{}
 	}
 
-	for attempt := 0; attempt <= 3; attempt++ {
+	const maxLiveSwitches = 3
+	for attempt := 0; attempt <= maxLiveSwitches; attempt++ {
 		selection, _, selectErr := s.SelectAccountWithSchedulerForCapability(
 			ctx,
 			identity.GroupID,
@@ -327,7 +328,9 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			// stay owned by this creation until the SDP retries are exhausted.
 			s.releaseLiveLeaseAccount(account.ID, leaseID)
 			joint.accountID = 0
-			if !s.shouldFailoverLiveCreateError(account, createErr) {
+			var upstreamErr *UpstreamFailoverError
+			if attempt >= maxLiveSwitches || !s.shouldFailoverLiveCreateError(account, createErr) ||
+				(errors.As(createErr, &upstreamErr) && upstreamErr.IsGateway429(ctx) && !upstreamErr.AllowGatewayRetry(ctx)) {
 				releaseJoint()
 				return nil, createErr
 			}

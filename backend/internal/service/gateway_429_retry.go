@@ -48,6 +48,12 @@ func (s *SettingService) gateway429RetryCount(ctx context.Context) int {
 }
 
 type gateway429Key struct{}
+
+// All contexts derived from a WebSocket connection refer to this slot. Replace
+// the whole budget at a client turn boundary, never on a transport retry.
+type gateway429Window struct {
+	current atomic.Pointer[gateway429Budget]
+}
 type gateway429Budget struct {
 	settings *SettingService
 	used     atomic.Int32
@@ -61,21 +67,35 @@ func WithGateway429Budget(ctx context.Context, settings *SettingService) context
 	if ctx.Value(gateway429Key{}) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, gateway429Key{}, &gateway429Budget{settings: settings})
+	w := &gateway429Window{}
+	w.current.Store(&gateway429Budget{settings: settings})
+	return context.WithValue(ctx, gateway429Key{}, w)
 }
 
 func gateway429From(ctx context.Context) *gateway429Budget {
 	if ctx == nil {
 		return nil
 	}
-	b, _ := ctx.Value(gateway429Key{}).(*gateway429Budget)
-	return b
+	w, _ := ctx.Value(gateway429Key{}).(*gateway429Window)
+	if w == nil {
+		return nil
+	}
+	return w.current.Load()
 }
 
-// planGateway429Retry is called only after deciding that a replay is possible.
+// BeginGateway429Turn is only for a newly received WebSocket client request.
+// HTTP middleware, retries of the same frame and background jobs never call it.
+func BeginGateway429Turn(ctx context.Context) {
+	if b := gateway429From(ctx); b != nil {
+		w := ctx.Value(gateway429Key{}).(*gateway429Window)
+		w.current.Store(&gateway429Budget{settings: b.settings})
+	}
+}
+
+// Preview a possible retry without charging a slot or changing its scope.
 // The caller owns the single wait. Never add a local backoff on top of an
 // upstream delay, or shorten a provider's hint to fit a deadline.
-func planGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration, deadline time.Time) (time.Duration, bool) {
+func previewGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration, deadline time.Time) (time.Duration, bool) {
 	if status != http.StatusTooManyRequests {
 		return local, true
 	}
@@ -98,24 +118,55 @@ func planGateway429Retry(ctx context.Context, status int, headers http.Header, b
 	}
 	until, hasDeadline := ctx.Deadline()
 	if hint > openAIOAuth429MaxRetryDelay || (hasDeadline && time.Until(until) <= delay) || (!deadline.IsZero() && time.Until(deadline) <= delay) {
-		// A transport may not pass the headers to its caller on exhaustion.
-		b.stopped.Store(true)
 		return 0, false
 	}
+	return delay, true
+}
+
+// The transport may discover a policy rejection or a terminal result while
+// planning a retry. Re-check the limit only when it commits to the next send.
+func takeGateway429Retry(ctx context.Context, status int) bool {
+	if status != http.StatusTooManyRequests {
+		return true
+	}
+	b := gateway429From(ctx)
+	if b == nil {
+		return true
+	}
+	if ctx.Err() != nil || b.stopped.Load() {
+		return false
+	}
+	limit := int32(b.settings.gateway429RetryCount(ctx))
+	b.limit.Store(limit)
 	for {
 		used := b.used.Load()
 		if used >= limit || b.stopped.Load() || ctx.Err() != nil {
-			return 0, false
+			return false
 		}
 		if b.used.CompareAndSwap(used, used+1) {
-			return delay, true
+			return true
 		}
 	}
 }
 
+func planGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration, deadline time.Time) (time.Duration, bool) {
+	delay, ok := previewGateway429Retry(ctx, status, headers, body, local, deadline)
+	if !ok || !takeGateway429Retry(ctx, status) {
+		return 0, false
+	}
+	return delay, true
+}
+
 // AllowGateway429Retry handles a switch with no separate local timer.
 func AllowGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte) bool {
-	return waitGateway429Retry(ctx, status, headers, body, 0)
+	allowed := waitGateway429Retry(ctx, status, headers, body, 0)
+	if !allowed && status == http.StatusTooManyRequests {
+		// A rejected unscoped provider wait must not disappear in another layer.
+		if b := gateway429From(ctx); b != nil {
+			b.stopped.Store(true)
+		}
+	}
+	return allowed
 }
 
 func waitGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration) bool {
@@ -136,7 +187,13 @@ func (e *UpstreamFailoverError) GatewayRetryDelay(ctx context.Context, local tim
 	if sameAccount {
 		deadline = e.SameAccountRetryDeadline
 	}
-	return planGateway429Retry(ctx, e.StatusCode, e.ResponseHeaders, e.ResponseBody, local, deadline)
+	headers, body := e.ResponseHeaders, e.ResponseBody
+	if !sameAccount && e.Scope == GatewayFailureScopeAccount {
+		// Only an explicitly account-scoped hint is local to the failed route.
+		// Provider, request and unknown scopes retain the original floor.
+		headers, body = nil, nil
+	}
+	return planGateway429Retry(ctx, e.StatusCode, headers, body, local, deadline)
 }
 
 // GatewayRetryLogLimit reports the tighter of the provider and request limits
@@ -157,7 +214,13 @@ func (e *UpstreamFailoverError) GatewayRetryLogLimit(ctx context.Context, local 
 }
 
 func (e *UpstreamFailoverError) AllowGatewayRetry(ctx context.Context) bool {
-	return e != nil && AllowGateway429Retry(ctx, e.StatusCode, e.ResponseHeaders, e.ResponseBody)
+	if e == nil {
+		return false
+	}
+	if e.Scope == GatewayFailureScopeAccount {
+		return AllowGateway429Retry(ctx, e.StatusCode, nil, nil)
+	}
+	return AllowGateway429Retry(ctx, e.StatusCode, e.ResponseHeaders, e.ResponseBody)
 }
 
 // IsGateway429 distinguishes a provider 429 from unrelated transport failures.

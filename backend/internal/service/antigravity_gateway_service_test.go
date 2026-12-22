@@ -805,7 +805,7 @@ func TestAntigravityGatewayService_ForwardGemini_ClearsStickySessionOnGeminiRate
 	}`)
 	upstream := &httpUpstreamStub{resp: &http.Response{
 		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
+		Header:     http.Header{"X-Request-Id": {"rate-limit-id"}},
 		Body:       io.NopCloser(bytes.NewReader(respBody)),
 	}}
 	repo := &stubAntigravityAccountRepo{}
@@ -850,7 +850,11 @@ func TestAntigravityGatewayService_ForwardGemini_ClearsStickySessionOnGeminiRate
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
-	require.Equal(t, http.StatusServiceUnavailable, failoverErr.StatusCode)
+	// A live 429 carries a retry hint. Only a local pre-check without
+	// an upstream response should use the generic capacity status.
+	require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+	require.Equal(t, "rate-limit-id", failoverErr.ResponseHeaders.Get("X-Request-Id"))
+	require.JSONEq(t, string(respBody), string(failoverErr.ResponseBody))
 	require.Len(t, repo.modelRateLimitCalls, 2)
 	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
 	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)

@@ -310,6 +310,14 @@ func (s *FailoverState) HandleFailoverError(
 		return FailoverExhausted
 	}
 	retryDelay, allowed := failoverErr.GatewayRetryDelay(ctx, retryDelay, sameAccountRetry)
+	if !allowed && sameAccountRetry && !failoverErr.SameAccountRetryOnly() && s.SwitchCount < s.MaxSwitches && ctx.Err() == nil {
+		sameAccountRetry = false
+		retryDelay = 0
+		if platform == service.PlatformAntigravity {
+			retryDelay = time.Duration(s.SwitchCount) * time.Second
+		}
+		retryDelay, allowed = failoverErr.GatewayRetryDelay(ctx, retryDelay, false)
+	}
 	if !allowed {
 		return FailoverExhausted
 	}
@@ -337,7 +345,7 @@ func (s *FailoverState) HandleFailoverError(
 	}
 
 	// 同账号重试用尽，执行临时封禁
-	if failoverErr.RetryableOnSameAccount {
+	if failoverErr.RetryableOnSameAccount && gatewayService != nil {
 		gatewayService.TempUnscheduleRetryableError(ctx, accountID, failoverErr)
 	}
 
@@ -470,4 +478,22 @@ func wsSameAccountRetryAllowed(account *service.Account, failoverErr *service.Up
 		return false
 	}
 	return sameAccountRetryAllowed(failoverErr, retryCount, effectiveSameAccountRetryLimit(failoverErr, account))
+}
+
+// Check the existing transport, account and per-request limits before charging
+// a 429 switch. The provider policy may arm a follow-up flag, so publish its
+// next state only when the switch is actually admitted.
+func (h *OpenAIGatewayHandler) admit429Switch(ctx context.Context, account *service.Account, failure *service.UpstreamFailoverError, used, maxSwitches int, policy *service.OpenAIOAuth429FailoverState) bool {
+	if !failure.IsGateway429(ctx) {
+		return true
+	}
+	if used >= maxSwitches || ctx.Err() != nil || !failure.ShouldRetryNextAccount() || failure.SameAccountRetryOnly() {
+		return false
+	}
+	next := *policy
+	if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failure.StatusCode, used+1, &next) || !failure.AllowGatewayRetry(ctx) {
+		return false
+	}
+	*policy = next
+	return true
 }

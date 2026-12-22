@@ -178,12 +178,8 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 
 		// 返回账号切换信号，让上层切换账号重试
 		return &smartRetryResult{
-			action: smartRetryActionBreakWithResp,
-			switchError: &AntigravityAccountSwitchError{
-				OriginalAccountID: p.account.ID,
-				RateLimitedModel:  modelName,
-				IsStickySession:   p.isStickySession,
-			},
+			action:      smartRetryActionBreakWithResp,
+			switchError: antigravitySwitchForResponse(p, modelName, resp, respBody),
 		}
 	}
 
@@ -249,6 +245,13 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				}
 			}
 
+			source, sourceBody := resp, respBody
+			if lastRetryResp != nil {
+				source, sourceBody = lastRetryResp, lastRetryBody
+			}
+			if !takeGateway429Retry(p.ctx, source.StatusCode) {
+				return s.cooldownAndSwitchAntigravity429(p, source, sourceBody, true)
+			}
 			retryResp, retryErr := p.httpUpstream.Do(retryReq, p.proxyURL, p.account.ID, p.account.Concurrency)
 			s.rateLimitService.observeQualityResponse(retryReq.Context(), p.account, retryResp, retryErr)
 			if retryErr == nil && retryResp != nil && retryResp.StatusCode != http.StatusTooManyRequests && retryResp.StatusCode != http.StatusServiceUnavailable {
@@ -277,7 +280,7 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 				_ = retryResp.Body.Close()
 			}
-			floor, permitted := planGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{})
+			floor, permitted := previewGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{})
 			if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !permitted {
 				return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
 			}
@@ -302,9 +305,9 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 		if rateLimitDuration <= 0 {
 			rateLimitDuration = antigravityDefaultRateLimitDuration
 		}
-		retryBody := lastRetryBody
-		if retryBody == nil {
-			retryBody = respBody
+		retryBody := respBody
+		if lastRetryResp != nil {
+			resp, retryBody = lastRetryResp, lastRetryBody
 		}
 
 		// MODEL_CAPACITY_EXHAUSTED：模型容量不足，切换账号无意义
@@ -354,12 +357,8 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 
 		// 返回账号切换信号，让上层切换账号重试
 		return &smartRetryResult{
-			action: smartRetryActionBreakWithResp,
-			switchError: &AntigravityAccountSwitchError{
-				OriginalAccountID: p.account.ID,
-				RateLimitedModel:  modelName,
-				IsStickySession:   p.isStickySession,
-			},
+			action:      smartRetryActionBreakWithResp,
+			switchError: antigravitySwitchForResponse(p, modelName, resp, retryBody),
 		}
 	}
 
@@ -367,25 +366,23 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 	return &smartRetryResult{action: smartRetryActionContinue}
 }
 
+// Preserve the real HTTP result even without an explicit Retry-After. A
+// model cooldown or an exhausted quota is not proof of a capacity 503.
+func antigravitySwitchForResponse(p antigravityRetryLoopParams, model string, resp *http.Response, body []byte) *AntigravityAccountSwitchError {
+	e := &AntigravityAccountSwitchError{OriginalAccountID: p.account.ID, RateLimitedModel: model, IsStickySession: p.isStickySession}
+	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+		e.upstream429 = &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseHeaders: resp.Header.Clone(), ResponseBody: body, ForceCacheBilling: p.isStickySession}
+	}
+	return e
+}
+
 func (s *AntigravityGatewayService) cooldownAndSwitchAntigravity429(
 	p antigravityRetryLoopParams, resp *http.Response, respBody []byte, explicitRetryAfter bool,
 ) *smartRetryResult {
 	reason := "quota_exhausted"
-	switchErr := &AntigravityAccountSwitchError{
-		OriginalAccountID: p.account.ID,
-		RateLimitedModel:  p.requestedModel,
-		IsStickySession:   p.isStickySession,
-	}
+	switchErr := antigravitySwitchForResponse(p, p.requestedModel, resp, respBody)
 	if explicitRetryAfter {
 		reason = "retry_after"
-		// Keep the actual 429 so selection exhaustion never treats it as a
-		// capacity 503 and retries the single account before its deadline.
-		switchErr.upstream429 = &UpstreamFailoverError{
-			StatusCode:        resp.StatusCode,
-			ResponseBody:      respBody,
-			ResponseHeaders:   resp.Header.Clone(),
-			ForceCacheBilling: p.isStickySession,
-		}
 	}
 	logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d %s account=%d body=%s (cool down and switch account, skip same-account retries)",
 		p.prefix, resp.StatusCode, reason, p.account.ID, truncateForLog(respBody, 200))
@@ -478,6 +475,13 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 			break
 		}
 
+		source, sourceBody := resp, respBody
+		if lastRetryResp != nil {
+			source, sourceBody = lastRetryResp, lastRetryBody
+		}
+		if !takeGateway429Retry(p.ctx, source.StatusCode) {
+			return s.cooldownAndSwitchAntigravity429(p, source, sourceBody, true)
+		}
 		retryResp, retryErr := p.httpUpstream.Do(retryReq, p.proxyURL, p.account.ID, p.account.Concurrency)
 		s.rateLimitService.observeQualityResponse(retryReq.Context(), p.account, retryResp, retryErr)
 		if retryErr == nil && retryResp != nil && retryResp.StatusCode != http.StatusTooManyRequests && retryResp.StatusCode != http.StatusServiceUnavailable {
@@ -504,7 +508,7 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 		lastRetryResp = retryResp
 		lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 		_ = retryResp.Body.Close()
-		floor, permitted := planGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{})
+		floor, permitted := previewGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{})
 		if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !permitted {
 			return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
 		}
@@ -532,9 +536,9 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 
 	// 所有重试都失败，不设限流，直接返回 503
 	// Handler 层的单账号退避循环会做最终处理
-	retryBody := lastRetryBody
-	if retryBody == nil {
-		retryBody = respBody
+	retryBody := respBody
+	if lastRetryResp != nil {
+		resp, retryBody = lastRetryResp, lastRetryBody
 	}
 	logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d single_account_503_retry_exhausted attempts=%d total_waited=%v model=%s account=%d body=%s (return 503 directly)",
 		p.prefix, resp.StatusCode, antigravitySingleAccountSmartRetryMaxAttempts, totalWaited, modelName, p.account.ID, truncateForLog(retryBody, 200))
@@ -598,6 +602,8 @@ func (s *AntigravityGatewayService) antigravityRetryLoop(p antigravityRetryLoopP
 
 	var resp *http.Response
 	var usedBaseURL string
+	var retry429 *http.Response
+	var retry429Body []byte
 	logBody := p.settingService != nil && p.settingService.cfg != nil && p.settingService.cfg.Gateway.LogUpstreamErrorBody
 	maxBytes := 2048
 	if p.settingService != nil && p.settingService.cfg != nil && p.settingService.cfg.Gateway.LogUpstreamErrorBodyMaxBytes > 0 {
@@ -629,6 +635,13 @@ urlFallbackLoop:
 
 			if err := checkAPIKeyLongContextBeforeForward(p.ctx, p.c, nil, p.body, extractOpenAICodexTicketModel(p.body)); err != nil {
 				return nil, err
+			}
+			if retry429 != nil {
+				if !takeGateway429Retry(p.ctx, retry429.StatusCode) {
+					s.applyAntigravity429Cooldown(p, retry429, retry429Body)
+					return nil, antigravitySwitchForResponse(p, p.requestedModel, retry429, retry429Body)
+				}
+				retry429, retry429Body = nil, nil
 			}
 			resp, err = p.httpUpstream.Do(upstreamReq, p.proxyURL, p.account.ID, p.account.Concurrency)
 			s.rateLimitService.observeQualityResponse(upstreamReq.Context(), p.account, resp, err)
@@ -679,19 +692,13 @@ urlFallbackLoop:
 					}, nil)
 				}
 
-				// Reserve once, then combine the hint with the selected provider delay.
+				// Inspect the delay before policy and cooldown decisions. Charge only
+				// at the send site; a switch or a terminal response sends nothing here.
 				var permitted bool
-				p.retryFloor, permitted = planGateway429Retry(p.ctx, resp.StatusCode, resp.Header, respBody, 0, time.Time{})
+				p.retryFloor, permitted = previewGateway429Retry(p.ctx, resp.StatusCode, resp.Header, respBody, 0, time.Time{})
 				if !permitted {
 					s.applyAntigravity429Cooldown(p, resp, respBody)
-					return nil, &AntigravityAccountSwitchError{
-						OriginalAccountID: p.account.ID,
-						RateLimitedModel:  p.requestedModel,
-						IsStickySession:   p.isStickySession,
-						upstream429: &UpstreamFailoverError{
-							StatusCode: resp.StatusCode, ResponseHeaders: resp.Header.Clone(), ResponseBody: respBody,
-						},
-					}
+					return nil, antigravitySwitchForResponse(p, p.requestedModel, resp, respBody)
 				}
 
 				// ★ 统一入口：自定义错误码 + 临时不可调度
@@ -713,6 +720,9 @@ urlFallbackLoop:
 					smartResult := s.handleSmartRetry(p, resp, respBody, baseURL, urlIdx, availableURLs)
 					switch smartResult.action {
 					case smartRetryActionContinueURL:
+						if resp.StatusCode == http.StatusTooManyRequests {
+							retry429, retry429Body = resp, respBody
+						}
 						continue urlFallbackLoop
 					case smartRetryActionBreakWithResp:
 						if smartResult.err != nil {
@@ -750,6 +760,9 @@ urlFallbackLoop:
 							if until := time.Until(antigravity429RetryAt(resp.StatusCode, resp.Header, respBody)); until > minimumDelay {
 								minimumDelay = until
 							}
+						}
+						if resp.StatusCode == http.StatusTooManyRequests {
+							retry429, retry429Body = resp, respBody
 						}
 						if !sleepAntigravityBackoffWithContext(p.ctx, attempt, minimumDelay) {
 							logger.LegacyPrintf("service.antigravity_gateway", "%s status=context_canceled_during_backoff", p.prefix)

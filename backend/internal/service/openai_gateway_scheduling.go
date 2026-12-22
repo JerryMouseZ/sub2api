@@ -1555,20 +1555,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 
 	// ============ Layer 2: Load-aware selection ============
-	// Per-pass parent-health cache to avoid repeated DB calls when multiple shadow
-	// accounts share the same parent.
-	parentCacheL2 := make(map[int64]*Account)
-	parentLookupL2 := func(id int64) *Account {
-		if a, ok := parentCacheL2[id]; ok {
-			return a
-		}
-		if s.accountRepo == nil {
-			return nil
-		}
-		a, _ := readSchedulingAccount(ctx, s.accountRepo, id)
-		parentCacheL2[id] = a
-		return a
-	}
+	parentLookupL2 := newSchedulingParentLookup(ctx, s.accountRepo)
 	baseCandidateCount := 0
 	rpmEligible := 0
 	rpmExhausted := 0
@@ -2248,5 +2235,28 @@ func (s *OpenAIGatewayService) schedulingConfig() config.GatewaySchedulingConfig
 		FallbackMaxWaiting:       100,
 		LoadBatchEnabled:         true,
 		SlotCleanupInterval:      30 * time.Second,
+	}
+}
+
+func newSchedulingParentLookup(ctx context.Context, repo AccountRepository) func(int64) *Account {
+	// Per-pass parent-health cache to avoid repeated DB calls when multiple shadow
+	// accounts share the same parent.
+	cache := make(map[int64]*Account)
+	return func(id int64) *Account {
+		if a, ok := cache[id]; ok {
+			return a
+		}
+		if repo == nil {
+			return nil
+		}
+		a, err := readSchedulingAccount(ctx, repo, id)
+		if err != nil {
+			if errors.Is(err, ErrAccountNotFound) {
+				cache[id] = nil
+			}
+			return nil
+		}
+		cache[id] = a
+		return a
 	}
 }

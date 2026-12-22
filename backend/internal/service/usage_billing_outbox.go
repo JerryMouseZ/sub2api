@@ -341,7 +341,7 @@ func settleJournalTicket(ctx context.Context, repo UsageSettlementRepository, o 
 }
 
 func (o *usageOutbox) due(ctx context.Context) ([]outboxTicket, error) {
-	rows, err := o.db.QueryContext(ctx, "SELECT id,state,attempts,created_ms,request_id,api_key_id,fingerprint,payload FROM usage_outbox WHERE state IN (0,1) AND due_ms<=? ORDER BY due_ms,id LIMIT 32", time.Now().UnixMilli())
+	rows, err := o.db.QueryContext(ctx, "SELECT id,state,attempts,created_ms,request_id,api_key_id,fingerprint,payload FROM usage_outbox WHERE state IN (0,1) AND due_ms<=? ORDER BY due_ms,id LIMIT ?", time.Now().UnixMilli(), localRecoveryPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -396,43 +396,57 @@ func (o *usageOutbox) replay(ctx context.Context, t outboxTicket, repo UsageSett
 	return outboxTransition(t.id, outboxDone, 0)
 }
 
-func (o *usageOutbox) finishReplays(changes []*outboxWrite) {
+func (o *usageOutbox) finishReplays(changes []*outboxWrite) bool {
 	if err := o.commitWrites(changes); err != nil {
 		o.storageError(err)
-		return
+		return false
 	}
 	for _, x := range changes {
 		if x.state == outboxDone && x.changed {
 			o.recovered.Add(1)
 		}
 	}
+	return true
 }
 
+const localRecoveryPageSize = 32
+
+// Catch up after a storage outage without monopolizing the writer or the
+// settlement pool. A partial page, no claim, an error or cancellation yields
+// to the next tick. Unprocessed claims expire with the existing lease.
 func (o *usageOutbox) recoverBatch(ctx context.Context, repo UsageSettlementRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {
-	list, err := o.due(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			o.storageError(err)
+	for scanned := 0; scanned < outboxBatchLimit && ctx.Err() == nil; scanned += localRecoveryPageSize {
+		list, err := o.due(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.storageError(err)
+			}
+			return
 		}
-		return
-	}
-	claimed, err := o.claimBatch(ctx, list)
-	if err != nil {
-		if ctx.Err() == nil {
-			o.storageError(err)
+		if len(list) == 0 {
+			return
 		}
-		return
-	}
-	changes := make([]*outboxWrite, 0, len(claimed))
-	for _, t := range claimed {
-		if ctx.Err() != nil {
-			break
+		claimed, err := o.claimBatch(ctx, list)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.storageError(err)
+			}
+			return
 		}
-		changes = append(changes, o.replay(ctx, t, repo, cache, auth))
+		if len(claimed) == 0 {
+			return
+		}
+		changes := make([]*outboxWrite, 0, len(claimed))
+		for _, t := range claimed {
+			if ctx.Err() != nil {
+				break
+			}
+			changes = append(changes, o.replay(ctx, t, repo, cache, auth))
+		}
+		if !o.finishReplays(changes) || len(list) < localRecoveryPageSize {
+			return
+		}
 	}
-	// Release SQLite before PostgreSQL or Redis work, then commit all ACKs
-	// together. Unfinished tickets become eligible after the claim expires.
-	o.finishReplays(changes)
 }
 
 func (p *UsageRecordWorkerPool) startUsageOutbox(ctx context.Context, r *upstreamUsageBillingLanes, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {

@@ -425,6 +425,38 @@ func isCountTokensUnsupported404(statusCode int, body []byte) bool {
 	return strings.Contains(msg, "count_tokens") && strings.Contains(msg, "not found")
 }
 
+type upstreamRetryReadError struct{ err error }
+
+func (e upstreamRetryReadError) Read([]byte) (int, error) { return 0, e.err }
+
+// Read a bounded prefix for retry hints. A rejected replay leaves the complete
+// entity, any read failure, and the original Close method for final handling.
+func (s *GatewayService) planResponseRetry(ctx context.Context, resp *http.Response, local time.Duration, deadline time.Time) ([]byte, time.Duration, bool) {
+	body, err := s.readUpstreamErrorBody(resp)
+	delay, allowed := local, true
+	if resp.StatusCode == http.StatusTooManyRequests {
+		allowed = false
+		if err == nil && (deadline.IsZero() || time.Until(deadline) > local) {
+			delay, allowed = planGateway429Retry(ctx, resp.StatusCode, resp.Header, body, local, deadline)
+		}
+	}
+	if resp.Body != nil {
+		if allowed {
+			_ = resp.Body.Close()
+		} else {
+			var rest io.Reader = resp.Body
+			if err != nil {
+				rest = upstreamRetryReadError{err}
+			}
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(body), rest), resp.Body}
+		}
+	}
+	return body, delay, allowed
+}
+
 func (s *GatewayService) readUpstreamErrorBody(resp *http.Response) ([]byte, error) {
 	if resp == nil || resp.Body == nil {
 		return nil, nil

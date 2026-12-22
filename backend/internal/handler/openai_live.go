@@ -242,6 +242,12 @@ func (h *OpenAIGatewayHandler) writeLiveCreateError(c *gin.Context, err error) {
 			return
 		}
 		var upstreamErr *service.UpstreamFailoverError
+		if errors.As(err, &upstreamErr) && gatewayRateLimited(c, upstreamErr, h.cfg) {
+			if !c.Writer.Written() {
+				h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage)
+			}
+			return
+		}
 		if errors.As(err, &upstreamErr) && upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode < 500 {
 			h.errorResponse(c, upstreamErr.StatusCode, "invalid_request_error", "Live upstream rejected the request")
 			return

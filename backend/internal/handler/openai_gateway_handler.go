@@ -1763,28 +1763,25 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
-							retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
-							if !permitted {
-								h.handleFailoverExhausted(c, failoverErr, streamStarted)
-								return
+							if retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true); permitted {
+								c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), account.ID, failoverErr))
+								sameAccountRetryCount[account.ID]++
+								retryFields := appendUpstreamRetryAfterField([]zap.Field{
+									zap.Int64("account_id", account.ID),
+									zap.Int("upstream_status", failoverErr.StatusCode),
+									zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
+									zap.Int("retry_count", sameAccountRetryCount[account.ID]),
+									zap.Duration("retry_delay", retryDelay),
+									zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
+								}, failoverErr)
+								reqLog.Warn("openai.pool_mode_same_account_retry", retryFields...)
+								select {
+								case <-c.Request.Context().Done():
+									return
+								case <-time.After(retryDelay):
+								}
+								continue
 							}
-							c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), account.ID, failoverErr))
-							sameAccountRetryCount[account.ID]++
-							retryFields := appendUpstreamRetryAfterField([]zap.Field{
-								zap.Int64("account_id", account.ID),
-								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
-								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
-								zap.Duration("retry_delay", retryDelay),
-								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
-							}, failoverErr)
-							reqLog.Warn("openai.pool_mode_same_account_retry", retryFields...)
-							select {
-							case <-c.Request.Context().Done():
-								return
-							case <-time.After(retryDelay):
-							}
-							continue
 						}
 					}
 					if failoverErr.SameAccountRetryOnly() {
@@ -1792,7 +1789,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						return
 					}
 					c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), 0, nil))
-					if failoverErr.IsGateway429(c.Request.Context()) && (switchCount >= maxAccountSwitches || !failoverErr.AllowGatewayRetry(c.Request.Context())) {
+					if !h.admit429Switch(c.Request.Context(), account, failoverErr, switchCount, maxAccountSwitches, &oauth429FailoverState) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -1820,7 +1817,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						return
 					}
 					switchCount++
-					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+					if !failoverErr.IsGateway429(c.Request.Context()) && h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
 						h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
 						return
 					}
@@ -2519,28 +2516,25 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
-							retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
-							if !permitted {
-								h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
-								return
+							if retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true); permitted {
+								c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), account.ID, failoverErr))
+								sameAccountRetryCount[account.ID]++
+								retryFields := appendUpstreamRetryAfterField([]zap.Field{
+									zap.Int64("account_id", account.ID),
+									zap.Int("upstream_status", failoverErr.StatusCode),
+									zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
+									zap.Int("retry_count", sameAccountRetryCount[account.ID]),
+									zap.Duration("retry_delay", retryDelay),
+									zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
+								}, failoverErr)
+								reqLog.Warn("openai_messages.pool_mode_same_account_retry", retryFields...)
+								select {
+								case <-c.Request.Context().Done():
+									return
+								case <-time.After(retryDelay):
+								}
+								continue
 							}
-							c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), account.ID, failoverErr))
-							sameAccountRetryCount[account.ID]++
-							retryFields := appendUpstreamRetryAfterField([]zap.Field{
-								zap.Int64("account_id", account.ID),
-								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
-								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
-								zap.Duration("retry_delay", retryDelay),
-								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
-							}, failoverErr)
-							reqLog.Warn("openai_messages.pool_mode_same_account_retry", retryFields...)
-							select {
-							case <-c.Request.Context().Done():
-								return
-							case <-time.After(retryDelay):
-							}
-							continue
 						}
 					}
 					if failoverErr.SameAccountRetryOnly() {
@@ -2548,7 +2542,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 					c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), 0, nil))
-					if failoverErr.IsGateway429(c.Request.Context()) && (switchCount >= maxAccountSwitches || !failoverErr.AllowGatewayRetry(c.Request.Context())) {
+					if !h.admit429Switch(c.Request.Context(), account, failoverErr, switchCount, maxAccountSwitches, &oauth429FailoverState) {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -2560,7 +2554,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 					switchCount++
-					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+					if !failoverErr.IsGateway429(c.Request.Context()) && h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -4056,6 +4050,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	wsAttemptMessage := append([]byte(nil), firstMessage...)
 	initialDispatchStarted := false
+	var ws429 wsRetryTurns
 	wsSameAccountRetryExpired := false
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
 		wsSameAccountRetryExpired = false
@@ -4075,14 +4070,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		if !sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
 			return false
 		}
+		retryDelay, permitted := failoverErr.GatewayRetryDelay(ctx, sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
+		if !permitted {
+			// No retry started. The outer loop still has to check scope,
+			// remaining switches and the shared per-turn budget.
+			return false
+		}
 		ctx = service.WithOpenAISameAccountRetry(ctx, account.ID, failoverErr)
 		c.Request = c.Request.WithContext(ctx)
 		sameAccountRetryCount[account.ID]++
-		retryDelay, permitted := failoverErr.GatewayRetryDelay(ctx, sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]), true)
-		if !permitted {
-			wsSameAccountRetryExpired = true
-			return false
-		}
 		reqLog.Warn("openai.websocket.same_account_retry",
 			zap.Int64("account_id", account.ID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
@@ -4126,22 +4122,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		ctx = service.WithOpenAISameAccountRetry(ctx, 0, nil)
 		c.Request = c.Request.WithContext(ctx)
+		if switchCount >= maxAccountSwitches ||
+			!h.admit429Switch(ctx, account, failoverErr, switchCount, maxAccountSwitches, &oauth429FailoverState) ||
+			(!failoverErr.IsGateway429(ctx) && h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount+1, &oauth429FailoverState)) {
+			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+			return false
+		}
 		h.gatewayService.RecordOpenAIAccountSwitch()
 		failedAccountIDs[account.ID] = struct{}{}
 		lastFailoverErr = failoverErr
-		if switchCount >= maxAccountSwitches {
-			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
-			return false
-		}
 		switchCount++
-		if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
-			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
-			return false
-		}
-		if !failoverErr.AllowGatewayRetry(ctx) {
-			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
-			return false
-		}
 		wsSwitchFields := appendUpstreamRetryAfterField([]zap.Field{
 			zap.Int64("account_id", account.ID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
@@ -4552,6 +4542,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return nil
 			},
 			BeforeRequestWithClientPayload: func(turn int, payload, clientPayload []byte, originalModel string) error {
+				if rebuiltAuditBody == nil {
+					ws429.observe(wsAttemptCtx, turn)
+				}
 				if turn > 1 {
 					moderationLogicalTurn++
 				}
@@ -4937,7 +4930,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 			initialDispatchStarted = true
 			resetCyberTurnBodies(wsFirstMessage, firstIdentityDecision.effective)
+			ws429.beginAttempt()
 			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
+			ws429.finishAttempt(sameAccountRetryCount)
 			personalTurns.Close()
 			if err == nil {
 				reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))
@@ -6934,4 +6929,31 @@ func (h *OpenAIGatewayHandler) checkRegionalBillingEligibility(ctx context.Conte
 		return errors.New("coordinated funds unavailable")
 	}
 	return h.billingCacheService.CheckBillingEligibility(ctx, key.User, key, key.Group, subscription, service.QuotaPlatform(ctx, key))
+}
+
+// A new ingress attempt starts with the current frame as local turn 1.
+// Re-admitting that frame or retrying it must not refresh the 429 allowance.
+// Connection-wide failover and safety limits retain their original lifetime.
+type wsRetryTurns struct {
+	last     atomic.Int64
+	advanced atomic.Bool
+}
+
+func (w *wsRetryTurns) beginAttempt() { w.last.Store(1) }
+
+func (w *wsRetryTurns) observe(ctx context.Context, turn int) {
+	for prior := w.last.Load(); int64(turn) > prior; prior = w.last.Load() {
+		if w.last.CompareAndSwap(prior, int64(turn)) {
+			service.BeginGateway429Turn(ctx)
+			w.advanced.Store(true)
+			return
+		}
+	}
+}
+
+// Do not mutate the handler's map from a transport callback.
+func (w *wsRetryTurns) finishAttempt(counts map[int64]int) {
+	if w.advanced.Swap(false) {
+		clear(counts)
+	}
 }

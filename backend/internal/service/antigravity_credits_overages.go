@@ -192,6 +192,9 @@ func (s *AntigravityGatewayService) attemptCreditsOveragesRetry(
 		return &creditsOveragesRetryResult{handled: true}
 	}
 
+	if !takeGateway429Retry(p.ctx, originalStatusCode) {
+		return &creditsOveragesRetryResult{handled: false}
+	}
 	creditsResp, err := p.httpUpstream.Do(creditsReq, p.proxyURL, p.account.ID, p.account.Concurrency)
 	s.rateLimitService.observeQualityResponse(creditsReq.Context(), p.account, creditsResp, err)
 	if err == nil && creditsResp != nil && creditsResp.StatusCode < 400 {

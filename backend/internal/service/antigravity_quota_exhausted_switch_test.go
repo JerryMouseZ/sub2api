@@ -31,6 +31,11 @@ type quotaLoopOutcome struct {
 
 func runQuotaExhaustedLoop(t *testing.T, c *gin.Context, account *Account, body string, reqBody []byte) quotaLoopOutcome {
 	t.Helper()
+	return runQuotaExhaustedLoopContext(t, context.Background(), c, account, body, reqBody)
+}
+
+func runQuotaExhaustedLoopContext(t *testing.T, ctx context.Context, c *gin.Context, account *Account, body string, reqBody []byte) quotaLoopOutcome {
+	t.Helper()
 	upstream := &fixed429Upstream{body: body}
 	repo := &stubAntigravityAccountRepo{}
 	svc := &AntigravityGatewayService{accountRepo: repo}
@@ -40,7 +45,7 @@ func runQuotaExhaustedLoop(t *testing.T, c *gin.Context, account *Account, body 
 	}
 	out.result, out.err = svc.antigravityRetryLoop(antigravityRetryLoopParams{
 		prefix:         "[test]",
-		ctx:            context.Background(),
+		ctx:            ctx,
 		account:        account,
 		accessToken:    "token",
 		action:         "streamGenerateContent",
