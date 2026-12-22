@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,8 +25,29 @@ import (
 // Entries never contain the request body, authorization material or relations.
 type usageOutbox struct {
 	db                                            *sql.DB
+	writeQ                                        chan outboxWrite
+	writerDone                                    chan struct{}
+	closeOnce                                     sync.Once
+	queueMu                                       sync.Mutex
+	closed                                        bool
 	staged, recovered, storageErrors, retryErrors atomic.Uint64
 	pending, blocked                              atomic.Int64
+}
+
+type outboxWrite struct {
+	stage  *outboxStageWrite
+	id     int64
+	result chan outboxWriteResult
+}
+type outboxStageWrite struct {
+	c   *UsageBillingCommand
+	raw []byte
+	now time.Time
+}
+type outboxWriteResult struct {
+	id  int64
+	err error
+	ok  bool
 }
 
 const (
@@ -101,7 +123,86 @@ func openUsageOutbox(dir string, target config.DatabaseConfig) (*usageOutbox, er
 		_ = db.Close()
 		return nil, err
 	}
+	o.writeQ = make(chan outboxWrite, 1024)
+	o.writerDone = make(chan struct{})
+	go o.writeLoop()
 	return o, nil
+}
+
+func (o *usageOutbox) writeLoop() {
+	defer close(o.writerDone)
+	for first := range o.writeQ {
+		batch := []outboxWrite{first}
+		timer := time.NewTimer(2 * time.Millisecond)
+	collect:
+		for len(batch) < 256 {
+			select {
+			case w, ok := <-o.writeQ:
+				if !ok {
+					break collect
+				}
+				batch = append(batch, w)
+			case <-timer.C:
+				break collect
+			}
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		o.processWrites(batch)
+	}
+}
+
+func (o *usageOutbox) processWrites(batch []outboxWrite) {
+	ctx, cancel := context.WithTimeout(context.Background(), outboxWriteTimeout)
+	defer cancel()
+	tx, err := o.db.BeginTx(ctx, nil)
+	if err != nil {
+		for _, w := range batch {
+			w.result <- outboxWriteResult{err: err}
+		}
+		return
+	}
+	results := make([]outboxWriteResult, len(batch))
+	for i, w := range batch {
+		if w.stage != nil {
+			c := w.stage.c
+			var id int64
+			err = tx.QueryRowContext(ctx, `INSERT INTO usage_outbox(request_id,api_key_id,fingerprint,payload,created_ms,due_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(request_id,api_key_id) DO NOTHING RETURNING id`, c.RequestID, c.APIKeyID, c.RequestFingerprint, w.stage.raw, w.stage.now.UnixMilli(), w.stage.now.Add(time.Minute).UnixMilli()).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				var fp string
+				err = tx.QueryRowContext(ctx, "SELECT fingerprint FROM usage_outbox WHERE request_id=? AND api_key_id=?", c.RequestID, c.APIKeyID).Scan(&fp)
+				if err == nil && fp != c.RequestFingerprint {
+					err = ErrUsageBillingRequestConflict
+				} else if err == nil {
+					err = ErrUsageBillingOutcomeUnknown
+				} else if errors.Is(err, sql.ErrNoRows) {
+					err = nil
+				}
+			}
+			results[i] = outboxWriteResult{id: id, err: err, ok: id > 0}
+			err = nil
+		} else {
+			res, e := tx.ExecContext(ctx, "DELETE FROM usage_outbox WHERE id=? AND state IN (0,1)", w.id)
+			n := int64(0)
+			if e == nil {
+				n, e = res.RowsAffected()
+			}
+			results[i] = outboxWriteResult{ok: e == nil && n == 1, err: e}
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		o.storageError(err)
+		for i := range results {
+			results[i] = outboxWriteResult{err: err}
+		}
+	}
+	for i, w := range batch {
+		w.result <- results[i]
+	}
 }
 
 func (o *usageOutbox) init() error {
@@ -133,7 +234,28 @@ func (o *usageOutbox) refresh(ctx context.Context) error {
 
 func (o *usageOutbox) close() error {
 	currentUsageOutbox.CompareAndSwap(o, nil)
+	o.closeOnce.Do(func() {
+		o.queueMu.Lock()
+		o.closed = true
+		if o.writeQ != nil {
+			close(o.writeQ)
+		}
+		o.queueMu.Unlock()
+		if o.writerDone != nil {
+			<-o.writerDone
+		}
+	})
 	return o.db.Close()
+}
+
+func (o *usageOutbox) enqueue(w outboxWrite) error {
+	o.queueMu.Lock()
+	defer o.queueMu.Unlock()
+	if o.closed || o.writeQ == nil {
+		return sql.ErrConnDone
+	}
+	o.writeQ <- w
+	return nil
 }
 
 // Keep lease-backed payments, subscriptions, media and agents on their
@@ -195,30 +317,22 @@ func (o *usageOutbox) stage(parent context.Context, c *UsageBillingCommand, u *U
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), outboxWriteTimeout)
 	defer cancel()
-	now := time.Now()
-	// A short initial grace lets the live path finish. A crash leaves the row
-	// due without relying on an in-memory queue or shutdown callback.
-	var id int64
-	err = o.db.QueryRowContext(ctx, `INSERT INTO usage_outbox(request_id,api_key_id,fingerprint,payload,created_ms,due_ms)
- VALUES(?,?,?,?,?,?) ON CONFLICT(request_id,api_key_id) DO NOTHING RETURNING id`,
-		c.RequestID, c.APIKeyID, c.RequestFingerprint, raw, now.UnixMilli(), now.Add(time.Minute).UnixMilli()).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		var fp string
-		err = o.db.QueryRowContext(ctx, "SELECT fingerprint FROM usage_outbox WHERE request_id=? AND api_key_id=?", c.RequestID, c.APIKeyID).Scan(&fp)
-		if err == nil && fp != c.RequestFingerprint {
-			return 0, ErrUsageBillingRequestConflict
-		}
-		if err == nil {
-			return 0, ErrUsageBillingOutcomeUnknown
-		}
-		// A matching concurrent delivery may just have finished. The financial
-		// repository will still check its authoritative deduplication receipt.
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, nil
-		}
-	}
-	if err != nil {
+	res := make(chan outboxWriteResult, 1)
+	if err = o.enqueue(outboxWrite{stage: &outboxStageWrite{c: c, raw: raw, now: time.Now()}, result: res}); err != nil {
 		return 0, err
+	}
+	var wr outboxWriteResult
+	select {
+	case wr = <-res:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	if wr.err != nil {
+		return 0, wr.err
+	}
+	id := wr.id
+	if id == 0 {
+		return 0, nil
 	}
 	o.staged.Add(1)
 	o.pending.Add(1)
@@ -232,6 +346,21 @@ func (o *usageOutbox) storageError(err error) {
 }
 
 func (o *usageOutbox) update(id int64, state int, delay time.Duration) bool {
+	if state == outboxDone && o.writeQ != nil {
+		res := make(chan outboxWriteResult, 1)
+		if err := o.enqueue(outboxWrite{id: id, result: res}); err != nil {
+			return false
+		}
+		wr := <-res
+		if wr.err != nil {
+			o.storageError(wr.err)
+			return false
+		}
+		if wr.ok {
+			o.pending.Add(-1)
+		}
+		return wr.ok
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), outboxWriteTimeout)
 	defer cancel()
 	var res sql.Result
@@ -384,19 +513,29 @@ func (o *usageOutbox) recoverOne(ctx context.Context, t outboxTicket, repo Usage
 }
 
 func (o *usageOutbox) recoverBatch(ctx context.Context, repo UsageSettlementRepository, cache *BillingCacheService, auth APIKeyAuthCacheInvalidator) {
-	list, err := o.due(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			o.storageError(err)
-		}
-		return
-	}
-	for _, t := range list {
-		if ctx.Err() != nil {
+	for ctx.Err() == nil {
+		list, err := o.due(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				o.storageError(err)
+			}
 			return
 		}
-		if o.claim(ctx, t) {
-			o.recoverOne(ctx, t, repo, cache, auth)
+		if len(list) == 0 {
+			return
+		}
+		processed := 0
+		for _, t := range list {
+			if ctx.Err() != nil {
+				return
+			}
+			if o.claim(ctx, t) {
+				o.recoverOne(ctx, t, repo, cache, auth)
+				processed++
+			}
+		}
+		if len(list) < 32 || processed == 0 {
+			return
 		}
 	}
 }

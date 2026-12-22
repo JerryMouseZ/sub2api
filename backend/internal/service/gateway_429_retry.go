@@ -75,7 +75,7 @@ func gateway429From(ctx context.Context) *gateway429Budget {
 // planGateway429Retry is called only after deciding that a replay is possible.
 // The caller owns the single wait. Never add a local backoff on top of an
 // upstream delay, or shorten a provider's hint to fit a deadline.
-func planGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration, deadline time.Time) (time.Duration, bool) {
+func planGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration, deadline time.Time, sameAccount bool) (time.Duration, bool) {
 	if status != http.StatusTooManyRequests {
 		return local, true
 	}
@@ -91,15 +91,20 @@ func planGateway429Retry(ctx context.Context, status int, headers http.Header, b
 	if ctx.Err() != nil || b.stopped.Load() || b.used.Load() >= limit {
 		return 0, false
 	}
-	hint, _ := parseUpstreamRetryAfterDelay(headers, body)
 	delay := local
-	if hint > delay {
-		delay = hint
+	var hint time.Duration
+	if sameAccount {
+		hint, _ = parseUpstreamRetryAfterDelay(headers, body)
+		if hint > delay {
+			delay = hint
+		}
 	}
 	until, hasDeadline := ctx.Deadline()
-	if hint > openAIOAuth429MaxRetryDelay || (hasDeadline && time.Until(until) <= delay) || (!deadline.IsZero() && time.Until(deadline) <= delay) {
-		// A transport may not pass the headers to its caller on exhaustion.
-		b.stopped.Store(true)
+	if (sameAccount && hint > openAIOAuth429MaxRetryDelay) || (hasDeadline && time.Until(until) <= delay) || (sameAccount && !deadline.IsZero() && time.Until(deadline) <= delay) {
+		// Only stop future switches when a switch itself cannot fit the request deadline.
+		if !sameAccount && hasDeadline && time.Until(until) <= delay {
+			b.stopped.Store(true)
+		}
 		return 0, false
 	}
 	for {
@@ -119,7 +124,7 @@ func AllowGateway429Retry(ctx context.Context, status int, headers http.Header, 
 }
 
 func waitGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration) bool {
-	delay, ok := planGateway429Retry(ctx, status, headers, body, local, time.Time{})
+	delay, ok := planGateway429Retry(ctx, status, headers, body, local, time.Time{}, false)
 	if !ok || delay <= 0 {
 		return ok
 	}
@@ -136,7 +141,7 @@ func (e *UpstreamFailoverError) GatewayRetryDelay(ctx context.Context, local tim
 	if sameAccount {
 		deadline = e.SameAccountRetryDeadline
 	}
-	return planGateway429Retry(ctx, e.StatusCode, e.ResponseHeaders, e.ResponseBody, local, deadline)
+	return planGateway429Retry(ctx, e.StatusCode, e.ResponseHeaders, e.ResponseBody, local, deadline, sameAccount)
 }
 
 // GatewayRetryLogLimit reports the tighter of the provider and request limits

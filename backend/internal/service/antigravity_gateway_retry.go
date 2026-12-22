@@ -277,7 +277,7 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 				_ = retryResp.Body.Close()
 			}
-			floor, permitted := planGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{})
+			floor, permitted := planGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{}, true)
 			if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !permitted {
 				return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
 			}
@@ -504,7 +504,7 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 		lastRetryResp = retryResp
 		lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 		_ = retryResp.Body.Close()
-		floor, permitted := planGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{})
+		floor, permitted := planGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{}, true)
 		if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !permitted {
 			return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
 		}
@@ -681,7 +681,7 @@ urlFallbackLoop:
 
 				// Reserve once, then combine the hint with the selected provider delay.
 				var permitted bool
-				p.retryFloor, permitted = planGateway429Retry(p.ctx, resp.StatusCode, resp.Header, respBody, 0, time.Time{})
+				p.retryFloor, permitted = planGateway429Retry(p.ctx, resp.StatusCode, resp.Header, respBody, 0, time.Time{}, true)
 				if !permitted {
 					s.applyAntigravity429Cooldown(p, resp, respBody)
 					return nil, &AntigravityAccountSwitchError{

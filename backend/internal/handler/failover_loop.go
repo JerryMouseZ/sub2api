@@ -310,6 +310,14 @@ func (s *FailoverState) HandleFailoverError(
 		return FailoverExhausted
 	}
 	retryDelay, allowed := failoverErr.GatewayRetryDelay(ctx, retryDelay, sameAccountRetry)
+	if !allowed && sameAccountRetry && !failoverErr.SameAccountRetryOnly() {
+		sameAccountRetry = false
+		retryDelay = 0
+		if platform == service.PlatformAntigravity {
+			retryDelay = time.Duration(s.SwitchCount) * time.Second
+		}
+		retryDelay, allowed = failoverErr.GatewayRetryDelay(ctx, retryDelay, false)
+	}
 	if !allowed {
 		return FailoverExhausted
 	}
@@ -337,7 +345,7 @@ func (s *FailoverState) HandleFailoverError(
 	}
 
 	// 同账号重试用尽，执行临时封禁
-	if failoverErr.RetryableOnSameAccount {
+	if failoverErr.RetryableOnSameAccount && gatewayService != nil {
 		gatewayService.TempUnscheduleRetryableError(ctx, accountID, failoverErr)
 	}
 

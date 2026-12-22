@@ -131,10 +131,11 @@ func TestGateway429SingleWait(t *testing.T) {
 		{"same", true, time.Second, 4 * time.Second, 1, 1, time.Second, FailoverContinue},
 		{"fits_only_once", true, time.Second, 1500 * time.Millisecond, 1, 1, time.Second, FailoverContinue},
 		{"longer_local", true, 2 * time.Second, 3 * time.Second, 1, 1, 2 * time.Second, FailoverContinue},
-		{"switch", false, 0, 2 * time.Second, 1, 1, time.Second, FailoverContinue},
+		{"switch", false, 0, 2 * time.Second, 1, 1, 0, FailoverContinue},
 		{"exhausted_switches", false, 0, 2 * time.Second, 0, 1, 0, FailoverExhausted},
 		{"no_retries", true, time.Second, 4 * time.Second, 1, 0, 0, FailoverExhausted},
-		{"insufficient_time", true, time.Second, 900 * time.Millisecond, 1, 1, 0, FailoverExhausted},
+		{"insufficient_time_switches", true, time.Second, 900 * time.Millisecond, 1, 1, 0, FailoverContinue},
+		{"insufficient_time_no_switch", true, time.Second, 900 * time.Millisecond, 0, 1, 0, FailoverExhausted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

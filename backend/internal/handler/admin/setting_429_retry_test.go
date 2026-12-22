@@ -57,3 +57,25 @@ func TestAdmin429RetrySetting(t *testing.T) {
 	require.Zero(t, call(`{"enabled":false,"cooldown_seconds":15,"retry_count":0}`, 200))
 	require.Zero(t, call("", 200))
 }
+
+func TestAdmin429CooldownBounds(t *testing.T) {
+	key := service.SettingKeyRateLimit429CooldownSettings
+	repo := &pr612AdminSettingRepo{settingHandlerRepoStub{values: map[string]string{
+		key: `{"enabled":true,"cooldown_seconds":7201}`,
+	}}}
+	svc := service.NewSettingService(repo, nil)
+	settings, err := svc.GetRateLimit429CooldownSettings(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 7200, settings.CooldownSeconds)
+
+	original := repo.values[key]
+	for _, seconds := range []int{0, 7201} {
+		settings.CooldownSeconds = seconds
+		require.ErrorContains(t, svc.SetRateLimit429CooldownSettings(t.Context(), settings), "cooldown_seconds")
+		require.Equal(t, original, repo.values[key])
+	}
+	settings.Enabled = false
+	settings.CooldownSeconds = 7201
+	require.NoError(t, svc.SetRateLimit429CooldownSettings(t.Context(), settings))
+	require.EqualValues(t, 7200, gjson.Get(repo.values[key], "cooldown_seconds").Int())
+}

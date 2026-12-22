@@ -807,7 +807,11 @@ func (s *SettingService) SetRateLimit429CooldownSettings(ctx context.Context, se
 		if settings.Enabled {
 			return fmt.Errorf("cooldown_seconds must be between 1-7200")
 		}
-		settings.CooldownSeconds = 5
+		if settings.CooldownSeconds > 7200 {
+			settings.CooldownSeconds = 7200
+		} else {
+			settings.CooldownSeconds = 5
+		}
 	}
 
 	data, err := json.Marshal(settings)

@@ -561,26 +561,23 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				if failoverErr.RetryableOnSameAccount {
 					retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 					if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
-						retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
-						if !permitted {
-							h.handleFailoverExhausted(c, failoverErr, false)
-							return
+						if retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true); permitted {
+							sameAccountRetryCount[account.ID]++
+							reqLog.Warn("grok_media.pool_mode_same_account_retry",
+								zap.Int64("account_id", account.ID),
+								zap.Int("upstream_status", failoverErr.StatusCode),
+								zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
+								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
+								zap.Duration("retry_delay", retryDelay),
+								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
+							)
+							select {
+							case <-requestCtx.Done():
+								return
+							case <-time.After(retryDelay):
+							}
+							continue
 						}
-						sameAccountRetryCount[account.ID]++
-						reqLog.Warn("grok_media.pool_mode_same_account_retry",
-							zap.Int64("account_id", account.ID),
-							zap.Int("upstream_status", failoverErr.StatusCode),
-							zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
-							zap.Int("retry_count", sameAccountRetryCount[account.ID]),
-							zap.Duration("retry_delay", retryDelay),
-							zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
-						)
-						select {
-						case <-requestCtx.Done():
-							return
-						case <-time.After(retryDelay):
-						}
-						continue
 					}
 				}
 				if failoverErr.IsGateway429(c.Request.Context()) && (switchCount >= maxAccountSwitches || !failoverErr.AllowGatewayRetry(c.Request.Context())) {

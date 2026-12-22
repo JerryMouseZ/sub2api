@@ -49,8 +49,13 @@ func TestGateway429BudgetConcurrentAndDeadline(t *testing.T) {
 	require.EqualValues(t, 3, count.Load())
 	ctx, cancel := context.WithTimeout(WithGateway429Budget(t.Context(), svc), time.Second)
 	defer cancel()
-	require.False(t, AllowGateway429Retry(ctx, 429, http.Header{"Retry-After": {"5"}}, nil))
-	require.False(t, AllowGateway429Retry(ctx, 429, nil, nil), "outer loop must honor a rejected upstream hint")
+	// Account switch (AllowGateway429Retry) ignores the old account's Retry-After.
+	require.True(t, AllowGateway429Retry(ctx, 429, http.Header{"Retry-After": {"60"}}, nil))
+	// Same-account retry still rejects a hint exceeding the request deadline without poisoning account switch.
+	sameErr := &UpstreamFailoverError{StatusCode: 429, ResponseHeaders: http.Header{"Retry-After": {"5"}}}
+	_, ok := sameErr.GatewayRetryDelay(ctx, 0, true)
+	require.False(t, ok)
+	require.True(t, AllowGateway429Retry(ctx, 429, nil, nil), "rejected same-account hint must not block account switch")
 	require.NoError(t, ctx.Err())
 	cancel()
 	require.False(t, AllowGateway429Retry(ctx, 429, nil, nil))
@@ -81,14 +86,15 @@ func TestGateway429PlanRespectsProviderAndLocalDeadline(t *testing.T) {
 	require.NoError(t, settings.SetRateLimit429CooldownSettings(t.Context(), &RateLimit429CooldownSettings{RetryCount: 1}))
 	fresh := func() context.Context { return WithGateway429Budget(t.Context(), settings) }
 	e := &UpstreamFailoverError{StatusCode: 429, ResponseHeaders: http.Header{"Retry-After": {"2"}}, SameAccountRetryDeadline: time.Now().Add(time.Second)}
-	_, ok := e.GatewayRetryDelay(fresh(), time.Second, true)
-	require.False(t, ok)
 	ctx := fresh()
+	_, ok := e.GatewayRetryDelay(ctx, time.Second, true)
+	require.False(t, ok)
+	// Same context must still allow falling back to an account switch using only the local delay.
 	d, ok := e.GatewayRetryDelay(ctx, 50*time.Millisecond, false)
 	require.True(t, ok)
-	require.Equal(t, 2*time.Second, d)
+	require.Equal(t, 50*time.Millisecond, d)
 	require.False(t, e.AllowGatewayRetry(ctx))
-	d, ok = planGateway429Retry(ctx, 503, nil, nil, time.Second, time.Time{})
+	d, ok = planGateway429Retry(ctx, 503, nil, nil, time.Second, time.Time{}, true)
 	require.True(t, ok)
 	require.Equal(t, time.Second, d)
 }

@@ -206,6 +206,70 @@ func TestUsageOutboxConcurrentDuplicateAndLateAck(t *testing.T) {
 	require.Len(t, dueNow(t, o), 1)
 }
 
+func TestUsageOutboxConcurrentGroupCommitStageAndDone(t *testing.T) {
+	o := testUsageOutbox(t, t.TempDir())
+	const n = 48
+	ids := make([]int64, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			c, u := outboxInput()
+			c.RequestID = fmt.Sprintf("group-%d", i)
+			u.RequestID = c.RequestID
+			id, err := o.stage(t.Context(), &c, &u)
+			if err != nil {
+				t.Errorf("stage: %v", err)
+				return
+			}
+			ids[i] = id
+		})
+	}
+	wg.Wait()
+	unique := make(map[int64]struct{}, n)
+	for _, id := range ids {
+		unique[id] = struct{}{}
+	}
+	require.Len(t, unique, n)
+	for i := range n {
+		require.Positive(t, ids[i])
+		require.True(t, o.update(ids[i], outboxDone, 0))
+	}
+	require.Empty(t, dueNow(t, o))
+	c, u := outboxInput()
+	id, err := o.stage(t.Context(), &c, &u)
+	require.NoError(t, err)
+	dup, err := o.stage(t.Context(), &c, &u)
+	require.Zero(t, dup)
+	require.ErrorIs(t, err, ErrUsageBillingOutcomeUnknown)
+	conflict, cu := outboxInput()
+	conflict.RequestFingerprint = "different"
+	_, err = o.stage(t.Context(), &conflict, &cu)
+	require.ErrorIs(t, err, ErrUsageBillingRequestConflict)
+	require.True(t, o.update(id, outboxDone, 0))
+}
+
+func TestUsageOutboxRecoverBatchDrainsMultipleBatches(t *testing.T) {
+	o := testUsageOutbox(t, t.TempDir())
+	const n = 40
+	for i := range n {
+		c, u := outboxInput()
+		c.RequestID = fmt.Sprintf("backlog-%d", i)
+		u.RequestID = c.RequestID
+		_, err := o.stage(t.Context(), &c, &u)
+		require.NoError(t, err)
+	}
+	_, err := o.db.Exec("UPDATE usage_outbox SET due_ms=0")
+	require.NoError(t, err)
+	var settled atomic.Int64
+	repo := outboxApply(func(context.Context, *UsageBillingCommand, *UsageLog) (*UsageBillingRecovery, error) {
+		settled.Add(1)
+		return &UsageBillingRecovery{Settled: true}, nil
+	})
+	o.recoverBatch(t.Context(), repo, nil, nil)
+	require.EqualValues(t, n, settled.Load())
+	require.Empty(t, dueNow(t, o))
+}
+
 func TestUsageOutboxDiskFailureStillTriesPrimaryAndReports(t *testing.T) {
 	o := testUsageOutbox(t, t.TempDir())
 	require.NoError(t, o.close())

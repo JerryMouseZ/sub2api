@@ -327,6 +327,11 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			// stay owned by this creation until the SDP retries are exhausted.
 			s.releaseLiveLeaseAccount(account.ID, leaseID)
 			joint.accountID = 0
+			var upstreamErr *UpstreamFailoverError
+			if errors.As(createErr, &upstreamErr) && upstreamErr.StatusCode == http.StatusTooManyRequests && !upstreamErr.AllowGatewayRetry(ctx) {
+				releaseJoint()
+				return nil, createErr
+			}
 			if !s.shouldFailoverLiveCreateError(account, createErr) {
 				releaseJoint()
 				return nil, createErr

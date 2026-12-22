@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,11 +13,15 @@ import (
 
 type schedulePrimaryFixture struct {
 	AccountRepository
-	reads int
+	reads   int
+	readErr error
 }
 
 func (f *schedulePrimaryFixture) GetByID(_ context.Context, id int64) (*Account, error) {
 	f.reads++
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
 	return &Account{ID: id}, nil
 }
 
@@ -46,4 +51,21 @@ func TestSchedulingAccountProjectionDoesNotRetryAuthorityFailure(t *testing.T) {
 	require.ErrorIs(t, err, projected.err)
 	require.Nil(t, denied)
 	require.Equal(t, 1, base.reads, "failure must not fall back to a separate or stale read")
+}
+
+func TestSchedulingAccountProjectionParentCache(t *testing.T) {
+	repo := &schedulePrimaryFixture{readErr: context.DeadlineExceeded}
+	lookup := newSchedulingParentLookup(t.Context(), repo)
+	require.Nil(t, lookup(11))
+	repo.readErr = nil
+	parent := lookup(11)
+	require.NotNil(t, parent)
+	require.Same(t, parent, lookup(11))
+	require.Equal(t, 2, repo.reads)
+
+	repo.readErr = fmt.Errorf("parent: %w", ErrAccountNotFound)
+	require.Nil(t, lookup(12))
+	repo.readErr = nil
+	require.Nil(t, lookup(12))
+	require.Equal(t, 3, repo.reads)
 }

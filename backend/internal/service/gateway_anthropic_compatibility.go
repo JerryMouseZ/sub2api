@@ -143,13 +143,13 @@ func (s *GatewayService) forwardAnthropicAPIKeyCompatibilityWithInput(
 					break
 				}
 
-				delay, permitted := planGateway429Retry(ctx, resp.StatusCode, resp.Header, nil, delay, retryStart.Add(maxRetryElapsed))
-				if !permitted {
-					break
-				}
-
 				respBody, _ := s.readUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
+				delay, permitted := planGateway429Retry(ctx, resp.StatusCode, resp.Header, respBody, delay, retryStart.Add(maxRetryElapsed), true)
+				if !permitted {
+					resp.Body = io.NopCloser(bytes.NewReader(respBody))
+					break
+				}
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 					ProxyID:            opsUpstreamProxyID(account),
 					ProxyName:          opsUpstreamProxyName(account),

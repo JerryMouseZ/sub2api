@@ -1763,28 +1763,25 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
-							retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
-							if !permitted {
-								h.handleFailoverExhausted(c, failoverErr, streamStarted)
-								return
+							if retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true); permitted {
+								c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), account.ID, failoverErr))
+								sameAccountRetryCount[account.ID]++
+								retryFields := appendUpstreamRetryAfterField([]zap.Field{
+									zap.Int64("account_id", account.ID),
+									zap.Int("upstream_status", failoverErr.StatusCode),
+									zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
+									zap.Int("retry_count", sameAccountRetryCount[account.ID]),
+									zap.Duration("retry_delay", retryDelay),
+									zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
+								}, failoverErr)
+								reqLog.Warn("openai.pool_mode_same_account_retry", retryFields...)
+								select {
+								case <-c.Request.Context().Done():
+									return
+								case <-time.After(retryDelay):
+								}
+								continue
 							}
-							c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), account.ID, failoverErr))
-							sameAccountRetryCount[account.ID]++
-							retryFields := appendUpstreamRetryAfterField([]zap.Field{
-								zap.Int64("account_id", account.ID),
-								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
-								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
-								zap.Duration("retry_delay", retryDelay),
-								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
-							}, failoverErr)
-							reqLog.Warn("openai.pool_mode_same_account_retry", retryFields...)
-							select {
-							case <-c.Request.Context().Done():
-								return
-							case <-time.After(retryDelay):
-							}
-							continue
 						}
 					}
 					if failoverErr.SameAccountRetryOnly() {
@@ -2519,28 +2516,25 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
-							retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
-							if !permitted {
-								h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
-								return
+							if retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true); permitted {
+								c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), account.ID, failoverErr))
+								sameAccountRetryCount[account.ID]++
+								retryFields := appendUpstreamRetryAfterField([]zap.Field{
+									zap.Int64("account_id", account.ID),
+									zap.Int("upstream_status", failoverErr.StatusCode),
+									zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
+									zap.Int("retry_count", sameAccountRetryCount[account.ID]),
+									zap.Duration("retry_delay", retryDelay),
+									zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
+								}, failoverErr)
+								reqLog.Warn("openai_messages.pool_mode_same_account_retry", retryFields...)
+								select {
+								case <-c.Request.Context().Done():
+									return
+								case <-time.After(retryDelay):
+								}
+								continue
 							}
-							c.Request = c.Request.WithContext(service.WithOpenAISameAccountRetry(c.Request.Context(), account.ID, failoverErr))
-							sameAccountRetryCount[account.ID]++
-							retryFields := appendUpstreamRetryAfterField([]zap.Field{
-								zap.Int64("account_id", account.ID),
-								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
-								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
-								zap.Duration("retry_delay", retryDelay),
-								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
-							}, failoverErr)
-							reqLog.Warn("openai_messages.pool_mode_same_account_retry", retryFields...)
-							select {
-							case <-c.Request.Context().Done():
-								return
-							case <-time.After(retryDelay):
-							}
-							continue
 						}
 					}
 					if failoverErr.SameAccountRetryOnly() {
@@ -4077,12 +4071,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		ctx = service.WithOpenAISameAccountRetry(ctx, account.ID, failoverErr)
 		c.Request = c.Request.WithContext(ctx)
-		sameAccountRetryCount[account.ID]++
-		retryDelay, permitted := failoverErr.GatewayRetryDelay(ctx, sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]), true)
+		retryDelay, permitted := failoverErr.GatewayRetryDelay(ctx, sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
 		if !permitted {
 			wsSameAccountRetryExpired = true
 			return false
 		}
+		sameAccountRetryCount[account.ID]++
 		reqLog.Warn("openai.websocket.same_account_retry",
 			zap.Int64("account_id", account.ID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
