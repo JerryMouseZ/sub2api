@@ -1,6 +1,6 @@
 # 网关 429 重试、计费诊断和大请求处理
 
-适用于从 v2.30.5 派生的开发分支。该改动不需要数据库迁移。
+本分支已合入 2.31.0。以下优化不增加 PostgreSQL 迁移。旧版本升级仍需执行 2.31.0 自带的迁移。
 
 ## 设置 429 重试上限
 
@@ -11,6 +11,8 @@
 | 0（默认） | 上游首次返回 HTTP 429 即结束当前请求，保留 429 状态。 |
 | 1–10 | 允许符合条件的请求在 429 后最多额外尝试指定次数。若上游要求的等待超过本地等待上限或请求剩余时限，提前结束。 |
 
+决定可重试后，取上游要求与本地退避中较长的一项，只等待一次。若没有剩余的重试或切换机会，直接返回。例子中上游要求等待 1 秒，本地也要求 1 秒，总等待为 1 秒。客户端自行排队时建议保留 0。
+
 已发出 HTTP 响应头的流无法更改状态码。SSE 和 WebSocket 使用各自的终止或错误机制，已经输出的内容不会重发。客户端 SDK 可能独立重试。账号默认回避时间只影响后续请求的调度。
 
 沿用 `GET /api/v1/admin/settings/rate-limit-429-cooldown` 与同路径的 `PUT`。例如只调整重试次数时发送以下 JSON，既有冷却配置会保留。
@@ -20,6 +22,24 @@
 ```
 
 未设置或旧配置缺少此字段时为 0。旧管理端更新冷却时间时，省略本字段可保留已有次数。保存成功会刷新本实例的重试设置缓存，其余新版本实例的缓存有效期为 5 秒。旧版网关进程不识别该字段。管理员设置页和网关页签使用同一提示 ID `gateway-429-retry-count-v1`。
+
+## 普通钱包计费持久化
+
+网关算出价格并生成去重键后，在借用主库连接之前把个人余额的有价 token 结算事件写入本机 SQLite。已有资金租约、团队、订阅、代理计价、图片和视频等专门结算路径保持原样。没有完整用量或尚未生成报价的请求不能凭错误日志自动补扣。
+
+```yaml
+billing:
+  usage_outbox_enabled: true
+  usage_outbox_directory: ""
+```
+
+- 默认开启。未指定目录时依次使用 `DATA_DIR/billing-outbox`、容器的 `/app/data/billing-outbox` 或当前工作目录下的 `data/billing-outbox`。首次启用前确认运行账号有权限，并提供独立的本地持久卷。进程启动时验证可打开队列。禁止多台机器通过网络文件系统共享 SQLite。
+- 使用 WAL 和 FULL 同步。每个主库地址、端口和库名对应独立文件。切换数据库、清理磁盘、缩容、改目录或停用前，先让原实例排空可恢复事件，核对隔离记录。禁止把旧库的队列文件复制到新环境。升级时保留该实例的数据卷。
+- 写入的快照保留原报价、已量化的金额、计费模型、用量、服务档位、请求与归属标识、原始观察时间。移除用户、密钥和上游账号对象，以及客户端 IP、User-Agent 和会话字段。未保存请求正文。
+- PostgreSQL 仍负责幂等、合并扣费、额度、凭据和用量这一组原子操作。正常提交后删除本地事件。已确认入账但回执丢失的事件仅重试缓存失效。其他失败按原去重键重试，既不重新定价也不请求模型。
+- 进程在写入快照后突然退出时，未完成的首笔任务最多保留约一分钟的正常处理宽限期，再由恢复任务接手。每秒取最多 32 条，恢复时短暂领取任务。失败采用有上限的指数退避。冲突、数据损坏、超过重试预算或超过 24 小时的事件停止自动重放，留作人工核销。
+- 运行期间本地写入失败会记录存储错误并尝试原 PostgreSQL 事务。本地存储和主库同时不可写、机器丢失未同步的数据卷、报价前进程退出时，不能保证自动恢复。请对存储错误和隔离记录告警。
+- 管理接口 `GET /api/v1/admin/ops/runtime/billing` 的 `outbox` 提供开关、待处理条数、隔离条数、累计暂存与恢复次数、存储与重试错误次数。待处理数会包含刚写入、尚未提交的正常请求。结合趋势和原有主库结算积压观察。其他累计值随进程重启重置。
 
 ## 排查计费问题
 
@@ -35,15 +55,22 @@
 ## 性能变更与检查
 
 - 复用可重放 JSON 字节。仅在能够排除时区字段时跳过遍历。保留转义字段、调试日志与出口变化的完整处理路径。
-- 分段写入兼容缓存键，规范化失败时从头回退。普通文本在内容等价时直接参与协议转换，保留不同租户的既有隔离逻辑。
+- 分段写入兼容缓存键，规范化失败时从头回退。普通文本、多轮历史、常见转义和纯文本内容数组复用消息字节。包含工具调用、多模态、缓存控制、未知字段或不规范转义时，受影响的消息回到原转换器。保留不同租户的既有隔离逻辑。
 - 在同一个只读快照内批量查询网关的分组、模型限制、代理与暂停状态。发送前仍做独立复核。借用连接前限制并发快照数，给计费等其他工作留出容量。
 - 上游 gzip 逐段读取重放正文，复用重置后的编码器。沿用允许的主机、签名排除、并发限制和节省比例门槛。压缩日志包含原始字节数、发送字节数及编码耗时。
 
 可在 `backend` 目录用合成数据复核关键路径。
 
 ```sh
-go test -tags=unit ./internal/service ./internal/repository ./internal/handler ./internal/handler/admin ./internal/server/routes ./internal/pkg/apicompat -run 'Test(Gateway429|Admin429|GatewayVideoReadFailoverBoundary|GatewayRequest|GatewayRoute|BillingFailure|BillingCommit|VerifyUsageReceipt|Timezone|CanonicalChatText|CompatSeed|SamplingFastPath|UpstreamGzip|GzipUpstream)'
-go test -tags=unit ./internal/service ./internal/repository -run '^$' -bench 'Benchmark(TimezoneWire|ChatHotPath|UpstreamGzipWire)' -benchmem
+go test -tags=unit ./internal/service ./internal/repository ./internal/handler ./internal/handler/admin ./internal/server/routes ./internal/pkg/apicompat -run 'Test(UsageOutbox|ChatWire|Gateway429|Admin429|GatewayVideoReadFailoverBoundary|GatewayRequest|GatewayRoute|BillingFailure|BillingCommit|VerifyUsageReceipt|Timezone|CanonicalChatText|CompatSeed|SamplingFastPath|UpstreamGzip|GzipUpstream)'
+go test -tags=unit ./internal/service ./internal/repository -run '^$' -bench 'Benchmark(UsageOutbox|TimezoneWire|ChatHotPath|ChatHistoryShapes|UpstreamGzipWire)' -benchmem
 ```
 
 部署评估应在相近请求大小、模型分布和成功吞吐下对比 CPU 秒、首个令牌延迟、429/503、数据库连接等待与计费告警。微基准只能反映被测步骤。
+
+
+在隔离 PostgreSQL 和测试缓存上运行以下集成用例，确认迁移已完成，输出中没有意外跳过。不要把测试连接指向生产库。
+
+```sh
+go test -tags=integration ./internal/repository -run '^Test(UsageOutbox|UsageBillingDelivery|UsageBillingAdmission|UsageBillingRecovery|StagedBillingBatch)'
+```

@@ -218,7 +218,7 @@ func (s *GatewayService) executeBedrockUpstream(
 		}
 
 		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
-			if attempt < maxRetryAttempts && AllowGateway429Retry(ctx, resp.StatusCode, resp.Header, nil) {
+			if attempt < maxRetryAttempts {
 				elapsed := time.Since(retryStart)
 				if elapsed >= maxRetryElapsed {
 					break
@@ -230,6 +230,11 @@ func (s *GatewayService) executeBedrockUpstream(
 					delay = remaining
 				}
 				if delay <= 0 {
+					break
+				}
+
+				delay, permitted := planGateway429Retry(ctx, resp.StatusCode, resp.Header, nil, delay, retryStart.Add(maxRetryElapsed))
+				if !permitted {
 					break
 				}
 

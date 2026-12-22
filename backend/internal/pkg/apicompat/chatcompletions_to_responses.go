@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
@@ -49,12 +48,7 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 	if err := openai.ValidateGPT61ReasoningEffort(req.Model, effort); err != nil {
 		return nil, err
 	}
-	input, err := convertChatMessagesToResponsesInput(req.Messages, anthropicBridge)
-	if err != nil {
-		return nil, err
-	}
-
-	inputJSON, err := json.Marshal(input)
+	inputJSON, err := marshalChatMessagesInput(req.Messages, anthropicBridge)
 	if err != nil {
 		return nil, err
 	}
@@ -142,10 +136,15 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 	return out, nil
 }
 
-// convertChatMessagesToResponsesInput converts the Chat Completions messages
-// array into a Responses API input items array.
-func convertChatMessagesToResponsesInput(msgs []ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
-	var out []ResponsesInputItem
+// marshalChatMessagesInput builds a single wire buffer. Only complex messages
+// need an intermediate typed slice. Preserve null for an empty conversion.
+func marshalChatMessagesInput(msgs []ChatMessage, anthropicCache bool) (json.RawMessage, error) {
+	size := 2
+	for i := range msgs {
+		size += len(msgs[i].Content) + 100
+	}
+	out := make([]byte, 1, size)
+	out[0] = '['
 	legacyIDs := legacyFunctionCallIDs{msgs: msgs}
 	for _, m := range msgs {
 		switch {
@@ -158,13 +157,37 @@ func convertChatMessagesToResponsesInput(msgs []ChatMessage, anthropicCache bool
 		case m.Role == "function" && m.ToolCallID == "":
 			m.ToolCallID = legacyIDs.claim(m.Name)
 		}
+		start := len(out)
+		if start > 1 {
+			out = append(out, ',')
+		}
+		if fast, ok := appendPlainChatMessage(out, m); ok {
+			out = fast
+			continue
+		}
 		items, err := chatMessageToResponsesItems(m, anthropicCache)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, items...)
+		if len(items) == 0 {
+			out = out[:start]
+			continue
+		}
+		for i := range items {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			raw, err := json.Marshal(&items[i])
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, raw...)
+		}
 	}
-	return out, nil
+	if len(out) == 1 {
+		return json.RawMessage("null"), nil
+	}
+	return append(out, ']'), nil
 }
 
 // legacyFunctionCallIDs pairs legacy function calls with their results. Legacy
@@ -243,32 +266,8 @@ func chatMessageToResponsesItems(m ChatMessage, anthropicCache bool) ([]Response
 // HTML escapes, and malformed input go through the normal decoder.
 // This is only used on immutable request-local content.
 func CanonicalChatText(raw json.RawMessage) bool {
-	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-		return false
-	}
-	text := raw[1 : len(raw)-1]
-	for i := 0; i < len(text); i++ {
-		switch ch := text[i]; ch {
-		case '\\':
-			i++
-			if i >= len(text) {
-				return false
-			}
-			switch text[i] {
-			case '"', '\\', 'b', 'f', 'n', 'r', 't':
-			default:
-				return false
-			}
-		case '"', '<', '>', '&':
-			return false
-		default:
-			if ch < 0x20 {
-				return false
-			}
-		}
-	}
-	// JavaScript line/paragraph separators are escaped even in valid UTF-8.
-	return utf8.Valid(text) && !bytes.Contains(text, []byte("\u2028")) && !bytes.Contains(text, []byte("\u2029"))
+	token, html := chatTextToken(raw)
+	return token != nil && len(token) == len(raw) && !html
 }
 
 // chatSystemToResponses converts a system or developer message, keeping its

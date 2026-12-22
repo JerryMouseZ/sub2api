@@ -105,7 +105,10 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	usageLogRepository := repository.NewUsageLogRepository(client, db)
 	usageBillingBatchRepository := repository.NewUsageBillingRepository(client, db)
 	usageBillingLaneCombiner := service.NewUsageBillingLaneCombiner(usageBillingBatchRepository)
-	usageBillingRepository := service.ProvideUsageBillingRepository(usageBillingLaneCombiner)
+	usageBillingRepository, err := service.ProvideConfiguredUsageBillingRepository(usageBillingLaneCombiner, configConfig)
+	if err != nil {
+		return nil, err
+	}
 	gatewayCache := repository.NewGatewayCache(redisClient)
 	pricingRemoteClient := repository.ProvidePricingRemoteClient(configConfig)
 	pricingService, err := service.ProvidePricingService(configConfig, pricingRemoteClient, db)

@@ -24,3 +24,9 @@ Dockerfile text eol=lf
 # ModelTrace verifies the exact embedded bytes against its pinned manifest.
 backend/internal/pkg/modeltrace/data/unified_bank.json text eol=lf
 backend/internal/pkg/modeltrace/data/shared_detector.bin binary
+
+# Replay frames and pinned test fixtures must keep the same bytes on Windows and Linux.
+backend/internal/service/testdata/anthropic_empty_max_tokens/*.sse text eol=lf
+backend/internal/pkg/modeltrace/data/manifest.json text eol=lf
+backend/internal/pkg/modeltrace/internal/lmfpd/templates.json text eol=lf
+backend/internal/pkg/modeltrace/testdata/lm-detector-parity.json text eol=lf

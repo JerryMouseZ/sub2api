@@ -220,7 +220,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 			if resp.StatusCode == http.StatusTooManyRequests {
 				s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
 			}
-			if attempt < maxAttempts && AllowGateway429Retry(ctx, resp.StatusCode, resp.Header, respBody) {
+			if attempt < maxAttempts && waitGateway429Retry(ctx, resp.StatusCode, resp.Header, respBody, geminiBackoffDelay(attempt)) {
 				upstreamReqID := resp.Header.Get(requestIDHeader)
 				if upstreamReqID == "" {
 					upstreamReqID = resp.Header.Get("x-goog-request-id")
@@ -239,7 +239,6 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 					Message:            upstreamMsg,
 				})
 				logger.LegacyPrintf("service.gemini_chat_completions", "Gemini account %d: upstream status %d, retry %d/%d", account.ID, resp.StatusCode, attempt, maxAttempts)
-				sleepGeminiBackoff(attempt)
 				continue
 			}
 			resp = &http.Response{

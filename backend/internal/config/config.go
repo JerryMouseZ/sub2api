@@ -1037,6 +1037,10 @@ func normalizeProxyProbeURLs(targets []ProbeURLConfig) ([]ProbeURLConfig, error)
 }
 
 type BillingConfig struct {
+	// A local write-ahead outbox persists ordinary balance usage before the
+	// database admission gate. Give each deployment its own persistent volume.
+	UsageOutboxEnabled            bool                 `mapstructure:"usage_outbox_enabled"`
+	UsageOutboxDirectory          string               `mapstructure:"usage_outbox_directory"`
 	BalanceMergeSettlementEnabled bool                 `mapstructure:"balance_merge_settlement_enabled"`
 	BalanceMergeSettlementUserIDs []int64              `mapstructure:"balance_merge_settlement_user_ids"`
 	CircuitBreaker                CircuitBreakerConfig `mapstructure:"circuit_breaker"`
@@ -2712,6 +2716,8 @@ func setDefaults() {
 	viper.SetDefault("billing.balance_merge_settlement_user_ids", []int64{})
 	viper.SetDefault("billing.user_platform_quota_cache_ttl_seconds", 86400)
 	viper.SetDefault("billing.user_platform_quota_sentinel_ttl_seconds", 3600)
+	viper.SetDefault("billing.usage_outbox_enabled", true)
+	viper.SetDefault("billing.usage_outbox_directory", "")
 	viper.SetDefault("billing.inflight_reservation.enabled", true)
 	viper.SetDefault("billing.inflight_reservation.aggregation_epoch", "")
 	viper.SetDefault("billing.inflight_reservation.ttl_seconds", 900)

@@ -27,10 +27,11 @@ const (
 	BillingStageVerify
 	BillingStageCache
 	BillingStageApply
+	BillingStageOutbox
 	billingStageCount
 )
 
-var billingStageNames = [billingStageCount]string{"prepare", "admission", "begin", "dedup", "queue", "effects", "quote", "usage", "commit", "verify", "cache", "apply"}
+var billingStageNames = [billingStageCount]string{"prepare", "admission", "begin", "dedup", "queue", "effects", "quote", "usage", "commit", "verify", "cache", "apply", "outbox"}
 
 type billingFailure struct {
 	stage    BillingStage
@@ -167,6 +168,7 @@ func ObserveBillingTransaction(started time.Time, err error) func() {
 }
 
 type BillingFailureStats struct {
+	Outbox           UsageOutboxStats  `json:"outbox"`
 	Billing          AdmissionStats    `json:"billing_sql"`
 	Routing          AdmissionStats    `json:"routing_sql"`
 	Since            time.Time         `json:"since"`
@@ -177,6 +179,7 @@ type BillingFailureStats struct {
 
 func UsageBillingFailureStats() BillingFailureStats {
 	stats := BillingFailureStats{
+		Outbox:          currentUsageOutbox.Load().stats(),
 		Since:           billingStatsSince,
 		FailuresByStage: make(map[string]uint64, len(billingFailures)),
 		Unknown:         billingUnknown.Load(), ReceiptConfirmed: billingReceiptsConfirmed.Load(),

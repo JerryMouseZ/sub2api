@@ -201,6 +201,9 @@ func ProvideUsageRecordWorkerPool(cfg *config.Config, billing UsageBillingReposi
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.billingRecoveryCancel = cancel
+	if direct, ok := billing.(*upstreamUsageBillingLanes); ok {
+		p.startUsageOutbox(ctx, direct, cache, auth)
+	}
 	p.startBalanceSettlements(ctx, cfg, billing, cache, settings)
 	p.lifecycleWg.Add(1)
 	go func() {

@@ -439,6 +439,7 @@ GET	/api/v1/admin/ops/request-errors/:id/upstream-errors	read	admin	none	false	t
 GET	/api/v1/admin/ops/requests	read	admin	none	false	true	ops.errors.read
 GET	/api/v1/admin/ops/runtime/alert	read	admin	none	false	true	-
 PUT	/api/v1/admin/ops/runtime/alert	write	admin	none	false	true	-
+GET	/api/v1/admin/ops/runtime/billing	read	admin	none	false	true	-
 GET	/api/v1/admin/ops/runtime/logging	read	admin	none	false	true	-
 PUT	/api/v1/admin/ops/runtime/logging	write	admin	none	false	true	-
 POST	/api/v1/admin/ops/runtime/logging/reset	write	admin	none	false	true	-

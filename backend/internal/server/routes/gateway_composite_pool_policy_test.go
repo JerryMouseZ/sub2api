@@ -174,9 +174,10 @@ type poolPolicyCapturedRequest struct {
 type captureUpstream struct {
 	service.HTTPUpstream
 
-	mu       sync.Mutex
-	captured []poolPolicyCapturedRequest
-	failHost map[string]bool
+	mu            sync.Mutex
+	captured      []poolPolicyCapturedRequest
+	failHost      map[string]bool
+	shortCooldown bool
 }
 
 func (u *captureUpstream) capture(req *http.Request, accountID int64) []byte {
@@ -203,11 +204,15 @@ func (u *captureUpstream) capturedSnapshot() []poolPolicyCapturedRequest {
 
 func (u *captureUpstream) respondFor(req *http.Request) *http.Response {
 	if u.failHost[req.URL.Hostname()] {
+		hint := "60"
+		if u.shortCooldown {
+			hint = "1"
+		}
 		return &http.Response{
 			StatusCode: http.StatusTooManyRequests,
 			Header: http.Header{
 				"Content-Type": []string{"application/json"},
-				"Retry-After":  []string{"60"},
+				"Retry-After":  []string{hint},
 			},
 			Body: io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited"}}`)),
 		}
@@ -239,6 +244,7 @@ func (u *captureUpstream) DoWithTLS(req *http.Request, _ string, accountID int64
 }
 
 type poolPolicyRouterInput struct {
+	settings        *service.SettingService
 	group           *service.Group
 	accounts        []service.Account
 	cache           *countingConcurrencyCache
@@ -335,7 +341,7 @@ func newCompositePoolPolicyTestRouter(t *testing.T, in poolPolicyRouterInput) (*
 		nil,
 		nil,
 		nil,
-		nil,
+		in.settings,
 		compositeResolver,
 		cfg,
 	)
@@ -476,14 +482,17 @@ func TestNonCompositePoolPreviousResponseIDStillForwards(t *testing.T) {
 // openai attempt 使用从 canonical body 新鲜 cap 的 medium——策略按 attempt
 // 应用、canonical body 不被改写。
 func TestCompositePoolReasoningPolicyCapAppliedPerAttempt(t *testing.T) {
-	upstream := &captureUpstream{failHost: map[string]bool{
+	upstream := &captureUpstream{shortCooldown: true, failHost: map[string]bool{
 		"deepseek-pool-fake.test": true,
 	}}
 	group := newPoolPolicyGroup(func(group *service.Group) {
 		group.MaxReasoningEffort = "medium"
 	})
 	router, _ := newCompositePoolPolicyTestRouter(t, poolPolicyRouterInput{
-		group: group,
+		// This test exercises the second attempt. Normal requests get no
+		// 429 replays unless the operator expressly enables them.
+		settings: singleRetryPoolSettings(),
+		group:    group,
 		accounts: []service.Account{
 			newPoolPolicyAccount(4211, service.PlatformDeepseek, 1),
 			newPoolPolicyAccount(4212, service.PlatformOpenAI, 2),
@@ -688,4 +697,24 @@ func TestCompositeCrossFamilyPool_BareResponsesCompactionTriggerNarrowsToOpenAIF
 		require.NotEqual(t, "anthropic-pool-fake.test", rec.host,
 			"compaction_trigger on bare /v1/responses must never route to generic Anthropic handler; resp=%s", w.Body.String())
 	}
+}
+
+func singleRetryPoolSettings() *service.SettingService {
+	return service.NewSettingService(&videoRouteSettingRepo{values: map[string]string{
+		service.SettingKeyRateLimit429CooldownSettings: `{"retry_count":1,"enabled":false,"cooldown_seconds":5}`,
+	}}, &config.Config{})
+}
+
+func TestCompositePool429DisabledByDefault(t *testing.T) {
+	upstream := &captureUpstream{shortCooldown: true, failHost: map[string]bool{"deepseek-pool-fake.test": true}}
+	router, _ := newCompositePoolPolicyTestRouter(t, poolPolicyRouterInput{
+		group: newPoolPolicyGroup(nil),
+		accounts: []service.Account{
+			newPoolPolicyAccount(4211, service.PlatformDeepseek, 1),
+			newPoolPolicyAccount(4212, service.PlatformOpenAI, 2),
+		}, upstream: upstream,
+	})
+	w := postPoolPolicyRequest(t, router, "/v1/chat/completions", `{"model":"deepseek-flash","messages":[{"role":"user","content":"hello"}],"stream":false}`)
+	require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
+	require.Len(t, upstream.capturedSnapshot(), 1)
 }

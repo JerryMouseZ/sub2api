@@ -245,7 +245,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					)
 					return
 				}
-				if !failoverErr.AllowGatewayRetry(c.Request.Context()) {
+				if failoverErr.IsGateway429(c.Request.Context()) && (switchCount >= maxAccountSwitches || !failoverErr.AllowGatewayRetry(c.Request.Context())) {
 					h.handleFailoverExhausted(c, failoverErr, c.Writer.Written())
 					return
 				}

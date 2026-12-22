@@ -344,7 +344,7 @@ func (h *OpenAIGatewayHandler) DeepseekTools(c *gin.Context, endpoint string) {
 			return
 		}
 		h.gatewayService.ReportOpenAIAccountScheduleResult(account, "", false, nil, forwardErr)
-		if !last.ShouldRetryNextAccount() || ctx.Err() != nil || !last.AllowGatewayRetry(ctx) {
+		if !last.ShouldRetryNextAccount() || ctx.Err() != nil || (last.IsGateway429(ctx) && (switches >= h.maxAccountSwitches || !last.AllowGatewayRetry(ctx))) {
 			break
 		}
 		failed[account.ID] = struct{}{}

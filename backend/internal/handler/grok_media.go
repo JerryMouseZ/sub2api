@@ -550,7 +550,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					h.handleFailoverExhausted(c, failoverErr, true)
 					return
 				}
-				if !forbiddenBudget.canRetry(failoverErr, switchCount) || !failoverErr.AllowGatewayRetry(c.Request.Context()) {
+				if !forbiddenBudget.canRetry(failoverErr, switchCount) {
 					h.handleFailoverExhausted(c, failoverErr, false)
 					return
 				}
@@ -561,8 +561,12 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				if failoverErr.RetryableOnSameAccount {
 					retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 					if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
+						retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
+						if !permitted {
+							h.handleFailoverExhausted(c, failoverErr, false)
+							return
+						}
 						sameAccountRetryCount[account.ID]++
-						retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 						reqLog.Warn("grok_media.pool_mode_same_account_retry",
 							zap.Int64("account_id", account.ID),
 							zap.Int("upstream_status", failoverErr.StatusCode),
@@ -578,6 +582,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 						}
 						continue
 					}
+				}
+				if failoverErr.IsGateway429(c.Request.Context()) && (switchCount >= maxAccountSwitches || !failoverErr.AllowGatewayRetry(c.Request.Context())) {
+					h.handleFailoverExhausted(c, failoverErr, false)
+					return
 				}
 				h.gatewayService.RecordOpenAIAccountSwitch()
 				failedAccountIDs[account.ID] = struct{}{}

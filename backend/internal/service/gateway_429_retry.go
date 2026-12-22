@@ -72,43 +72,71 @@ func gateway429From(ctx context.Context) *gateway429Budget {
 	return b
 }
 
-// AllowGateway429Retry must be checked once at each decision to replay a 429.
-// A lower-level loop that declines a retry leaves the exhausted budget in place
-// for the outer failover loop. Existing account limits can only narrow it.
-func AllowGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte) bool {
+// planGateway429Retry is called only after deciding that a replay is possible.
+// The caller owns the single wait. Never add a local backoff on top of an
+// upstream delay, or shorten a provider's hint to fit a deadline.
+func planGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration, deadline time.Time) (time.Duration, bool) {
 	if status != http.StatusTooManyRequests {
-		return true
+		return local, true
 	}
 	b := gateway429From(ctx)
 	if b == nil {
-		return true
+		return local, true
 	}
 	if ctx.Err() != nil || b.stopped.Load() {
-		return false
+		return 0, false
 	}
-	limit := b.settings.gateway429RetryCount(ctx)
-	b.limit.Store(int32(limit))
-	if int(b.used.Add(1)) > limit {
-		// Never revoke a permit already issued to a concurrent attempt.
-		return false
+	limit := int32(b.settings.gateway429RetryCount(ctx))
+	b.limit.Store(limit)
+	if ctx.Err() != nil || b.stopped.Load() || b.used.Load() >= limit {
+		return 0, false
 	}
-	// Never shorten a provider cooldown to fit a local retry window.
-	if delay, ok := parseUpstreamRetryAfterDelay(headers, body); ok && delay > 0 {
-		if until, ok := ctx.Deadline(); delay > openAIOAuth429MaxRetryDelay || (ok && time.Until(until) <= delay) {
-			// Some transports cannot preserve the original headers on failover.
-			// A rejected cooldown must remain terminal at the next layer.
-			b.stopped.Store(true)
-			return false
+	hint, _ := parseUpstreamRetryAfterDelay(headers, body)
+	delay := local
+	if hint > delay {
+		delay = hint
+	}
+	until, hasDeadline := ctx.Deadline()
+	if hint > openAIOAuth429MaxRetryDelay || (hasDeadline && time.Until(until) <= delay) || (!deadline.IsZero() && time.Until(deadline) <= delay) {
+		// A transport may not pass the headers to its caller on exhaustion.
+		b.stopped.Store(true)
+		return 0, false
+	}
+	for {
+		used := b.used.Load()
+		if used >= limit || b.stopped.Load() || ctx.Err() != nil {
+			return 0, false
 		}
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return false
-		case <-timer.C:
+		if b.used.CompareAndSwap(used, used+1) {
+			return delay, true
 		}
 	}
-	return ctx.Err() == nil && !b.stopped.Load()
+}
+
+// AllowGateway429Retry handles a switch with no separate local timer.
+func AllowGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte) bool {
+	return waitGateway429Retry(ctx, status, headers, body, 0)
+}
+
+func waitGateway429Retry(ctx context.Context, status int, headers http.Header, body []byte, local time.Duration) bool {
+	delay, ok := planGateway429Retry(ctx, status, headers, body, local, time.Time{})
+	if !ok || delay <= 0 {
+		return ok
+	}
+	return sleepWithContext(ctx, delay) == nil
+}
+
+// GatewayRetryDelay combines the provider and local timers for one actual
+// replay. Only same-account retries are constrained by the account deadline.
+func (e *UpstreamFailoverError) GatewayRetryDelay(ctx context.Context, local time.Duration, sameAccount bool) (time.Duration, bool) {
+	if e == nil {
+		return 0, false
+	}
+	var deadline time.Time
+	if sameAccount {
+		deadline = e.SameAccountRetryDeadline
+	}
+	return planGateway429Retry(ctx, e.StatusCode, e.ResponseHeaders, e.ResponseBody, local, deadline)
 }
 
 // GatewayRetryLogLimit reports the tighter of the provider and request limits

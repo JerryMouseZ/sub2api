@@ -23,6 +23,9 @@ import (
 
 // antigravityRetryLoopParams 重试循环的参数
 type antigravityRetryLoopParams struct {
+	// The shared request budget authorizes the replay; provider backoff
+	// owns the only timer, including hints carried in the response body.
+	retryFloor      time.Duration
 	ctx             context.Context
 	prefix          string
 	account         *Account
@@ -101,9 +104,11 @@ type smartRetryResult struct {
 // handleSmartRetry 处理 OAuth 账号的智能重试逻辑
 // 将 429/503 限流处理逻辑抽取为独立函数，减少 antigravityRetryLoop 的复杂度
 func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParams, resp *http.Response, respBody []byte, baseURL string, urlIdx int, availableURLs []string) *smartRetryResult {
-	retryAfter := time.Duration(0)
+	retryAfter := p.retryFloor
 	if p.account.Platform == PlatformAntigravity {
-		retryAfter = time.Until(antigravity429RetryAt(resp.StatusCode, resp.Header, respBody))
+		if until := time.Until(antigravity429RetryAt(resp.StatusCode, resp.Header, respBody)); until > retryAfter {
+			retryAfter = until
+		}
 	}
 	if retryAfter >= antigravityRateLimitThreshold {
 		return s.cooldownAndSwitchAntigravity429(p, resp, respBody, true)
@@ -272,7 +277,8 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 				_ = retryResp.Body.Close()
 			}
-			if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !AllowGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody) {
+			floor, permitted := planGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{})
+			if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !permitted {
 				return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
 			}
 
@@ -285,6 +291,9 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				if !newIsCapacity && (newShouldRetry || newShouldRateLimit) && newModelName == modelName && newWaitDuration > 0 {
 					waitDuration = newWaitDuration
 				}
+			}
+			if floor > waitDuration {
+				waitDuration = floor
 			}
 		}
 
@@ -495,7 +504,8 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 		lastRetryResp = retryResp
 		lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 		_ = retryResp.Body.Close()
-		if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !AllowGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody) {
+		floor, permitted := planGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody, 0, time.Time{})
+		if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !permitted {
 			return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
 		}
 
@@ -511,6 +521,12 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 					waitDuration = antigravitySmartRetryMinWait
 				}
 			}
+		}
+		if floor > antigravitySingleAccountSmartRetryTotalMaxWait-totalWaited {
+			return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
+		}
+		if floor > waitDuration {
+			waitDuration = floor
 		}
 	}
 
@@ -663,9 +679,10 @@ urlFallbackLoop:
 					}, nil)
 				}
 
-				// A request-wide 429 limit also precedes provider-specific URL
-				// fallback and smart retries. Preserve cooldown accounting.
-				if !AllowGateway429Retry(p.ctx, resp.StatusCode, resp.Header, respBody) {
+				// Reserve once, then combine the hint with the selected provider delay.
+				var permitted bool
+				p.retryFloor, permitted = planGateway429Retry(p.ctx, resp.StatusCode, resp.Header, respBody, 0, time.Time{})
+				if !permitted {
 					s.applyAntigravity429Cooldown(p, resp, respBody)
 					return nil, &AntigravityAccountSwitchError{
 						OriginalAccountID: p.account.ID,
@@ -728,9 +745,11 @@ urlFallbackLoop:
 							Detail:             getUpstreamDetail(respBody),
 						})
 						logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d retry=%d/%d body=%s", p.prefix, resp.StatusCode, attempt, antigravityMaxRetries, truncateForLog(respBody, 200))
-						minimumDelay := time.Duration(0)
+						minimumDelay := p.retryFloor
 						if p.account.Platform == PlatformAntigravity {
-							minimumDelay = time.Until(antigravity429RetryAt(resp.StatusCode, resp.Header, respBody))
+							if until := time.Until(antigravity429RetryAt(resp.StatusCode, resp.Header, respBody)); until > minimumDelay {
+								minimumDelay = until
+							}
 						}
 						if !sleepAntigravityBackoffWithContext(p.ctx, attempt, minimumDelay) {
 							logger.LegacyPrintf("service.antigravity_gateway", "%s status=context_canceled_during_backoff", p.prefix)

@@ -1416,6 +1416,11 @@ pricing:
 # 计费配置
 # =============================================================================
 billing:
+  # Persist priced personal token charges before PostgreSQL admission.
+  # Use a persistent local directory private to this deployment. Do not
+  # copy it between environments. Empty uses DATA_DIR/billing-outbox.
+  usage_outbox_enabled: true
+  usage_outbox_directory: ""
   circuit_breaker:
     # Enable circuit breaker for billing service
     # 启用计费服务熔断器

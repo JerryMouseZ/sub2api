@@ -404,15 +404,15 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						)
 						return
 					}
-					if !failoverErr.AllowGatewayRetry(c.Request.Context()) {
-						h.handleFailoverExhausted(c, failoverErr, c.Writer.Written())
-						return
-					}
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
+							retryDelay, permitted := failoverErr.GatewayRetryDelay(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID]+1), true)
+							if !permitted {
+								h.handleFailoverExhausted(c, failoverErr, c.Writer.Written())
+								return
+							}
 							sameAccountRetryCount[account.ID]++
-							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
@@ -429,6 +429,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 							}
 							continue
 						}
+					}
+					if failoverErr.IsGateway429(c.Request.Context()) && (switchCount >= maxAccountSwitches || !failoverErr.AllowGatewayRetry(c.Request.Context())) {
+						h.handleFailoverExhausted(c, failoverErr, c.Writer.Written())
+						return
 					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}

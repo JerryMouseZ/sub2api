@@ -52,9 +52,10 @@ type attemptPolicyCapturedRequest struct {
 type attemptPolicyUpstream struct {
 	service.HTTPUpstream
 
-	mu       sync.Mutex
-	captured []attemptPolicyCapturedRequest
-	failHost map[string]bool
+	mu            sync.Mutex
+	captured      []attemptPolicyCapturedRequest
+	failHost      map[string]bool
+	shortCooldown bool
 }
 
 func (u *attemptPolicyUpstream) capture(req *http.Request, accountID int64) []byte {
@@ -85,9 +86,13 @@ func (u *attemptPolicyUpstream) hosts() []string {
 
 func (u *attemptPolicyUpstream) respondFor(req *http.Request, body []byte) *http.Response {
 	if u.failHost[req.URL.Hostname()] {
+		hint := "60"
+		if u.shortCooldown {
+			hint = "1"
+		}
 		return &http.Response{
 			StatusCode: http.StatusTooManyRequests,
-			Header:     http.Header{"Content-Type": []string{"application/json"}, "Retry-After": []string{"60"}},
+			Header:     http.Header{"Content-Type": []string{"application/json"}, "Retry-After": []string{hint}},
 			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited"}}`)),
 		}
 	}
@@ -357,6 +362,7 @@ func newAttemptPolicyAccount(id int64, platform string, priority int, modelMappi
 }
 
 type attemptPolicyRouterInput struct {
+	settings    *service.SettingService
 	accounts    []service.Account
 	quotaCache  *attemptPolicyQuotaCache
 	rpmCache    *attemptPolicyRPMCache
@@ -469,7 +475,7 @@ func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInp
 		nil,
 		nil,
 		nil,
-		nil,
+		in.settings,
 		compositeResolver,
 		cfg,
 	)
@@ -613,7 +619,7 @@ func TestCompositePoolAttemptPolicyMappingOrderPerAttempt(t *testing.T) {
 		service.PlatformDeepseek: allowedAttemptPolicyEntry(now),
 		service.PlatformOpenAI:   allowedAttemptPolicyEntry(now),
 	}}
-	upstream := &attemptPolicyUpstream{failHost: map[string]bool{"deepseek-pool-fake.test": true}}
+	upstream := &attemptPolicyUpstream{shortCooldown: true, failHost: map[string]bool{"deepseek-pool-fake.test": true}}
 	// 渠道映射只配置在 openai 平台行：deepseek-flash → deepseek-pro。
 	channel := &service.Channel{
 		ID:                 1,
@@ -625,6 +631,9 @@ func TestCompositePoolAttemptPolicyMappingOrderPerAttempt(t *testing.T) {
 		},
 	}
 	router := newCompositePoolAttemptPolicyRouter(t, attemptPolicyRouterInput{
+		// This test exercises the second attempt. Normal requests get no
+		// 429 replays unless the operator expressly enables them.
+		settings: singleRetryPoolSettings(),
 		accounts: []service.Account{
 			// deepseek 账号首跳上游失败 → failover；其账号映射 deepseek-flash→deepseek-chat。
 			newAttemptPolicyAccount(4333, service.PlatformDeepseek, 1, map[string]any{"deepseek-flash": "deepseek-chat"}),

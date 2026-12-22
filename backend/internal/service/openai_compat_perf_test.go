@@ -128,3 +128,64 @@ func BenchmarkChatHotPath(b *testing.B) {
 		})
 	}
 }
+
+// Exercise history-heavy inputs separately from a single plain user string.
+func BenchmarkChatHistoryShapes(b *testing.B) {
+	for _, tc := range []struct {
+		typ   string
+		n     int
+		text  string
+		array bool
+	}{
+		{"multi", 40, "plain sample data 0123456789", false},
+		{"escaped", 40, "中文代码示例\nif (foo < bar && baz > 1) { return \"ok\"; }\n", false},
+		{"parts", 40, "test example 嵌套文本 0123456789", true},
+	} {
+		msgs := []map[string]any{}
+		unit, _ := json.Marshal(tc.text)
+		size := 1457 * 1024 / tc.n
+		for i := 0; i < tc.n; i++ {
+			raw := strings.Repeat(tc.text, size/(len(unit)-2))
+			var value any = raw
+			if tc.array {
+				value = []map[string]string{{"type": "text", "text": raw}}
+			}
+			role := "user"
+			if i == 0 {
+				role = "system"
+			} else if i%2 == 0 {
+				role = "assistant"
+			}
+			msgs = append(msgs, map[string]any{"role": role, "content": value})
+		}
+		body, err := json.Marshal(map[string]any{"model": "gpt-6.3-astra", "stream": true, "messages": msgs})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.typ, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				var req apicompat.ChatCompletionsRequest
+				if err := parseChatRequestForBridge(body, PlatformOpenAI, &req); err != nil {
+					b.Fatal(err)
+				}
+				if deriveCompatPromptCacheKey(&req, req.Model) == "" {
+					b.Fatal("empty")
+				}
+				r, err := chatCompletionsToResponses(nil, &req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				buf, err := json.Marshal(r)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, _, err = normalizeGPT6ResponsesSampling(buf, req.Model); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(len(body)), "bytes/req")
+		})
+	}
+}

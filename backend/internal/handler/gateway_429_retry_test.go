@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -112,6 +113,44 @@ func TestGateway429ExhaustionBeatsCapacityMapping(t *testing.T) {
 			require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
 			require.NotContains(t, rec.Body.String(), "PRIVATE_UPSTREAM")
 			require.Equal(t, "3", rec.Header().Get("Retry-After"))
+		})
+	}
+}
+
+// Keep both clocks virtual. A one-second Retry-After and a one-second
+// same-account backoff represent the same interval.
+func TestGateway429SingleWait(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		same             bool
+		local, remaining time.Duration
+		switches, limit  int
+		want             time.Duration
+		action           FailoverAction
+	}{
+		{"same", true, time.Second, 4 * time.Second, 1, 1, time.Second, FailoverContinue},
+		{"fits_only_once", true, time.Second, 1500 * time.Millisecond, 1, 1, time.Second, FailoverContinue},
+		{"longer_local", true, 2 * time.Second, 3 * time.Second, 1, 1, 2 * time.Second, FailoverContinue},
+		{"switch", false, 0, 2 * time.Second, 1, 1, time.Second, FailoverContinue},
+		{"exhausted_switches", false, 0, 2 * time.Second, 0, 1, 0, FailoverExhausted},
+		{"no_retries", true, time.Second, 4 * time.Second, 1, 0, 0, FailoverExhausted},
+		{"insufficient_time", true, time.Second, 900 * time.Millisecond, 1, 1, 0, FailoverExhausted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tc.remaining)
+				defer cancel()
+				ctx = service.WithGateway429Budget(ctx, service.NewSettingService(&gateway429Repo{count: tc.limit}, nil))
+				state := NewFailoverState(tc.switches, false)
+				fail := &service.UpstreamFailoverError{StatusCode: 429, ResponseHeaders: http.Header{"Retry-After": {"1"}}, RetryableOnSameAccount: tc.same, SameAccountRetryDelay: tc.local}
+				start := time.Now()
+				require.Equal(t, tc.action, state.HandleFailoverError(ctx, nil, 1, service.PlatformOpenAI, 1, fail))
+				require.Equal(t, tc.want, time.Since(start))
+				require.NoError(t, ctx.Err())
+				if tc.action == FailoverContinue {
+					require.False(t, fail.AllowGatewayRetry(ctx))
+				}
+			})
 		})
 	}
 }

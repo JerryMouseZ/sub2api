@@ -75,3 +75,20 @@ func TestGateway429StatusUnaffectedByCapacityMapping(t *testing.T) {
 	require.False(t, err.IsGateway429(ctx))
 	require.True(t, err.AllowGatewayRetry(ctx))
 }
+
+func TestGateway429PlanRespectsProviderAndLocalDeadline(t *testing.T) {
+	settings := NewSettingService(newMockSettingRepo(), nil)
+	require.NoError(t, settings.SetRateLimit429CooldownSettings(t.Context(), &RateLimit429CooldownSettings{RetryCount: 1}))
+	fresh := func() context.Context { return WithGateway429Budget(t.Context(), settings) }
+	e := &UpstreamFailoverError{StatusCode: 429, ResponseHeaders: http.Header{"Retry-After": {"2"}}, SameAccountRetryDeadline: time.Now().Add(time.Second)}
+	_, ok := e.GatewayRetryDelay(fresh(), time.Second, true)
+	require.False(t, ok)
+	ctx := fresh()
+	d, ok := e.GatewayRetryDelay(ctx, 50*time.Millisecond, false)
+	require.True(t, ok)
+	require.Equal(t, 2*time.Second, d)
+	require.False(t, e.AllowGatewayRetry(ctx))
+	d, ok = planGateway429Retry(ctx, 503, nil, nil, time.Second, time.Time{})
+	require.True(t, ok)
+	require.Equal(t, time.Second, d)
+}

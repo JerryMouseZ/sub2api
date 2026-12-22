@@ -288,7 +288,7 @@ func (s *FailoverState) HandleFailoverError(
 		return FailoverCanceled
 	}
 	s.LastFailoverErr = failoverErr
-	if failoverErr == nil || !failoverErr.ShouldRetryNextAccount() || !failoverErr.AllowGatewayRetry(ctx) {
+	if failoverErr == nil || !failoverErr.ShouldRetryNextAccount() {
 		return FailoverExhausted
 	}
 
@@ -296,6 +296,21 @@ func (s *FailoverState) HandleFailoverError(
 	retryCount := s.SameAccountRetryCount[accountID]
 	sameAccountRetry := sameAccountRetryAllowed(failoverErr, retryCount, retryLimit)
 	if !sameAccountRetry && failoverErr.SameAccountRetryOnly() {
+		return FailoverExhausted
+	}
+	// Pick exactly one action before consuming the shared budget. In particular
+	// a terminal 429 never waits just to learn that switching is exhausted.
+	var retryDelay time.Duration
+	if sameAccountRetry {
+		retryDelay = sameAccountRetryDelayFor(failoverErr, retryCount+1)
+	} else if platform == service.PlatformAntigravity {
+		retryDelay = time.Duration(s.SwitchCount) * time.Second
+	}
+	if !sameAccountRetry && s.SwitchCount >= s.MaxSwitches && failoverErr.IsGateway429(ctx) {
+		return FailoverExhausted
+	}
+	retryDelay, allowed := failoverErr.GatewayRetryDelay(ctx, retryDelay, sameAccountRetry)
+	if !allowed {
 		return FailoverExhausted
 	}
 	if needForceCacheBilling(s.hasBoundSession, failoverErr, sameAccountRetry) {
@@ -306,7 +321,6 @@ func (s *FailoverState) HandleFailoverError(
 	// 重试次数上限 retryLimit 由调用方传入（账号级 pool_mode_retry_count 配置）。
 	if sameAccountRetry {
 		s.SameAccountRetryCount[accountID]++
-		retryDelay := sameAccountRetryDelayFor(failoverErr, s.SameAccountRetryCount[accountID])
 		retryFields := appendUpstreamRetryAfterField([]zap.Field{
 			zap.Int64("account_id", accountID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
@@ -348,14 +362,9 @@ func (s *FailoverState) HandleFailoverError(
 	}, failoverErr)
 	logger.FromContext(ctx).Warn("gateway.failover_switch_account", switchFields...)
 
-	// Antigravity 平台换号线性递增延时
-	if platform == service.PlatformAntigravity {
-		delay := time.Duration(s.SwitchCount-1) * time.Second
-		if !sleepWithContext(ctx, delay) {
-			return FailoverCanceled
-		}
+	if retryDelay > 0 && !sleepWithContext(ctx, retryDelay) {
+		return FailoverCanceled
 	}
-
 	return FailoverContinue
 }
 
