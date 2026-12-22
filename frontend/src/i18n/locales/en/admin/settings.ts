@@ -181,7 +181,7 @@ export default {
           enabled: 'Enable Risk Control',
           enabledHint: 'When off, the admin sidebar entry is hidden and gateway moderation is skipped.',
           cyberSessionBlock: 'Cyber session auto-block',
-          cyberSessionBlockHint: 'When enabled, locally block an upstream cyber_policy hit for the TTL when an explicit session ID is available. Without a session ID, an identical retry is blocked using a fingerprint of the visible request content; other requests still go upstream. IP, client type, cache keys and history length never identify a blocked session.',
+          cyberSessionBlockHint: 'When enabled, sessions hit by upstream cyber_policy or Claude Safeguard are blocked locally for the TTL. Without a session ID, identical retries are matched by a fingerprint of visible request content. Other requests remain unaffected; IP, client type, cache keys and history length never identify a blocked session.',
           riskControlUserAllowlist: 'Risk control allowlist',
           riskControlUserAllowlistHint: 'Enter any email keyword to search for matching users. Allowlisted users will not trigger account bans or local blocking, but upstream restrictions still apply. This feature is typically used for trusted downstream relays.',
           cyberSessionBlockTTL: 'Block TTL (seconds)',
@@ -625,6 +625,8 @@ export default {
       gatewayForwarding: {
         omitEncryptedHistory409: 'Omit encrypted content on 409',
         omitEncryptedHistory409Hint: 'Off by default. HTTP Responses and WebSocket turns proven unsent can automatically continue on an eligible account from the available readable task and completed tool results, starting a new upstream conversation when needed. Old opaque history may be lost; no confirmation or new client session is required. When enabled, successfully delivered tasks may retain readable context in the internal shared store for up to 30 minutes, limited to eight records and 512 KiB per user/API key, solely for the same task. Context bodies are not logged. Requests with no readable clues, uncertain delivery or store failures remain protected. Already-sent generations and completed tools are not automatically replayed; upstream acceptance is not guaranteed.',
+        sameUserContinuation: 'Continue across API keys and groups for the same user',
+        sameUserContinuationHint: 'Off by default. Requires “Omit encrypted content on 409”. HTTP Responses can verify client-supplied tool searches for the same user, session, model and task after a key or group change. Only new, valid records qualify. The index expires within 30 minutes. Permissions and billing follow the new key and group. Some encrypted context may be lost.',
         omitEncryptedHistory400: 'Lossy encrypted history recovery on 400',
         omitEncryptedHistory400Hint: 'Off by default. After an explicit encrypted-content HTTP 400 on native Responses, if normal recovery cannot succeed, allow one additional same-account attempt, no later than upstream send 3. Omit ciphertext before the current readable task, preserving readable text and tool relationships. Omitted context is lost and continuation is not guaranteed. Eligible requests following 409 omission are supported. Excludes current encrypted tasks, compaction, server-side pointers, WebSockets, HTTP 200 stream errors, existing output and uncertain delivery.',
         title: 'Request Forwarding',

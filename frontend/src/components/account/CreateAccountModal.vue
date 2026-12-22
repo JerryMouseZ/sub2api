@@ -306,6 +306,11 @@
         </div>
       </div>
 
+      <div v-if="form.platform === 'gateway' && authStore.isAdmin && !props.mediaKind" class="rounded-lg border border-primary-200 p-3 text-sm dark:border-primary-800">
+        <button type="button" class="btn btn-secondary" data-testid="open-upstream-pool" @click="openUpstreamPool">{{ t('upstreamPools.switchToPool') }}</button>
+        <UpstreamPoolNotice :user-id="authStore.user?.id" />
+        <p class="mt-2 text-gray-500">{{ t('upstreamPools.switchHint') }}</p>
+      </div>
       <GatewayAccountFields v-if="form.platform === 'gateway'" v-model:kind="gatewayKind" v-model:base-url="gatewayBaseUrl"
         v-model:api-key="gatewayApiKey" v-model:probe="upstreamBillingAutoProbeEnabled" />
       <GatewayModelSettings v-if="form.platform === 'gateway'" v-model:models="allowedModels" v-model:mappings="modelMappings"
@@ -4027,6 +4032,7 @@
       <CodexVideoReadSettings
         v-if="showVideoSettings"
         :user-id="authStore.user?.id"
+        :api-key="form.type === 'apikey'"
         v-model:mode="videoMode"
         v-model:audio="videoAudio"
         scope="create"
@@ -4682,6 +4688,7 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import MatureProviderImport, { type ProviderSelection } from './MatureProviderImport.vue'
 import GatewayAccountFields from './GatewayAccountFields.vue'
 import NewFeatureBadge from '@/components/common/NewFeatureBadge.vue'
+import UpstreamPoolNotice from './UpstreamPoolNotice.vue'
 import OpenAIProxySettings from '@/components/account/OpenAIProxySettings.vue'
 import { NEW_FEATURE_NOTICES } from '@/constants/newFeatureNotices'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
@@ -4874,6 +4881,7 @@ const props = defineProps<Props>()
 const emit = defineEmits<{
   close: []
   'retry-proxies': []
+  'start-pool': [seed: { kind: 'sub2api' | 'new_api'; name: string; url: string; key: string; concurrency: number; groups: number[]; models: string[] }]
   created: []
 }>()
 
@@ -5432,8 +5440,9 @@ const codexCLIOnlyAppServerEnabled = ref(false)
 const codexRequestCompressionEnabled = ref(false)
 const videoMode = ref<VideoReadMode>('inherit')
 const videoAudio = ref(false)
-const showVideoSettings = computed(() => form.platform === 'openai' && form.type === 'oauth'
-  && !isOpenAIBPSOAuth.value && !openaiPassthroughEnabled.value)
+const showVideoSettings = computed(() => form.platform === 'openai' && (
+  form.type === 'apikey' || (form.type === 'oauth' && !isOpenAIBPSOAuth.value && !openaiPassthroughEnabled.value)
+))
 
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
@@ -6030,6 +6039,9 @@ watch(
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
       codexRequestCompressionEnabled.value = false
+      videoMode.value = category === 'apikey' && platform === 'openai' ? 'disabled' : 'inherit'
+      videoAudio.value = false
+    } else if (platform === 'openai') {
       videoMode.value = 'inherit'
       videoAudio.value = false
     }
@@ -6646,6 +6658,13 @@ const resetForm = () => {
   clearMixedChannelDialog()
 }
 
+function openUpstreamPool() {
+  emit('start-pool', {
+    kind: gatewayKind.value, name: form.name.trim(), url: gatewayBaseUrl.value.trim(),
+    key: gatewayApiKey.value.trim(), concurrency: form.concurrency, groups: [...form.group_ids], models: [...allowedModels.value]
+  })
+}
+
 const handleClose = () => {
   if (twoFABusy.value) return
   antigravityMixedChannelConfirmed.value = false
@@ -6745,7 +6764,8 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     delete extra.codex_request_compression
   }
   if (showVideoSettings.value) {
-    writeVideoReadMode(extra, videoMode.value)
+    if (form.type === 'apikey' && videoMode.value === 'disabled') writeVideoReadMode(extra, 'inherit')
+    else writeVideoReadMode(extra, videoMode.value)
     if (videoAudio.value) extra.codex_video_read_audio = true
   }
   // 收敛是显式 opt-in：off 即默认值，不落键；device/session/full 必须显式写入，

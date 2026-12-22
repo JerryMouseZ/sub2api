@@ -181,7 +181,7 @@ export default {
           enabled: '启用风控中心',
           enabledHint: '关闭后管理员侧边栏入口隐藏，网关内容审计不会执行。',
           cyberSessionBlock: 'cyber 会话自动屏蔽',
-          cyberSessionBlockHint: '开启后，对携带明确会话 ID 且被上游网络安全策略(cyber_policy)拦截的会话，在 TTL 内执行本地屏蔽。缺少会话 ID 时，会用请求中可见内容的指纹拦截完全相同的重试；其它请求仍由上游审核。不根据 IP、客户端类型、缓存 key 或历史长度推断封锁。',
+          cyberSessionBlockHint: '开启后，被上游网络安全策略（cyber_policy / Claude Safeguard）拦截的会话将在 TTL 内被本地屏蔽。缺少会话 ID 时，会用可见请求内容的指纹匹配完全相同的重试；其它请求不受影响。不根据 IP、客户端类型、缓存 key 或历史长度推断封锁。',
           riskControlUserAllowlist: '风控白名单',
           riskControlUserAllowlistHint: '输入任意邮箱关键词进行模糊搜索。 白名单中的用户不会触发封号或本地屏蔽，但仍然无法突破上游拦截。该功能通常用于可信的下游中转站。',
           cyberSessionBlockTTL: '屏蔽时长(秒)',
@@ -618,6 +618,8 @@ export default {
       gatewayForwarding: {
         omitEncryptedHistory409: '409 省略加密内容',
         omitEncryptedHistory409Hint: '默认关闭。HTTP Responses 和已确认当前轮尚未发送的 WebSocket 可基于现存可读任务及已完成工具结果，自动选择合格账号并在需要时建立新的上游会话；旧不可读历史可能丢失，无需确认或重开客户端会话。启用后，成功交付的任务可在内部共享存储保留最多 30 分钟的可读上下文，每个用户/API Key 最多八条、合计 512 KiB，仅供同一任务恢复，不写正文日志。无可读线索、交付未确认和存储故障仍受保护。不会自动重放已发送的生成或已完成工具，不能保证上游接受。',
+        sameUserContinuation: '同一用户跨 Key、跨分组续聊',
+        sameUserContinuationHint: '默认关闭，需同时开启「409 省略加密内容」。同一用户在同一会话中切换 Key 或分组后，HTTP Responses 可核验客户端带回的同模型、同任务工具搜索记录。仅对开启后建立且仍有效的记录生效，索引最长保留 30 分钟。权限和计费按新 Key 和分组执行，部分加密上下文可能丢失。',
         omitEncryptedHistory400: '400 加密历史有损恢复',
         omitEncryptedHistory400Hint: '默认关闭。原生 HTTP Responses 明确返回加密内容无效的 400、常规恢复未成功时，最多增加一次同账号恢复，且本次恢复不得超过第 3 次上游发送。省略当前可读任务之前的旧密文，保留可读文本和工具关系；被省略的上下文将丢失，不保证续接成功。支持 409 省略后的合格请求。当前加密任务、压缩状态、服务端会话指针、WebSocket、200 流内错误、已有输出和交付不确定不适用。',
         title: '请求转发行为',

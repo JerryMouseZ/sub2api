@@ -383,6 +383,7 @@ type UpdateSettingsRequest struct {
 	GrokDefaultBaseURLMode               *string `json:"grok_default_base_url_mode"`
 	GrokVideoSourceURLEnabled            *bool   `json:"grok_video_source_url_enabled"`
 	OpenAI409OmitEncryptedHistoryEnabled *bool   `json:"openai_409_omit_encrypted_history_enabled"`
+	OpenAISameUserContinuationEnabled    *bool   `json:"openai_same_user_continuation_enabled"`
 	OpenAI400OmitEncryptedHistoryEnabled *bool   `json:"openai_400_omit_encrypted_history_enabled"`
 
 	// Available Channels feature switch (user-facing)
@@ -696,7 +697,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
-	// 安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
+	// totp_enabled 是值类型。省略时持久化层会跳过该键，审计也应使用原值，
+	// 避免将未提交的零值误报为关闭 TOTP。
+	if _, keep := omitted[service.SettingKeyTotpEnabled]; keep {
+		req.TotpEnabled = previousSettings.TotpEnabled
+	}
+
+	// 其余安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
 	// 用不含新字段的全量 payload 保存设置时把安全开关静默重置。
 	sessionBindingEnabled := previousSettings.SessionBindingEnabled
 	if req.SessionBindingEnabled != nil {
@@ -2516,6 +2523,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.OpenAI409OmitEncryptedHistoryEnabled
 		}(),
+		OpenAISameUserContinuationEnabled: func() bool {
+			if req.OpenAISameUserContinuationEnabled != nil {
+				return *req.OpenAISameUserContinuationEnabled
+			}
+			return previousSettings.OpenAISameUserContinuationEnabled
+		}(),
 		OpenAI400OmitEncryptedHistoryEnabled: func() bool {
 			if req.OpenAI400OmitEncryptedHistoryEnabled != nil {
 				return *req.OpenAI400OmitEncryptedHistoryEnabled
@@ -3095,6 +3108,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		GrokDefaultBaseURLMode:               updatedSettings.GrokDefaultBaseURLMode,
 		GrokVideoSourceURLEnabled:            updatedSettings.GrokVideoSourceURLEnabled,
 		OpenAI409OmitEncryptedHistoryEnabled: updatedSettings.OpenAI409OmitEncryptedHistoryEnabled,
+		OpenAISameUserContinuationEnabled:    updatedSettings.OpenAISameUserContinuationEnabled,
 		OpenAI400OmitEncryptedHistoryEnabled: updatedSettings.OpenAI400OmitEncryptedHistoryEnabled,
 
 		AvailableChannelsEnabled:         updatedSettings.AvailableChannelsEnabled,
