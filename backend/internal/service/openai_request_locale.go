@@ -2,6 +2,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"regexp"
 	"strconv"
@@ -104,7 +105,19 @@ func normalizeOpenAIRequestLocale(ctx context.Context, account *Account, body []
 	return normalizeOpenAIRequestLocaleTimezone(ctx, account, body, transport, account.OpenAIRequestTimezone())
 }
 
+// Both supported shapes require the ASCII token "timezone". A JSON string
+// may spell any lowercase letter as a Unicode escape, including inside a
+// web_search tool key or an XML tag. In that case use the full parser.
+func mayRewriteOpenAITimezone(body []byte) bool {
+	return bytes.Contains(body, []byte("timezone")) ||
+		bytes.Contains(body, []byte(`\u006`)) || bytes.Contains(body, []byte(`\u007`))
+}
+
 func normalizeOpenAIRequestLocaleTimezone(ctx context.Context, account *Account, body []byte, transport, timezone string) []byte {
+	// Debug logs distinguish a missing field from missing environment metadata.
+	if !logger.FromContext(ctx).Core().Enabled(zap.DebugLevel) && !mayRewriteOpenAITimezone(body) {
+		return body
+	}
 	if !isAllowedOpenAIRequestTimezone(timezone) {
 		return body
 	}

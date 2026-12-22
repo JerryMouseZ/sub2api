@@ -119,6 +119,34 @@ func rewriteRequestTimezoneHeaders(headers http.Header, timezone string) {
 	}
 }
 
+// The upstream builder owns an immutable wire payload. Keep the fast path
+// on GetBody itself so a middleware replacing it cannot reuse stale bytes.
+// Each replay has its own cursor. The payload already backs the HTTP body.
+type openAIWireReplay struct {
+	*bytes.Reader
+	data []byte
+}
+
+func (r *openAIWireReplay) Close() error { return nil }
+
+func openAIWireGetBody(body []byte) func() (io.ReadCloser, error) {
+	return func() (io.ReadCloser, error) {
+		return &openAIWireReplay{Reader: bytes.NewReader(body), data: body}, nil
+	}
+}
+
+func readOpenAIWireBody(getBody func() (io.ReadCloser, error)) ([]byte, error) {
+	reader, err := getBody()
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	if replay, ok := reader.(*openAIWireReplay); ok && replay.Len() == len(replay.data) {
+		return replay.data, nil
+	}
+	return io.ReadAll(reader)
+}
+
 // BindOpenAIRequestTimezone runs after the HTTP transport selects its actual
 // proxy, including regional routing and runtime fallback. It never mutates the
 // caller's request, so retries start from the original timezone values.
@@ -145,18 +173,13 @@ func BindOpenAIRequestTimezone(req *http.Request, proxy string) (*http.Request, 
 	if req.GetBody == nil || (req.Header.Get("Content-Type") != "" && !strings.HasPrefix(strings.ToLower(req.Header.Get("Content-Type")), "application/json")) {
 		return clone, nil
 	}
-	reader, err := req.GetBody()
-	if err != nil {
-		return nil, err
-	}
-	body, err := io.ReadAll(reader)
-	_ = reader.Close()
+	body, err := readOpenAIWireBody(req.GetBody)
 	if err != nil {
 		return nil, err
 	}
 	body = normalizeOpenAIRequestLocaleTimezone(req.Context(), b.account, body, "http", name)
 	clone.Body = &requestTimezoneBody{Reader: bytes.NewReader(body), original: req.Body}
-	clone.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	clone.GetBody = openAIWireGetBody(body)
 	clone.ContentLength = int64(len(body))
 	return clone, nil
 }
