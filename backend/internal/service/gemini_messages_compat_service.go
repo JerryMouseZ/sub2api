@@ -933,7 +933,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
 			}
 			retryAttempt := attempt - signatureRetryStage
-			if retryAttempt < maxAttempts {
+			if retryAttempt < maxAttempts && AllowGateway429Retry(ctx, resp.StatusCode, resp.Header, respBody) {
 				upstreamReqID := resp.Header.Get(requestIDHeader)
 				if upstreamReqID == "" {
 					upstreamReqID = resp.Header.Get("x-goog-request-id")
@@ -1480,7 +1480,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			if resp.StatusCode == 429 {
 				s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
 			}
-			if attempt < maxAttempts {
+			if attempt < maxAttempts && AllowGateway429Retry(ctx, resp.StatusCode, resp.Header, respBody) {
 				upstreamReqID := resp.Header.Get(requestIDHeader)
 				if upstreamReqID == "" {
 					upstreamReqID = resp.Header.Get("x-goog-request-id")

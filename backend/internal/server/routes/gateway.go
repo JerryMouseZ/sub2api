@@ -83,7 +83,11 @@ func RegisterGatewayRoutes(
 		captureTraffic = func(c *gin.Context) { c.Next() }
 	}
 
-	endpointNorm := handler.InboundEndpointMiddleware()
+	normalizeEndpoint := handler.InboundEndpointMiddleware()
+	endpointNorm := func(c *gin.Context) {
+		c.Request = c.Request.WithContext(service.WithGateway429Budget(c.Request.Context(), settingService))
+		normalizeEndpoint(c)
+	}
 	compositeTarget := compositeTargetPlatformMiddleware(compositeResolver, h.Gateway.GeminiResponsesContinuationOwner)
 	compositeGeminiTarget := compositeGeminiTargetPlatformMiddleware(compositeResolver)
 

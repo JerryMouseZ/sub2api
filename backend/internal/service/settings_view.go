@@ -696,6 +696,8 @@ type RateLimit429CooldownSettings struct {
 	Enabled bool `json:"enabled"`
 	// CooldownSeconds 默认回避时长（秒）
 	CooldownSeconds int `json:"cooldown_seconds"`
+	// RetryCount is a per-request ceiling on extra attempts after a 429, independent of cooldown.
+	RetryCount int `json:"retry_count"`
 }
 
 // OpenAIImagesOAuthUnavailableCooldownSettings controls how long an OAuth account's image capability is paused when unavailable.

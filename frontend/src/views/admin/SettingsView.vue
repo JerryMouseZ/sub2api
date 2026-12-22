@@ -110,6 +110,12 @@
                   class="settings-tab-badge"
                 />
                 <NewFeatureBadge
+                  v-if="tab.key === 'gateway'"
+                  :notice-id="NEW_FEATURE_NOTICES.gateway429RetryCount"
+                  :user-id="authStore.user?.id"
+                  class="settings-tab-badge"
+                />
+                <NewFeatureBadge
                   v-if="tab.key === 'payment'"
                   :notice-id="NEW_FEATURE_NOTICES.bepusdtPayment"
                   :user-id="authStore.user?.id"
@@ -371,6 +377,7 @@
             >
               <h2 id="settings-section-rate-limit429cooldown" tabindex="-1" class="text-lg font-semibold text-gray-900 dark:text-white">
                 {{ t("admin.settings.rateLimit429Cooldown.title") }}
+                <NewFeatureBadge :notice-id="NEW_FEATURE_NOTICES.gateway429RetryCount" :user-id="authStore.user?.id" class="ml-2 align-middle" />
               </h2>
               <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
                 {{ t("admin.settings.rateLimit429Cooldown.description") }}
@@ -388,6 +395,30 @@
               </div>
 
               <template v-else>
+                <div class="border-b border-gray-100 pb-4 dark:border-dark-700">
+                  <label for="gateway-429-retry-count" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.rateLimit429Cooldown.retryCount") }}
+                  </label>
+                  <input
+                    id="gateway-429-retry-count"
+                    v-model.number="rateLimit429CooldownForm.retry_count"
+                    type="number"
+                    min="0"
+                    max="10"
+                    step="1"
+                    required
+                    class="input w-32"
+                    aria-describedby="gateway-429-retry-help"
+                    :aria-invalid="!rateLimit429RetryValid"
+                  />
+                  <p id="gateway-429-retry-help" class="mt-1.5 text-xs"
+                     :class="rateLimit429RetryValid ? 'text-gray-500 dark:text-gray-400' : 'text-red-600 dark:text-red-400'">
+                    {{ t(rateLimit429RetryValid
+                      ? "admin.settings.rateLimit429Cooldown.retryHint"
+                      : "admin.settings.rateLimit429Cooldown.retryInvalid") }}
+                  </p>
+                </div>
+
                 <div class="flex items-center justify-between">
                   <div>
                     <label class="font-medium text-gray-900 dark:text-white">{{
@@ -437,7 +468,7 @@
                   <button
                     type="button"
                     @click="saveRateLimit429CooldownSettings"
-                    :disabled="rateLimit429CooldownSaving"
+                    :disabled="rateLimit429CooldownSaving || !rateLimit429RetryValid"
                     class="btn btn-primary btn-sm"
                   >
                     <svg
@@ -10264,6 +10295,11 @@ const rateLimit429CooldownSaving = ref(false);
 const rateLimit429CooldownForm = reactive({
   enabled: true,
   cooldown_seconds: 5,
+  retry_count: 0,
+});
+const rateLimit429RetryValid = computed(() => {
+  const n = rateLimit429CooldownForm.retry_count;
+  return Number.isInteger(n) && n >= 0 && n <= 10;
 });
 
 // Panel API Rate Limit 状态
@@ -13567,11 +13603,13 @@ async function loadRateLimit429CooldownSettings() {
 }
 
 async function saveRateLimit429CooldownSettings() {
+  if (!rateLimit429RetryValid.value || rateLimit429CooldownSaving.value) return;
   rateLimit429CooldownSaving.value = true;
   try {
     const updated = await adminAPI.settings.updateRateLimit429CooldownSettings({
       enabled: rateLimit429CooldownForm.enabled,
       cooldown_seconds: rateLimit429CooldownForm.cooldown_seconds,
+      retry_count: rateLimit429CooldownForm.retry_count,
     });
     Object.assign(rateLimit429CooldownForm, updated);
     appStore.showSuccess(t("admin.settings.rateLimit429Cooldown.saved"));

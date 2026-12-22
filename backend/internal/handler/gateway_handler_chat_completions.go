@@ -670,6 +670,10 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 	if streamStarted {
 		return
 	}
+	if gatewayRateLimited(c, lastErr, h.cfg) {
+		h.chatCompletionsErrorResponse(c, http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage)
+		return
+	}
 	if lastErr != nil {
 		applyRateLimitRetryAfter(c, lastErr, h.cfg)
 	}

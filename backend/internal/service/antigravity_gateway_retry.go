@@ -272,7 +272,7 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 				_ = retryResp.Body.Close()
 			}
-			if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() {
+			if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !AllowGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody) {
 				return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
 			}
 
@@ -495,7 +495,7 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 		lastRetryResp = retryResp
 		lastRetryBody, _ = io.ReadAll(io.LimitReader(retryResp.Body, 8<<10))
 		_ = retryResp.Body.Close()
-		if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() {
+		if !antigravity429RetryAt(retryResp.StatusCode, retryResp.Header, nil).IsZero() || !AllowGateway429Retry(p.ctx, retryResp.StatusCode, retryResp.Header, lastRetryBody) {
 			return s.cooldownAndSwitchAntigravity429(p, retryResp, lastRetryBody, true)
 		}
 
@@ -661,6 +661,20 @@ urlFallbackLoop:
 						Header:     resp.Header.Clone(),
 						Body:       io.NopCloser(bytes.NewReader(respBody)),
 					}, nil)
+				}
+
+				// A request-wide 429 limit also precedes provider-specific URL
+				// fallback and smart retries. Preserve cooldown accounting.
+				if !AllowGateway429Retry(p.ctx, resp.StatusCode, resp.Header, respBody) {
+					s.applyAntigravity429Cooldown(p, resp, respBody)
+					return nil, &AntigravityAccountSwitchError{
+						OriginalAccountID: p.account.ID,
+						RateLimitedModel:  p.requestedModel,
+						IsStickySession:   p.isStickySession,
+						upstream429: &UpstreamFailoverError{
+							StatusCode: resp.StatusCode, ResponseHeaders: resp.Header.Clone(), ResponseBody: respBody,
+						},
+					}
 				}
 
 				// ★ 统一入口：自定义错误码 + 临时不可调度

@@ -781,6 +781,9 @@ func (s *SettingService) GetRateLimit429CooldownSettings(ctx context.Context) (*
 		return DefaultRateLimit429CooldownSettings(), nil
 	}
 
+	if settings.RetryCount < 0 || settings.RetryCount > MaxGateway429Retries {
+		settings.RetryCount = 0
+	}
 	if settings.CooldownSeconds < 1 {
 		settings.CooldownSeconds = 1
 	}
@@ -797,6 +800,9 @@ func (s *SettingService) SetRateLimit429CooldownSettings(ctx context.Context, se
 		return fmt.Errorf("settings cannot be nil")
 	}
 
+	if settings.RetryCount < 0 || settings.RetryCount > MaxGateway429Retries {
+		return fmt.Errorf("retry_count must be between 0 and %d", MaxGateway429Retries)
+	}
 	if settings.CooldownSeconds < 1 || settings.CooldownSeconds > 7200 {
 		if settings.Enabled {
 			return fmt.Errorf("cooldown_seconds must be between 1-7200")
@@ -809,7 +815,11 @@ func (s *SettingService) SetRateLimit429CooldownSettings(ctx context.Context, se
 		return fmt.Errorf("marshal 429 cooldown settings: %w", err)
 	}
 
-	return s.settingRepo.Set(ctx, SettingKeyRateLimit429CooldownSettings, string(data))
+	if err := s.settingRepo.Set(ctx, SettingKeyRateLimit429CooldownSettings, string(data)); err != nil {
+		return err
+	}
+	s.retry429.store(settings.RetryCount)
+	return nil
 }
 
 func (s *SettingService) GetOpenAIImagesOAuthUnavailableCooldownSettings(ctx context.Context) (*OpenAIImagesOAuthUnavailableCooldownSettings, error) {

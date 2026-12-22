@@ -550,7 +550,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					h.handleFailoverExhausted(c, failoverErr, true)
 					return
 				}
-				if !forbiddenBudget.canRetry(failoverErr, switchCount) {
+				if !forbiddenBudget.canRetry(failoverErr, switchCount) || !failoverErr.AllowGatewayRetry(c.Request.Context()) {
 					h.handleFailoverExhausted(c, failoverErr, false)
 					return
 				}

@@ -1683,7 +1683,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
-					if !forbiddenBudget.canRetry(failoverErr, switchCount) {
+					if !forbiddenBudget.canRetry(failoverErr, switchCount) || !failoverErr.AllowGatewayRetry(c.Request.Context()) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -2416,7 +2416,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, nil), false, nil, err)
 					}
-					if !forbiddenBudget.canRetry(failoverErr, switchCount) {
+					if !forbiddenBudget.canRetry(failoverErr, switchCount) || !failoverErr.AllowGatewayRetry(c.Request.Context()) {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -2566,6 +2566,10 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 
 // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if gatewayRateLimited(c, failoverErr, h.cfg) {
+		h.anthropicStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage, streamStarted || c.Writer.Written())
+		return
+	}
 	if failoverErr != nil {
 		applyRateLimitRetryAfter(c, failoverErr, h.cfg)
 	}
@@ -4309,6 +4313,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
+				if !failoverErr.AllowGatewayRetry(ctx) {
+					releaseTurnSlots()
+					closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+					return
+				}
 				if handleWSFailover(account, failoverErr) {
 					continue
 				}
@@ -4941,6 +4950,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if !service.OpenAIWSIngressCanFailover(ctx, c) {
 					return
 				}
+				if !failoverErr.AllowGatewayRetry(ctx) {
+					releaseTurnSlots()
+					closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+					return
+				}
 				retryPayload, retryCurrentTurn := service.OpenAIWSCurrentTurnRetryPayload(err)
 				nextAttemptMessage, retrySafe := openAIWSNextAttemptMessage(wsAttemptMessage, retryPayload, retryCurrentTurn)
 				if !retrySafe {
@@ -5317,6 +5331,10 @@ func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error,
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if gatewayRateLimited(c, failoverErr, h.cfg) {
+		h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage, streamStarted || c.Writer.Written())
+		return
+	}
 	if failoverErr == nil {
 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
 		return

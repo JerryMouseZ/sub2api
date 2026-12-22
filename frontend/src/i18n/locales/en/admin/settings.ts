@@ -1335,14 +1335,17 @@ export default {
         saveFailed: 'Failed to save overload cooldown settings'
       },
       rateLimit429Cooldown: {
-        title: '429 Default Cooldown',
-        description: 'Configure the default account cooldown when upstream returns 429 without an explicit reset time',
+        title: '429 retries and account cooldown',
+        description: 'Set the per-request retry limit and fallback account cooldown independently.',
+        retryCount: '429 retry count',
+        retryHint: 'Set to 0 to return the first upstream 429 without retrying or switching accounts. With 1–10 retries, attempts and account switches share one limit per request. Upstream cooldowns and request deadlines still apply.',
+        retryInvalid: 'Enter a whole number from 0 to 10.',
         enabled: 'Enable 429 Default Cooldown',
         enabledHint: 'Pause account scheduling when a 429 has no reset time, then auto-recover after cooldown',
         cooldownSeconds: 'Cooldown Duration (seconds)',
         cooldownSecondsHint: 'Default cooldown duration (1-7200 seconds); explicit upstream reset times still take precedence',
-        saved: '429 default cooldown settings saved',
-        saveFailed: 'Failed to save 429 default cooldown settings'
+        saved: '429 settings saved',
+        saveFailed: 'Failed to save 429 settings'
       },
       streamTimeout: {
         title: 'Stream Timeout Handling',

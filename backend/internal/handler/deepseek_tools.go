@@ -344,7 +344,7 @@ func (h *OpenAIGatewayHandler) DeepseekTools(c *gin.Context, endpoint string) {
 			return
 		}
 		h.gatewayService.ReportOpenAIAccountScheduleResult(account, "", false, nil, forwardErr)
-		if !last.ShouldRetryNextAccount() || ctx.Err() != nil {
+		if !last.ShouldRetryNextAccount() || ctx.Err() != nil || !last.AllowGatewayRetry(ctx) {
 			break
 		}
 		failed[account.ID] = struct{}{}
@@ -356,6 +356,10 @@ func (h *OpenAIGatewayHandler) DeepseekTools(c *gin.Context, endpoint string) {
 			return
 		}
 		write(c, http.StatusServiceUnavailable, "api_error", "No available DeepSeek accounts")
+		return
+	}
+	if gatewayRateLimited(c, last, h.cfg) {
+		write(c, http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage)
 		return
 	}
 	copyForkRetryAfter(c, last.ResponseHeaders)

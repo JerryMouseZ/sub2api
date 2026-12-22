@@ -2323,6 +2323,10 @@ func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotT
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
+	if gatewayRateLimited(c, failoverErr, h.cfg) {
+		h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage, streamStarted || c.Writer.Written())
+		return
+	}
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
 	if failoverErr.Reason == service.AnthropicPrechargeRejectedReason || failoverErr.Reason == service.AnthropicSensitiveForbiddenReason {

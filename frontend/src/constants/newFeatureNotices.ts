@@ -24,6 +24,7 @@ export const NEW_FEATURE_NOTICES = {
   loadBalancerForceUpgrade: 'load-balancer-force-upgrade-initial-announcement',
   poolErrorGuard: 'account-pool-error-rate-threshold-20261210',
   balanceMergeSettlement: 'balance-merge-settlement-v1',
+  gateway429RetryCount: 'gateway-429-retry-count-v1',
   upstreamBalanceRecovery: 'upstream-balance-recovery-20261210',
   mediaGeneration: 'media-generation-workspace-20261208',
   grokSkipServerErrorPause: 'grok-skip-server-error-pause-20261208',

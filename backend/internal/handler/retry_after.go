@@ -10,6 +10,21 @@ import (
 	"time"
 )
 
+const gatewayRateLimitMessage = "Upstream rate limit exceeded, please retry later"
+
+// gatewayRateLimited is only for a received 429. Prefer the protocol's safe
+// rate-limit response over a generic exhaustion, passthrough, or capacity error.
+func gatewayRateLimited(c *gin.Context, err *service.UpstreamFailoverError, cfg *config.Config) bool {
+	if c == nil || c.Request == nil || !err.IsGateway429(c.Request.Context()) {
+		return false
+	}
+	service.SetOpsUpstreamError(c, http.StatusTooManyRequests, gatewayRateLimitMessage, "")
+	if !c.Writer.Written() {
+		service.SetUpstreamRateLimitRetryAfter(c, err.StatusCode, err.ResponseHeaders, err.ResponseBody, cfg)
+	}
+	return true
+}
+
 // applyRateLimitRetryAfter forwards an upstream rate-limit cooldown hint to the
 // downstream error response. Only explicit upstream 429s qualify: capacity-shed
 // and generic 5xx responses advertise long windows that clients would honor by

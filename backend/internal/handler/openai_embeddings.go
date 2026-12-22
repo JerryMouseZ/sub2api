@@ -245,6 +245,10 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					)
 					return
 				}
+				if !failoverErr.AllowGatewayRetry(c.Request.Context()) {
+					h.handleFailoverExhausted(c, failoverErr, c.Writer.Written())
+					return
+				}
 				h.gatewayService.RecordOpenAIAccountSwitch()
 				failedAccountIDs[account.ID] = struct{}{}
 				lastFailoverErr = failoverErr

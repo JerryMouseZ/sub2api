@@ -192,7 +192,11 @@ func (h *OpenAIGatewayHandler) serveGrokVoiceWebSocket(c *gin.Context, ws grokVo
 			release()
 			release = nil
 			failoverErr := service.GrokRealtimeFailoverError(account, statusCode, responseHeaders, responseBody)
-			if !forbiddenBudget.canRetry(failoverErr, upstreamSwitchCount) {
+			if !forbiddenBudget.canRetry(failoverErr, upstreamSwitchCount) || !failoverErr.AllowGatewayRetry(c.Request.Context()) {
+				if gatewayRateLimited(c, failoverErr, h.cfg) {
+					h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage)
+					return
+				}
 				break
 			}
 			upstreamSwitchCount++
@@ -403,7 +407,7 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 		}
 		var failoverErr *service.UpstreamFailoverError
 		if errors.As(forwardErr, &failoverErr) {
-			if c.Writer.Written() || !forbiddenBudget.canRetry(failoverErr, upstreamSwitchCount) {
+			if c.Writer.Written() || !forbiddenBudget.canRetry(failoverErr, upstreamSwitchCount) || !failoverErr.AllowGatewayRetry(c.Request.Context()) {
 				h.handleFailoverExhausted(c, failoverErr, c.Writer.Written())
 				return
 			}

@@ -1500,6 +1500,7 @@ export async function updateOverloadCooldownSettings(
 // ==================== 429 Rate Limit Cooldown Settings ====================
 
 export interface RateLimit429CooldownSettings {
+  retry_count: number;
   enabled: boolean;
   cooldown_seconds: number;
 }

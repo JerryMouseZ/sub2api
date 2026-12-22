@@ -130,6 +130,7 @@ func (h *SettingHandler) GetRateLimit429CooldownSettings(c *gin.Context) {
 	}
 
 	response.Success(c, dto.RateLimit429CooldownSettings{
+		RetryCount:      settings.RetryCount,
 		Enabled:         settings.Enabled,
 		CooldownSeconds: settings.CooldownSeconds,
 	})
@@ -137,6 +138,7 @@ func (h *SettingHandler) GetRateLimit429CooldownSettings(c *gin.Context) {
 
 // UpdateRateLimit429CooldownSettingsRequest 更新429默认回避配置请求
 type UpdateRateLimit429CooldownSettingsRequest struct {
+	RetryCount      *int `json:"retry_count"`
 	Enabled         bool `json:"enabled"`
 	CooldownSeconds int  `json:"cooldown_seconds"`
 }
@@ -150,7 +152,18 @@ func (h *SettingHandler) UpdateRateLimit429CooldownSettings(c *gin.Context) {
 		return
 	}
 
+	// Older admin clients only send cooldown fields. Omission must not
+	// erase a positive ceiling, and an explicit zero must disable retries.
+	if req.RetryCount == nil {
+		current, err := h.settingService.GetRateLimit429CooldownSettings(c.Request.Context())
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		req.RetryCount = &current.RetryCount
+	}
 	settings := &service.RateLimit429CooldownSettings{
+		RetryCount:      *req.RetryCount,
 		Enabled:         req.Enabled,
 		CooldownSeconds: req.CooldownSeconds,
 	}
@@ -167,6 +180,7 @@ func (h *SettingHandler) UpdateRateLimit429CooldownSettings(c *gin.Context) {
 	}
 
 	response.Success(c, dto.RateLimit429CooldownSettings{
+		RetryCount:      updatedSettings.RetryCount,
 		Enabled:         updatedSettings.Enabled,
 		CooldownSeconds: updatedSettings.CooldownSeconds,
 	})

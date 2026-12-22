@@ -1329,14 +1329,17 @@ export default {
         saveFailed: '保存过载冷却设置失败'
       },
       rateLimit429Cooldown: {
-        title: '429 默认回避',
-        description: '配置上游返回 429 且没有明确重置时间时的默认账号回避策略',
+        title: '429 重试与账号回避',
+        description: '分别设置单次请求的重试上限和账号的默认回避时间，两项独立生效。',
+        retryCount: '429 重试次数',
+        retryHint: '填 0 时，首次收到上游 429 就返回 429，不重试或切换账号。填 1–10 时，同一请求的重试与账号切换共享此上限，仍受上游冷却时间和请求时限约束。',
+        retryInvalid: '请输入 0 至 10 之间的整数。',
         enabled: '启用 429 默认回避',
         enabledHint: '收到无重置时间的 429 时暂停该账号调度，冷却后自动恢复',
         cooldownSeconds: '回避时长（秒）',
         cooldownSecondsHint: '默认回避持续时间（1-7200 秒）；上游返回明确 reset 时仍优先使用上游时间',
-        saved: '429 默认回避设置保存成功',
-        saveFailed: '保存 429 默认回避设置失败'
+        saved: '429 设置已保存',
+        saveFailed: '保存 429 设置失败'
       },
       streamTimeout: {
         title: '流超时处理',

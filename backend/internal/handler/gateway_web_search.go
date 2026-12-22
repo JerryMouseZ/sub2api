@@ -210,7 +210,11 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 			break
 		}
 		var failoverErr *service.UpstreamFailoverError
-		if !errors.As(err, &failoverErr) || !failoverErr.ShouldRetryNextAccount() {
+		if !errors.As(err, &failoverErr) || !failoverErr.ShouldRetryNextAccount() || !failoverErr.AllowGatewayRetry(c.Request.Context()) {
+			if gatewayRateLimited(c, failoverErr, h.cfg) {
+				c.JSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"type": "rate_limit_error", "message": gatewayRateLimitMessage}})
+				return
+			}
 			break
 		}
 		failedAccounts[account.ID] = struct{}{}

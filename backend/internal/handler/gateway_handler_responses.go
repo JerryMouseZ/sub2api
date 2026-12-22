@@ -780,7 +780,9 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		service.SetOpsUpstreamError(c, lastErr.StatusCode, service.ExtractUpstreamErrorMessage(lastErr.ResponseBody), "")
 		status, code, message = http.StatusServiceUnavailable, "api_error", "No available accounts"
 	}
-	if lastErr != nil && lastErr.IsCredentialFailure() {
+	if gatewayRateLimited(c, lastErr, h.cfg) {
+		status, code, message = http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage
+	} else if lastErr != nil && lastErr.IsCredentialFailure() {
 		status, message = credentialFailoverClientResponse(lastErr)
 	} else if lastErr != nil && lastErr.IsOpenAICapacityShed() && strings.TrimSpace(lastErr.ClientMessage) != "" {
 		status = lastErr.ClientStatusCode

@@ -938,6 +938,30 @@ describe("admin SettingsView payment visible method controls", () => {
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
+  it("saves an explicit zero 429 retry count independently of the account cooldown", async () => {
+    getRateLimit429CooldownSettings.mockResolvedValue({ enabled: false, cooldown_seconds: 9, retry_count: 2 });
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    const input = wrapper.get("#gateway-429-retry-count");
+    expect((input.element as HTMLInputElement).value).toBe("2");
+    const card = input.element.closest(".card")!;
+    const save = card.querySelector<HTMLButtonElement>("button.btn-primary")!;
+    for (const invalid of ["-1", "1.5", "11", ""]) {
+      await input.setValue(invalid);
+      expect(save.disabled).toBe(true);
+    }
+    await input.setValue("0");
+    expect(save.disabled).toBe(false);
+    save.click();
+    await flushPromises();
+    expect(updateRateLimit429CooldownSettings).toHaveBeenCalledWith({
+      enabled: false, cooldown_seconds: 9, retry_count: 0,
+    });
+    expect((input.element as HTMLInputElement).value).toBe("0");
+    wrapper.unmount();
+  });
+
   it("offers DeepSeek alongside existing search providers and saves its settings", async () => {
     getWebSearchEmulationConfig.mockResolvedValue({ enabled: true, providers: [] });
     const wrapper = mountView();
@@ -1104,11 +1128,12 @@ describe("admin SettingsView payment visible method controls", () => {
     reloaded.unmount();
   });
 
-  it("shares the balance merge notice across gateway entries and reloads", async () => {
+  it.each([NEW_FEATURE_NOTICES.balanceMergeSettlement, NEW_FEATURE_NOTICES.gateway429RetryCount])(
+    "shares the %s notice across gateway entries and reloads", async (noticeId) => {
     const wrapper = mountView();
     await flushPromises();
     const badges = wrapper.findAllComponents(NewFeatureBadge)
-      .filter(badge => badge.props("noticeId") === NEW_FEATURE_NOTICES.balanceMergeSettlement);
+      .filter(badge => badge.props("noticeId") === noticeId);
     expect(badges).toHaveLength(2);
     await badges[1]!.trigger("click");
     await flushPromises();
@@ -1117,7 +1142,7 @@ describe("admin SettingsView payment visible method controls", () => {
     const reloaded = mountView();
     await flushPromises();
     expect(reloaded.findAllComponents(NewFeatureBadge)
-      .filter(badge => badge.props("noticeId") === NEW_FEATURE_NOTICES.balanceMergeSettlement)
+      .filter(badge => badge.props("noticeId") === noticeId)
       .flatMap(badge => badge.findAll('[data-testid="new-feature-badge"]'))).toHaveLength(0);
     reloaded.unmount();
   });
@@ -1155,8 +1180,8 @@ describe("admin SettingsView payment visible method controls", () => {
     await tabBadge("gateway").trigger("click");
     await flushPromises();
 
-    // The five gateway notices each occupy their own place in tab flow.
-    for (let remaining = 4; remaining > 0; remaining--) {
+    // The six gateway notices each occupy their own place in tab flow.
+    for (let remaining = 5; remaining > 0; remaining--) {
       expect(tabBadge("gateway").exists()).toBe(true);
       await tabBadge("gateway").trigger("click");
       await flushPromises();
