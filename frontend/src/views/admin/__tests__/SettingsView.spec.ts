@@ -938,6 +938,21 @@ describe("admin SettingsView payment visible method controls", () => {
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
+  it("does not overwrite 429 settings when loading fails and supports a legacy value on retry", async () => {
+    getRateLimit429CooldownSettings.mockRejectedValueOnce(new Error("unavailable"));
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    expect(wrapper.find("#gateway-429-retry-count").exists()).toBe(false);
+    const card = wrapper.get("#settings-section-rate-limit429cooldown").element.closest(".card")!;
+    const retry = card.querySelector<HTMLButtonElement>('[role="alert"] button')!;
+    retry.click();
+    await flushPromises();
+    expect(wrapper.get<HTMLInputElement>("#gateway-429-retry-count").element.value).toBe("0");
+    expect(updateRateLimit429CooldownSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
   it("saves an explicit zero 429 retry count independently of the account cooldown", async () => {
     getRateLimit429CooldownSettings.mockResolvedValue({ enabled: false, cooldown_seconds: 9, retry_count: 2 });
     const wrapper = mountView();

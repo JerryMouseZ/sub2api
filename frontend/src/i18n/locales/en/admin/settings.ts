@@ -1335,6 +1335,7 @@ export default {
         saveFailed: 'Failed to save overload cooldown settings'
       },
       rateLimit429Cooldown: {
+        loadFailed: 'Could not load the 429 settings. Please try again.',
         title: '429 retries and account cooldown',
         description: 'Set the per-request retry limit and fallback account cooldown independently.',
         retryCount: '429 retry count',

@@ -1701,7 +1701,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
+								zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
 								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
@@ -2430,7 +2430,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
+								zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
 								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
@@ -5939,6 +5939,12 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 		}
 	}
 
+	if c != nil && c.Request != nil && failoverErr.IsGateway429(c.Request.Context()) {
+		// An upgraded connection cannot change its HTTP handshake status.
+		// Return the same terminal 429 as an in-band error before closing.
+		intendedStatus, errorType, errorCode = http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded"
+		message, closeStatus, writeErrorFrame = gatewayRateLimitMessage, coderws.StatusTryAgainLater, true
+	}
 	if failoverErr != nil {
 		if code, safeMessage, ok := service.OpenAIUpstreamRecoveryRateLimit(failoverErr.StatusCode, failoverErr.ResponseBody); ok {
 			errorCode, message = code, safeMessage

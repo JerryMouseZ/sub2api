@@ -40,6 +40,14 @@ func TestAdmin429RetrySetting(t *testing.T) {
 		return n.Int()
 	}
 	require.Zero(t, call("", 200))
+	require.EqualValues(t, 1, call(`{"retry_count":1}`, 200))
+	stored, err := svc.GetRateLimit429CooldownSettings(t.Context())
+	require.NoError(t, err)
+	require.True(t, stored.Enabled)
+	require.Equal(t, 15, stored.CooldownSeconds)
+	call("{}", 400)
+	call("null", 400)
+
 	require.EqualValues(t, 2, call(`{"enabled":false,"cooldown_seconds":15,"retry_count":2}`, 200))
 	require.EqualValues(t, 2, call(`{"enabled":true,"cooldown_seconds":10}`, 200))
 	for _, bad := range []string{"-1", "11", "0.4", `"2"`} {

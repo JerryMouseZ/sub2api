@@ -24,6 +24,8 @@ func TestGateway429RetryLimitAndLiveUpdate(t *testing.T) {
 	require.True(t, (&UpstreamFailoverError{StatusCode: 503}).AllowGatewayRetry(ctx))
 	require.True(t, AllowGateway429Retry(ctx, 429, nil, nil))
 	require.True(t, fail.AllowGatewayRetry(WithGateway429Budget(ctx, service)))
+	require.Equal(t, 2, fail.GatewayRetryLogLimit(ctx, -1))
+	require.Equal(t, 1, fail.GatewayRetryLogLimit(ctx, 1))
 	require.False(t, fail.AllowGatewayRetry(ctx))
 	require.True(t, fail.AllowGatewayRetry(WithGateway429Budget(t.Context(), service)))
 	require.NoError(t, service.SetRateLimit429CooldownSettings(t.Context(), &RateLimit429CooldownSettings{RetryCount: 0}))
@@ -48,6 +50,7 @@ func TestGateway429BudgetConcurrentAndDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(WithGateway429Budget(t.Context(), svc), time.Second)
 	defer cancel()
 	require.False(t, AllowGateway429Retry(ctx, 429, http.Header{"Retry-After": {"5"}}, nil))
+	require.False(t, AllowGateway429Retry(ctx, 429, nil, nil), "outer loop must honor a rejected upstream hint")
 	require.NoError(t, ctx.Err())
 	cancel()
 	require.False(t, AllowGateway429Retry(ctx, 429, nil, nil))
@@ -60,4 +63,15 @@ func TestGateway429LegacySettingsAndInvalidCounts(t *testing.T) {
 		svc := NewSettingService(repo, nil)
 		require.False(t, AllowGateway429Retry(WithGateway429Budget(t.Context(), svc), 429, nil, nil), raw)
 	}
+}
+
+func TestGateway429StatusUnaffectedByCapacityMapping(t *testing.T) {
+	ctx := WithGateway429Budget(t.Context(), nil)
+	err := &UpstreamFailoverError{StatusCode: 429, ClientStatusCode: 503, RequestScopedTransient: true, RetryableOnSameAccount: true}
+	require.True(t, err.IsGateway429(ctx))
+	require.False(t, err.AllowGatewayRetry(ctx))
+	require.False(t, err.IsGateway429(t.Context()))
+	err.StatusCode = 503
+	require.False(t, err.IsGateway429(ctx))
+	require.True(t, err.AllowGatewayRetry(ctx))
 }

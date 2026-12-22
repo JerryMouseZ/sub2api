@@ -1329,6 +1329,7 @@ export default {
         saveFailed: '保存过载冷却设置失败'
       },
       rateLimit429Cooldown: {
+        loadFailed: '读取 429 设置失败，请重试。',
         title: '429 重试与账号回避',
         description: '分别设置单次请求的重试上限和账号的默认回避时间，两项独立生效。',
         retryCount: '429 重试次数',

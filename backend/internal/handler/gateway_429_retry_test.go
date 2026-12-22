@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,4 +84,34 @@ func TestGateway429BudgetStopsCommonFailover(t *testing.T) {
 	require.Empty(t, state.SameAccountRetryCount)
 	require.Zero(t, state.SwitchCount)
 	require.Same(t, err, state.LastFailoverErr)
+}
+
+func TestGateway429ExhaustionBeatsCapacityMapping(t *testing.T) {
+	for _, route := range []string{"openai", "messages", "chat", "responses", "generic", "gemini"} {
+		t.Run(route, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequestWithContext(service.WithGateway429Budget(t.Context(), nil), http.MethodPost, "/v1/chat/completions", nil)
+			f := &service.UpstreamFailoverError{StatusCode: 429, ClientStatusCode: 503, ClientMessage: "PRIVATE_UPSTREAM", RequestScopedTransient: true, ResponseHeaders: http.Header{"Retry-After": {"3"}}}
+			oa := new(OpenAIGatewayHandler)
+			g := new(GatewayHandler)
+			switch route {
+			case "openai":
+				oa.handleFailoverExhausted(c, f, false)
+			case "messages":
+				oa.handleAnthropicFailoverExhausted(c, f, false)
+			case "chat":
+				g.handleCCFailoverExhausted(c, f, false)
+			case "responses":
+				g.handleResponsesFailoverExhausted(c, f, false)
+			case "generic":
+				g.handleFailoverExhausted(c, f, service.PlatformAnthropic, false)
+			case "gemini":
+				g.handleGeminiFailoverExhausted(c, f)
+			}
+			require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+			require.NotContains(t, rec.Body.String(), "PRIVATE_UPSTREAM")
+			require.Equal(t, "3", rec.Header().Get("Retry-After"))
+		})
+	}
 }

@@ -51,6 +51,8 @@ type gateway429Key struct{}
 type gateway429Budget struct {
 	settings *SettingService
 	used     atomic.Int32
+	limit    atomic.Int32
+	stopped  atomic.Bool
 }
 
 // WithGateway429Budget installs one shared limit across transport attempts,
@@ -81,12 +83,21 @@ func AllowGateway429Retry(ctx context.Context, status int, headers http.Header, 
 	if b == nil {
 		return true
 	}
-	if ctx.Err() != nil || int(b.used.Add(1)) > b.settings.gateway429RetryCount(ctx) {
+	if ctx.Err() != nil || b.stopped.Load() {
+		return false
+	}
+	limit := b.settings.gateway429RetryCount(ctx)
+	b.limit.Store(int32(limit))
+	if int(b.used.Add(1)) > limit {
+		// Never revoke a permit already issued to a concurrent attempt.
 		return false
 	}
 	// Never shorten a provider cooldown to fit a local retry window.
 	if delay, ok := parseUpstreamRetryAfterDelay(headers, body); ok && delay > 0 {
 		if until, ok := ctx.Deadline(); delay > openAIOAuth429MaxRetryDelay || (ok && time.Until(until) <= delay) {
+			// Some transports cannot preserve the original headers on failover.
+			// A rejected cooldown must remain terminal at the next layer.
+			b.stopped.Store(true)
 			return false
 		}
 		timer := time.NewTimer(delay)
@@ -97,7 +108,24 @@ func AllowGateway429Retry(ctx context.Context, status int, headers http.Header, 
 		case <-timer.C:
 		}
 	}
-	return ctx.Err() == nil
+	return ctx.Err() == nil && !b.stopped.Load()
+}
+
+// GatewayRetryLogLimit reports the tighter of the provider and request limits
+// after admission. Deadline-only OAuth retries used to appear as -1.
+func (e *UpstreamFailoverError) GatewayRetryLogLimit(ctx context.Context, local int) int {
+	if e == nil || e.StatusCode != http.StatusTooManyRequests {
+		return local
+	}
+	b := gateway429From(ctx)
+	if b == nil {
+		return local
+	}
+	n := int(b.limit.Load())
+	if local < 0 || local > n {
+		return n
+	}
+	return local
 }
 
 func (e *UpstreamFailoverError) AllowGatewayRetry(ctx context.Context) bool {

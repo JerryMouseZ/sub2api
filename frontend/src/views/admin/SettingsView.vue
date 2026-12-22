@@ -394,6 +394,14 @@
                 {{ t("common.loading") }}
               </div>
 
+              <div v-else-if="rateLimit429LoadFailed" class="flex items-center gap-3" role="alert">
+                <span class="text-sm text-red-600 dark:text-red-400">
+                  {{ t("admin.settings.rateLimit429Cooldown.loadFailed") }}
+                </span>
+                <button type="button" class="btn btn-secondary btn-sm" @click="loadRateLimit429CooldownSettings">
+                  {{ t("common.retry") }}
+                </button>
+              </div>
               <template v-else>
                 <div class="border-b border-gray-100 pb-4 dark:border-dark-700">
                   <label for="gateway-429-retry-count" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -10291,6 +10299,7 @@ const overloadCooldownForm = reactive({
 
 // Rate Limit Cooldown (429) 状态
 const rateLimit429CooldownLoading = ref(true);
+const rateLimit429LoadFailed = ref(false);
 const rateLimit429CooldownSaving = ref(false);
 const rateLimit429CooldownForm = reactive({
   enabled: true,
@@ -13592,11 +13601,12 @@ async function savePanelRateLimitSettings() {
 // Rate Limit Cooldown (429) 方法
 async function loadRateLimit429CooldownSettings() {
   rateLimit429CooldownLoading.value = true;
+  rateLimit429LoadFailed.value = false;
   try {
     const settings = await adminAPI.settings.getRateLimit429CooldownSettings();
-    Object.assign(rateLimit429CooldownForm, settings);
+    Object.assign(rateLimit429CooldownForm, { retry_count: 0 }, settings);
   } catch (_error: unknown) {
-    // Silent fail - settings will use defaults
+    rateLimit429LoadFailed.value = true;
   } finally {
     rateLimit429CooldownLoading.value = false;
   }

@@ -311,7 +311,7 @@ func (s *FailoverState) HandleFailoverError(
 			zap.Int64("account_id", accountID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
 			zap.Int("same_account_retry_count", s.SameAccountRetryCount[accountID]),
-			zap.Int("same_account_retry_max", sameAccountRetryLogLimit(failoverErr, retryLimit)),
+			zap.Int("same_account_retry_max", failoverErr.GatewayRetryLogLimit(ctx, sameAccountRetryLogLimit(failoverErr, retryLimit))),
 			zap.Duration("retry_delay", retryDelay),
 			zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
 		}, failoverErr)

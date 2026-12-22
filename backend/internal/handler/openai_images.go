@@ -416,7 +416,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
+								zap.Int("retry_limit", failoverErr.GatewayRetryLogLimit(c.Request.Context(), sameAccountRetryLogLimit(failoverErr, retryLimit))),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
 								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
