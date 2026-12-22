@@ -1,6 +1,6 @@
 # 网关 429 重试、计费诊断和大请求处理
 
-本分支已合入 2.31.0。以下优化不增加 PostgreSQL 迁移。旧版本升级仍需执行 2.31.0 自带的迁移。
+本分支已合入 2.31.0，新增第 441 号余额预测索引迁移。旧版本升级仍需执行 2.31.0 自带的迁移。
 
 ## 设置 429 重试上限
 
@@ -51,6 +51,36 @@ billing:
 - 网关用量错误日志增加 `request_id`、`billing_ref`、`billing_stage`、`billing_failure` 和 `billing_outcome`。计费引用是请求键的短摘要，不能代替数据库去重键。
 
 直接结算在提交回执丢失时进行一次有时限的只读检查。核对去重键、请求指纹、用量归属，以及必要的计价凭据。没有足够证据时保留结果未知状态。该检查不执行补扣或重复缓存变更。
+
+## 选路、流式完成和索引
+
+单账号选路、普通调度的主库读取、OpenAI 发送前校验各用一条 PostgreSQL 语句取得本次需要的数据。每次发送前仍重新读取，不跨请求缓存权限或账号状态。发送前校验只读绑定和模型限制，影子账号的父账号也必须在同一个可见范围内。多账号候选保留只读、可重复读事务，同一分组的价格策略只装配一次。数据库集成用例覆盖绑定撤销、账号删除、父账号不可见和并发修改。
+
+`GET /api/v1/admin/ops/runtime/billing` 增加以下进程级字段。比较相同进程的增量，使用相同统计窗口，重启后从零开始。
+
+| 字段 | 含义 |
+|---|---|
+| `routing_reads` | 单条选路 SQL。等待时间从申请并发许可到获准，持有时间包含连接池取连接和读取结果。调用方已经持有的事务不重复统计。 |
+| `routing_sql` | 仍需多条语句的选路事务。等待时间包含开启事务的开销，不能与单语句等待时间直接混算。 |
+| `chat_streams.done_written`、`without_done` | 两个 Chat Completions 入口的 SSE 请求结束时，应用写入器是否接受了一条带空行结束符的完整 `data: [DONE]` 帧。普通 JSON 和其他接口不计。 |
+| `chat_streams.write_failed` | 遇到写入错误或短写的流数。一条流最多计一次。 |
+| `chat_streams.canceled_with_done`、`canceled_without_done` | 处理函数返回时，请求上下文已取消或过期，按终止帧写入状态分开统计。 |
+
+写入失败、上下文取消和终止帧统计会重叠。网关写入成功不保证客户读到内容。调试级别的 `gateway.chat_stream_finished` 记录沿用请求日志中的请求标识，增加写入、取消和 HTTP 状态字段。不会记录流内容。不要用这些计数自动补扣或重发请求。
+
+### 迁移和恢复
+
+- 程序下次执行迁移时，`441_balance_forecast_hot_notx.sql` 并发创建 `balance_forecast_notify_users`，再移除旧的 `balance_forecast_users`。新谓词保留活跃、未删除、启用通知三个条件，正余额条件留给读取方。迁移不修改用户、余额及用量数据。中断后重新执行时，迁移器会先清理同名无效新索引。
+- 部署前后对比 `pg_stat_user_tables` 中 users 的 `n_tup_hot_upd` 增量与 `n_tup_upd` 增量之比，并观察结算延迟和余额预测查询耗时。其他索引和页面空间也会影响 HOT 比例。若要恢复旧计划，先按 `331_balance_forecast.sql` 中的原条件并发重建旧索引，确认有效后再并发移除新索引。不要修改已应用的迁移文件。
+- [用量索引审查脚本](../../deploy/usage-log-indexes.sql)单独运行，不随服务启动执行。使用指向目标库的 psql 连接环境运行 `psql -X -f deploy/usage-log-indexes.sql`。默认只读。扫描计数为 0 不能证明完整月结、导出和回查周期内都没有使用，请先核对统计重置时间和查询计划。
+- 只有 `model`、`subscription_id` 两个单列 B-tree 是候选。脚本要求原索引当前扫描数为 0 且有效，无约束、唯一性和部分谓词，另有匹配列顺序、排序规则和操作符类的完整复合索引。一次只处理一个。避免与其他 DDL 同时执行，不要使用事务包装。
+
+| 选择 | 传给 psql 的参数 | 恢复参数 |
+|---|---|---|
+| `idx_usage_logs_model` | `-v action=retire_model` | `-v action=restore_model` |
+| `idx_usage_logs_subscription_id` | `-v action=retire_subscription` | `-v action=restore_subscription` |
+
+操作后复查 `pg_index.indisvalid` 和报表查询计划。若并发创建被中断，需先核对同名无效索引再恢复。脚本不处理跨月去重或日志保留天数，不触碰用量主键、请求去重键和计费归档表。
 
 ## 性能变更与检查
 

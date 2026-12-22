@@ -1348,7 +1348,7 @@ func (s *GatewayService) gatewayParentAccountLookup(ctx context.Context) func(in
 		if s.accountRepo == nil {
 			return nil
 		}
-		a, _ := s.accountRepo.GetByID(ctx, id)
+		a, _ := readSchedulingAccount(ctx, s.accountRepo, id)
 		return a
 	}
 }
@@ -1726,7 +1726,7 @@ func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID in
 	if s.schedulerSnapshot != nil {
 		account, err = s.schedulerSnapshot.GetAccount(ctx, accountID)
 	} else {
-		account, err = s.accountRepo.GetByID(ctx, accountID)
+		account, err = readSchedulingAccount(ctx, s.accountRepo, accountID)
 	}
 	if err != nil || account == nil {
 		return account, err

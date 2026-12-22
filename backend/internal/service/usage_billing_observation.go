@@ -129,9 +129,8 @@ func UsageBillingFailureFields(ctx context.Context, err error) []zap.Field {
 	return []zap.Field{zap.String("request_id", rid), zap.String("billing_ref", ref), zap.String("billing_stage", billingStageNames[stage]), zap.String("billing_outcome", outcome), zap.String("billing_failure", reason)}
 }
 
-// AdmissionStats aggregates local elapsed times for the two bounded SQL
-// paths. Wait ends when BeginTx returns, so it includes both permits and
-// pool checkout. Hold ends on release of the snapshot/settlement transaction.
+// AdmissionStats aggregates local elapsed times. For transactions Wait ends
+// when BeginTx returns. Single-statement reads have separate counters below.
 type AdmissionStats struct {
 	Started  uint64 `json:"started"`
 	Rejected uint64 `json:"rejected"`
@@ -144,7 +143,7 @@ type admissionTimings struct {
 	wait, hold        atomic.Int64
 }
 
-var billingTimings, routeTimings admissionTimings
+var billingTimings, routeTimings, routeReadTimings admissionTimings
 
 func (s *admissionTimings) snapshot() AdmissionStats {
 	return AdmissionStats{Started: s.started.Load(), Rejected: s.rejected.Load(), WaitNS: s.wait.Load(), HoldNS: s.hold.Load()}
@@ -163,11 +162,20 @@ func (s *admissionTimings) begin(since time.Time, err error) func() {
 func ObserveRouteTransaction(started time.Time, err error) func() {
 	return routeTimings.begin(started, err)
 }
+
+// ObserveRouteRead covers single statements. Wait counts the local permit
+// only. The SQL checkout and query are both included in the hold duration.
+func ObserveRouteRead(started time.Time, err error) func() {
+	return routeReadTimings.begin(started, err)
+}
+
 func ObserveBillingTransaction(started time.Time, err error) func() {
 	return billingTimings.begin(started, err)
 }
 
 type BillingFailureStats struct {
+	RouteReads       AdmissionStats    `json:"routing_reads"`
+	ChatStreams      ChatDeliveryStats `json:"chat_streams"`
 	Outbox           UsageOutboxStats  `json:"outbox"`
 	Billing          AdmissionStats    `json:"billing_sql"`
 	Routing          AdmissionStats    `json:"routing_sql"`
@@ -179,6 +187,8 @@ type BillingFailureStats struct {
 
 func UsageBillingFailureStats() BillingFailureStats {
 	stats := BillingFailureStats{
+		RouteReads:      routeReadTimings.snapshot(),
+		ChatStreams:     chatDeliverySnapshot(),
 		Outbox:          currentUsageOutbox.Load().stats(),
 		Since:           billingStatsSince,
 		FailuresByStage: make(map[string]uint64, len(billingFailures)),
@@ -189,4 +199,45 @@ func UsageBillingFailureStats() BillingFailureStats {
 		stats.FailuresByStage[label] = billingFailures[i].Load()
 	}
 	return stats
+}
+
+// ChatDeliveryStats describes gateway writes, independent of usage settlement.
+// Cancellations and write failures may overlap either terminal count.
+type ChatDeliveryStats struct {
+	DoneWritten         uint64 `json:"done_written"`
+	WithoutDone         uint64 `json:"without_done"`
+	WriteFailed         uint64 `json:"write_failed"`
+	CanceledWithDone    uint64 `json:"canceled_with_done"`
+	CanceledWithoutDone uint64 `json:"canceled_without_done"`
+}
+
+var chatDelivery struct {
+	done, missing, failed, canceledWithDone, canceledWithoutDone atomic.Uint64
+}
+
+func RecordChatDelivery(done, failed, canceled bool) {
+	if done {
+		chatDelivery.done.Add(1)
+		if canceled {
+			chatDelivery.canceledWithDone.Add(1)
+		}
+	} else {
+		chatDelivery.missing.Add(1)
+		if canceled {
+			chatDelivery.canceledWithoutDone.Add(1)
+		}
+	}
+	if failed {
+		chatDelivery.failed.Add(1)
+	}
+}
+
+func chatDeliverySnapshot() ChatDeliveryStats {
+	return ChatDeliveryStats{
+		DoneWritten:         chatDelivery.done.Load(),
+		WithoutDone:         chatDelivery.missing.Load(),
+		WriteFailed:         chatDelivery.failed.Load(),
+		CanceledWithDone:    chatDelivery.canceledWithDone.Load(),
+		CanceledWithoutDone: chatDelivery.canceledWithoutDone.Load(),
+	}
 }

@@ -36,9 +36,10 @@ func (r *accountRepository) gatewayRequestCandidates(ctx context.Context, groupI
 		dbaccount.PlatformEQ(service.PlatformGateway), dbaccount.TypeEQ(service.AccountTypeGateway),
 		dbaccount.StatusEQ(service.StatusActive), dbaccount.SchedulableEQ(true),
 		dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(groupID)),
+		dbaccount.DeletedAtIsNil(), routeProjection(nil),
 	).Order(dbent.Asc(dbaccount.FieldPriority), dbent.Asc(dbaccount.FieldID)).All(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	return r.loadGatewayAccounts(ctx, entities, groupID, group)
+	return r.loadGatewayAccounts(ctx, entities, group)
 }

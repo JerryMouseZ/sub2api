@@ -25,33 +25,25 @@ func routeTestRepo(t *testing.T) (*accountRepository, sqlmock.Sqlmock) {
 	return newAccountRepositoryWithSQL(client, db, nil), m
 }
 
-func routeTestAccounts(ids ...int64) *sqlmock.Rows {
-	rs := sqlmock.NewRows([]string{"id", "platform", "type", "status", "schedulable", "proxy_id", "proxy_fallback_origin_id"})
-	for _, id := range ids {
-		rs.AddRow(id, service.PlatformGateway, service.AccountTypeGateway, service.StatusActive, true, 5, 6)
-	}
-	return rs
-}
-func routeTestState() *sqlmock.Rows {
-	return sqlmock.NewRows([]string{"id", "paused", "bindings", "proxy", "origin"})
+const gatewayReadRE = `SELECT .*account_performance_monitors.*ai_ops_controls.*account_groups.*p.deleted_at IS NULL.*json_agg\(g\).*g.deleted_at IS NULL.*FROM "accounts"`
+
+func routeRowsWithPolicy() *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"id", "platform", "type", "status", "schedulable", "proxy_id", "proxy_fallback_origin_id", routePause, routeLinks, routeProxy, routeOrigin, routePolicies})
 }
 func routeTestGroups() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"id", "name", "platform", "status"}).AddRow(8, "target", service.PlatformOpenAI, service.StatusActive)
 }
-
-func TestGatewayRequestOneAccountThreeReadsAndRevocation(t *testing.T) {
+func TestGatewayRequestOneAccountSingleReadAndRevocation(t *testing.T) {
 	r, m := routeTestRepo(t)
 	for _, revoked := range []bool{false, true} {
-		m.ExpectBegin()
-		m.ExpectQuery(`SELECT .* FROM "accounts"`).WillReturnRows(routeTestAccounts(7))
 		var bindings []byte
 		if !revoked {
 			bindings = []byte(`[{"account_id":7,"group_id":8,"priority":2,"allowed_models":[" gpt-5 ","gpt-5"],"created_at":"2026-01-01T00:00:00+00:00"}]`)
 		}
-		m.ExpectQuery("SELECT a.id, EXISTS .*ai_ops_controls.*account_groups.*p.deleted_at IS NULL.*a.deleted_at IS NULL").WithArgs("{7}").WillReturnRows(
-			routeTestState().AddRow(7, revoked, bindings, []byte(`{"id":5,"host":"example.invalid","port":1234,"name":"proxy"}`), "origin"))
-		m.ExpectQuery(`SELECT .* FROM "groups".*deleted_at.*IS NULL`).WillReturnRows(routeTestGroups())
-		m.ExpectCommit()
+		m.ExpectQuery(gatewayReadRE).WithArgs(int64(8), int64(7)).WillReturnRows(routeRowsWithPolicy().
+			AddRow(7, "gateway", "gateway", "active", true, 5, 6, revoked, bindings,
+				[]byte(`{"id":5,"host":"example.invalid","port":1234,"name":"proxy"}`), "origin",
+				[]byte(`[{"id":8,"name":"target","status":"active","platform":"openai"}]`)))
 		a, g, err := r.GatewayRequestAccount(t.Context(), 7, 8)
 		require.NoError(t, err)
 		require.Equal(t, int64(8), g.ID)
@@ -75,11 +67,9 @@ func TestGatewayRequestCandidatesBatchPreservesOrder(t *testing.T) {
 	r, m := routeTestRepo(t)
 	m.ExpectBegin()
 	m.ExpectQuery(`SELECT .* FROM "groups"`).WillReturnRows(routeTestGroups())
-	m.ExpectQuery(`SELECT .* FROM "accounts".*ORDER BY`).WillReturnRows(routeTestAccounts(7, 9))
-	// Return both metadata rows out of order. No per-account or redundant group SELECT.
-	m.ExpectQuery("SELECT a.id, EXISTS").WithArgs("{7,9}").WillReturnRows(routeTestState().
-		AddRow(9, true, []byte(`[{"account_id":9,"group_id":8}]`), nil, nil).
-		AddRow(7, false, []byte(`[{"account_id":7,"group_id":8}]`), nil, nil))
+	m.ExpectQuery(`SELECT .*account_performance_monitors.*ai_ops_controls.*account_groups.* FROM "accounts".*ORDER BY`).WillReturnRows(turnReadRows().
+		AddRow(7, "gateway", "gateway", "active", true, nil, false, []byte(`[{"account_id":7,"group_id":8}]`), nil, nil).
+		AddRow(9, "gateway", "gateway", "active", true, nil, true, []byte(`[{"account_id":9,"group_id":8}]`), nil, nil))
 	m.ExpectCommit()
 	accounts, g, err := r.ListGatewayRequestCandidates(t.Context(), 8, service.PlatformOpenAI)
 	require.NoError(t, err)
@@ -88,34 +78,46 @@ func TestGatewayRequestCandidatesBatchPreservesOrder(t *testing.T) {
 	require.EqualValues(t, 9, accounts[1].ID)
 	require.False(t, accounts[0].PerformancePaused)
 	require.True(t, accounts[1].PerformancePaused)
-	require.Same(t, g, accounts[0].Groups[0])
-	require.Nil(t, accounts[0].Proxy)
+	for i := range accounts {
+		require.Same(t, g, accounts[i].AccountGroups[0].Group)
+	}
+	require.Empty(t, r.routeReads)
 	require.NoError(t, m.ExpectationsWereMet())
 }
 
-func TestGatewayRequestStateFailuresRollBack(t *testing.T) {
-	for _, failure := range []string{"missing", "bad-json", "wrong-owner", "wrong-proxy", "read-error", "deleted-group"} {
+func TestGatewayRequestStateFailuresRejectPartialRead(t *testing.T) {
+	for _, failure := range []string{"missing", "bad-json", "wrong-owner", "wrong-proxy", "read-error", "deleted-group", "malformed-policy", "missing-pause", "wrong-id"} {
 		t.Run(failure, func(t *testing.T) {
 			r, m := routeTestRepo(t)
-			m.ExpectBegin()
-			m.ExpectQuery(`SELECT .* FROM "accounts"`).WillReturnRows(routeTestAccounts(7))
-			q := m.ExpectQuery("SELECT a.id, EXISTS")
+			q := m.ExpectQuery(gatewayReadRE)
+			var links, proxy any
+			var pause any = false
+			var policies any = []byte(`[{"id":8}]`)
+			id := int64(7)
 			switch failure {
-			case "missing":
-				q.WillReturnRows(routeTestState())
 			case "bad-json":
-				q.WillReturnRows(routeTestState().AddRow(7, false, []byte("{"), nil, nil))
+				links = []byte("{")
 			case "wrong-owner":
-				q.WillReturnRows(routeTestState().AddRow(7, false, []byte(`[{"account_id":101,"group_id":8}]`), nil, nil))
+				links = []byte(`[{"account_id":101,"group_id":8}]`)
 			case "wrong-proxy":
-				q.WillReturnRows(routeTestState().AddRow(7, false, nil, []byte(`{"id":6}`), nil))
+				proxy = []byte(`{"id":6}`)
+			case "deleted-group":
+				policies = nil
+			case "malformed-policy":
+				policies = []byte(`[{"id":8},{"id":8}]`)
+			case "missing-pause":
+				pause = nil
+			case "wrong-id":
+				id = 9
+			}
+			switch failure {
 			case "read-error":
 				q.WillReturnError(errors.New("unavailable"))
-			case "deleted-group":
-				q.WillReturnRows(routeTestState().AddRow(7, false, nil, nil, nil))
-				m.ExpectQuery(`SELECT .* FROM "groups"`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+			case "missing":
+				q.WillReturnRows(routeRowsWithPolicy())
+			default:
+				q.WillReturnRows(routeRowsWithPolicy().AddRow(id, "gateway", "gateway", "active", true, 5, 6, pause, links, proxy, nil, policies))
 			}
-			m.ExpectRollback()
 			a, g, err := r.GatewayRequestAccount(t.Context(), 7, 8)
 			require.Error(t, err)
 			require.Nil(t, a)
@@ -145,11 +147,8 @@ func TestGatewayRouteReadLimitBeforeSQL(t *testing.T) {
 
 func TestGatewayRouteTurnRequiresFreshLightweightState(t *testing.T) {
 	r, m := routeTestRepo(t)
-	m.ExpectBegin()
-	m.ExpectQuery(`SELECT .* FROM "accounts"`).WillReturnRows(routeTestAccounts(7))
-	m.ExpectQuery("SELECT a.id, EXISTS").WithArgs("{7}").WillReturnRows(routeTestState().
-		AddRow(7, true, []byte(`[{"account_id":7,"group_id":8,"allowed_models":["model-a"]}]`), nil, nil))
-	m.ExpectCommit()
+	m.ExpectQuery(turnReadRE).WithArgs(int64(7)).WillReturnRows(turnReadRows().
+		AddRow(7, "gateway", "gateway", "active", true, nil, true, []byte(`[{"account_id":7,"group_id":8,"allowed_models":["model-a"]}]`), nil, nil))
 	a, parent, err := r.GetOpenAITurnAdmission(t.Context(), 7)
 	require.NoError(t, err)
 	require.Nil(t, parent)

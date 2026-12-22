@@ -1565,7 +1565,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if s.accountRepo == nil {
 			return nil
 		}
-		a, _ := s.accountRepo.GetByID(ctx, id)
+		a, _ := readSchedulingAccount(ctx, s.accountRepo, id)
 		parentCacheL2[id] = a
 		return a
 	}
@@ -2009,7 +2009,7 @@ func (s *OpenAIGatewayService) parentAccountLookup(ctx context.Context) func(int
 		if s.accountRepo == nil {
 			return nil
 		}
-		a, _ := s.accountRepo.GetByID(ctx, id)
+		a, _ := readSchedulingAccount(ctx, s.accountRepo, id)
 		return a
 	}
 }
@@ -2060,7 +2060,7 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ct
 		return account
 	}
 
-	latest, err := s.accountRepo.GetByID(ctx, account.ID)
+	latest, err := readSchedulingAccount(ctx, s.accountRepo, account.ID)
 	if err != nil || latest == nil {
 		return nil
 	}
@@ -2107,7 +2107,7 @@ func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accoun
 	if s.schedulerSnapshot != nil {
 		account, err = s.schedulerSnapshot.GetAccount(ctx, accountID)
 	} else {
-		account, err = s.accountRepo.GetByID(ctx, accountID)
+		account, err = readSchedulingAccount(ctx, s.accountRepo, accountID)
 	}
 	if account == nil && s.schedulerSnapshot != nil {
 		scope, _ := ctx.Value(gatewaySelectionKey{}).(gatewaySelection)

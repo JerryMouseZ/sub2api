@@ -13,9 +13,50 @@ import (
 var _ service.GatewayRequestAccountReader = (*accountRepository)(nil)
 
 func (r *accountRepository) GatewayRequestAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
-	return withGatewayReadSnapshot(ctx, r, func(ctx context.Context, reader *accountRepository) (*service.Account, *service.Group, error) {
-		return reader.gatewayRequestAccount(ctx, accountID, groupID)
-	})
+	if groupID <= 0 {
+		return nil, nil, service.ErrGroupNotFound
+	}
+	return r.readSchedulingAccount(ctx, accountID, groupID)
+}
+
+// SchedulingAccount replaces the generic multi-query hydration only on the
+// request path. No implicit target group is granted to this kind of read.
+func (r *accountRepository) SchedulingAccount(ctx context.Context, accountID int64) (*service.Account, error) {
+	a, _, err := r.readSchedulingAccount(ctx, accountID, 0)
+	return a, err
+}
+
+func (r *accountRepository) readSchedulingAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
+	entities, err := r.readRouteEntities(ctx, dbaccount.IDEQ(accountID), &groupID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(entities) != 1 || entities[0].ID != accountID {
+		return nil, nil, service.ErrAccountNotFound
+	}
+	m := entities[0]
+	a, err := hydrateRouteAccount(m)
+	if err != nil {
+		return nil, nil, err
+	}
+	var policies []dbent.Group
+	if err := routeJSON(m, routePolicies, &policies); err != nil {
+		return nil, nil, err
+	}
+	groups := make(map[int64]*service.Group, len(policies))
+	for i := range policies {
+		g := &policies[i]
+		if g.ID <= 0 || g.DeletedAt != nil || groups[g.ID] != nil {
+			return nil, nil, service.ErrGroupNotFound
+		}
+		groups[g.ID] = groupEntityToService(g)
+	}
+	live := groups[groupID]
+	if groupID > 0 && live == nil {
+		return nil, nil, service.ErrGroupNotFound
+	}
+	attachRouteGroups(a, groups)
+	return a, live, nil
 }
 
 // Reuse the caller's transaction when present. Otherwise keep the account,
@@ -53,18 +94,6 @@ func withGatewayReadSnapshot[T any](ctx context.Context, r *accountRepository, r
 		return zero, nil, err
 	}
 	return value, group, nil
-}
-
-func (r *accountRepository) gatewayRequestAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
-	m, err := observerAccountQuery(ctx, r.client.Account.Query()).Where(dbaccount.IDEQ(accountID)).Only(ctx)
-	if err != nil {
-		return nil, nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
-	}
-	accounts, group, err := r.loadGatewayAccounts(ctx, []*dbent.Account{m}, groupID, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	return &accounts[0], group, nil
 }
 
 // Callers already inside a transaction must never queue for a second permit.

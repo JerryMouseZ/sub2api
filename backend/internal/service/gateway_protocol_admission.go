@@ -81,6 +81,20 @@ func (s *AntigravityGatewayService) forwardGatewayGemini(ctx context.Context, c 
 	return relay.ForwardNative(ctx, c, account, model, action, stream, body)
 }
 
+// schedulingAccountReader is an optional fast path for the same primary
+// lookups that otherwise call GetByID. Never retry an error through a different
+// source: it may mean a deletion or a just-revoked authorization.
+type schedulingAccountReader interface {
+	SchedulingAccount(context.Context, int64) (*Account, error)
+}
+
+func readSchedulingAccount(ctx context.Context, repo AccountRepository, id int64) (*Account, error) {
+	if reader, ok := repo.(schedulingAccountReader); ok {
+		return reader.SchedulingAccount(ctx, id)
+	}
+	return repo.GetByID(ctx, id)
+}
+
 // GatewayRequestAccountReader reloads the account and its requested group at
 // final admission. It never infers membership from an account platform or URL.
 type GatewayRequestAccountReader interface {

@@ -2,111 +2,62 @@ package repository
 
 import (
 	"context"
-	"database/sql"
-	"time"
 
+	entsql "entgo.io/ent/dialect/sql"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
-	dbaccountgroup "github.com/Wei-Shaw/sub2api/ent/accountgroup"
-	dbproxy "github.com/Wei-Shaw/sub2api/ent/proxy"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 var _ service.OpenAITurnAdmissionReader = (*accountRepository)(nil)
 
-// GetOpenAITurnAdmission reads only the fields needed to decide whether an
-// already-selected OpenAI account may start another upstream turn. In
-// particular, admission needs group IDs and their model restrictions, but not
-// the complete group entities used by administration and scheduling views.
-// Keeping that distinction avoids an otherwise redundant groups query on every
-// turn, which is especially costly for a gateway Pod using a remote database.
-//
-// The transaction remains read-only and repeatable-read: a partial hydration
-// must never combine an old account state with newer group membership.
+// Read the selected account and its optional parent in the same statement.
+// The outer Ent query applies the observer and live-account predicates to BOTH.
+// Turn admission needs membership/model restrictions, not group pricing.
 func (r *accountRepository) GetOpenAITurnAdmission(ctx context.Context, id int64) (*service.Account, *service.Account, error) {
-	started := time.Now()
-	release, err := r.acquireRouteRead(ctx)
-	if err != nil {
-		service.ObserveRouteTransaction(started, err)
-		return nil, nil, err
-	}
-	defer release()
-	tx, err := r.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-	done := service.ObserveRouteTransaction(started, err)
-	defer done()
+	entities, err := r.readRouteEntities(ctx, func(s *entsql.Selector) {
+		dialect := entsql.Dialect(s.Dialect())
+		target := dialect.Table(dbaccount.Table).As("target")
+		ids := dialect.SelectExpr(entsql.Raw("unnest(ARRAY[target.id, target.parent_account_id])")).
+			From(target).Where(entsql.And(entsql.EQ(target.C(dbaccount.FieldID), id), entsql.IsNull(target.C(dbaccount.FieldDeletedAt))))
+		s.Where(entsql.In(s.C(dbaccount.FieldID), ids))
+	}, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	reader := &accountRepository{client: tx.Client()}
-	account, err := reader.getOpenAITurnAdmissionAccount(ctx, id)
+	var selected, parent *dbent.Account
+	for _, m := range entities {
+		if m.ID == id {
+			if selected != nil {
+				return nil, nil, service.ErrAccountNotFound
+			}
+			selected = m
+		} else {
+			if parent != nil {
+				return nil, nil, service.ErrAccountNotFound
+			}
+			parent = m
+		}
+	}
+	if selected == nil {
+		return nil, nil, service.ErrAccountNotFound
+	}
+	a, err := hydrateRouteAccount(selected)
 	if err != nil {
 		return nil, nil, err
 	}
-	var parent *service.Account
-	if account.IsShadow() {
-		parent, err = reader.getOpenAITurnAdmissionAccount(ctx, *account.ParentAccountID)
-		if err != nil {
-			return nil, nil, err
+	if !a.IsShadow() {
+		if parent != nil {
+			return nil, nil, service.ErrAccountNotFound
 		}
+		return a, nil, nil
 	}
-	if err := tx.Commit(); err != nil {
+	if parent == nil || parent.ID != *a.ParentAccountID {
+		return nil, nil, service.ErrAccountNotFound
+	}
+	owner, err := hydrateRouteAccount(parent)
+	if err != nil {
 		return nil, nil, err
 	}
-	return account, parent, nil
-}
-
-func (r *accountRepository) getOpenAITurnAdmissionAccount(ctx context.Context, id int64) (*service.Account, error) {
-	m, err := observerAccountQuery(ctx, r.client.Account.Query()).Where(dbaccount.IDEQ(id)).Only(ctx)
-	if err != nil {
-		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
-	}
-	account := accountEntityToService(m)
-	if account == nil {
-		return nil, service.ErrAccountNotFound
-	}
-	// A neutral gateway still receives an independent pre-send snapshot.
-	// Select bindings and pauses together without expanding group policy here.
-	if account.IsGateway() && account.Platform == service.PlatformGateway {
-		list := []service.Account{*account}
-		if err := readGatewayRouteState(ctx, r.client, list); err != nil {
-			return nil, err
-		}
-		return &list[0], nil
-	}
-	// Keep independent pauses in repeatable-read exports; the service performs
-	// another uncached authority read immediately before each actual send.
-	paused, err := performancePaused(ctx, r.client, []int64{id})
-	if err != nil {
-		return nil, err
-	}
-	account.PerformancePaused = paused[id]
-
-	if m.ProxyID != nil {
-		proxies, err := r.client.Proxy.Query().Where(dbproxy.IDEQ(*m.ProxyID)).All(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if len(proxies) > 0 {
-			account.Proxy = proxyEntityToService(proxies[0])
-		}
-	}
-
-	groups, err := r.client.AccountGroup.Query().
-		Where(dbaccountgroup.AccountIDEQ(id)).
-		Order(dbaccountgroup.ByPriority()).
-		All(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, group := range groups {
-		account.GroupIDs = append(account.GroupIDs, group.GroupID)
-		account.AccountGroups = append(account.AccountGroups, service.AccountGroup{
-			AccountID:     group.AccountID,
-			GroupID:       group.GroupID,
-			Priority:      group.Priority,
-			AllowedModels: service.NormalizeGroupAllowedModels(group.AllowedModels),
-			CreatedAt:     group.CreatedAt,
-		})
-	}
-	return account, nil
+	return a, owner, nil
 }
