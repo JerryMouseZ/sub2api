@@ -3,8 +3,10 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -28,7 +30,16 @@ func withGatewayReadSnapshot[T any](ctx context.Context, r *accountRepository, r
 		return read(ctx, r.accountTransactionScope(ctx))
 	}
 	var zero T
-	tx, err := r.client.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	started := time.Now()
+	release, err := r.acquireRouteRead(ctx)
+	if err != nil {
+		service.ObserveRouteTransaction(started, err)
+		return zero, nil, err
+	}
+	defer release()
+	tx, err = r.client.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	done := service.ObserveRouteTransaction(started, err)
+	defer done()
 	if err != nil {
 		return zero, nil, err
 	}
@@ -45,21 +56,26 @@ func withGatewayReadSnapshot[T any](ctx context.Context, r *accountRepository, r
 }
 
 func (r *accountRepository) gatewayRequestAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
-	account, err := r.GetByID(ctx, accountID)
+	m, err := observerAccountQuery(ctx, r.client.Account.Query()).Where(dbaccount.IDEQ(accountID)).Only(ctx)
+	if err != nil {
+		return nil, nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	accounts, group, err := r.loadGatewayAccounts(ctx, []*dbent.Account{m}, groupID, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	paused, err := performancePaused(ctx, clientFromContext(ctx, r.client), []int64{accountID})
-	if err != nil {
-		return nil, nil, err
+	return &accounts[0], group, nil
+}
+
+// Callers already inside a transaction must never queue for a second permit.
+func (r *accountRepository) acquireRouteRead(ctx context.Context) (func(), error) {
+	if r.routeReads == nil {
+		return func() {}, nil
 	}
-	account.PerformancePaused = paused[accountID]
-	group, err := clientFromContext(ctx, r.client).Group.Get(ctx, groupID)
-	if err != nil {
-		return nil, nil, translatePersistenceError(err, service.ErrGroupNotFound, nil)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r.routeReads <- struct{}{}:
+		return func() { <-r.routeReads }, nil
 	}
-	if group.DeletedAt != nil {
-		return nil, nil, service.ErrGroupNotFound
-	}
-	return account, groupEntityToService(group), nil
 }

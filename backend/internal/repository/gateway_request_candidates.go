@@ -32,21 +32,13 @@ func (r *accountRepository) gatewayRequestCandidates(ctx context.Context, groupI
 	if g.DeletedAt != nil || !group.IsActive() || (group.Platform != target && group.Platform != service.PlatformComposite) || group.RequireOAuthOnly {
 		return nil, group, nil
 	}
-	ids, err := observerAccountQuery(ctx, r.client.Account.Query()).Where(
+	entities, err := observerAccountQuery(ctx, r.client.Account.Query()).Where(
 		dbaccount.PlatformEQ(service.PlatformGateway), dbaccount.TypeEQ(service.AccountTypeGateway),
 		dbaccount.StatusEQ(service.StatusActive), dbaccount.SchedulableEQ(true),
 		dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(groupID)),
-	).Order(dbent.Asc(dbaccount.FieldPriority), dbent.Asc(dbaccount.FieldID)).IDs(ctx)
+	).Order(dbent.Asc(dbaccount.FieldPriority), dbent.Asc(dbaccount.FieldID)).All(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	accounts := make([]service.Account, 0, len(ids))
-	for _, id := range ids {
-		account, _, err := r.gatewayRequestAccount(ctx, id, groupID)
-		if err != nil {
-			return nil, nil, err
-		}
-		accounts = append(accounts, *account)
-	}
-	return accounts, group, nil
+	return r.loadGatewayAccounts(ctx, entities, groupID, group)
 }

@@ -40,7 +40,7 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 		return nil, service.ErrUsageBillingRequestIDRequired
 	}
 
-	result, _, err := r.applyWithUsage(ctx, cmd, nil)
+	result, _, err := r.applyWithUsage(ctx, cmd, nil, time.Now())
 	return result, err
 }
 
@@ -70,12 +70,14 @@ func (r *usageBillingRepository) ApplyUsage(ctx context.Context, cmd *service.Us
 			}
 		}()
 	}
+	started := time.Now()
 	release, err := r.admission.acquireSQL(ctx, r.db.Stats().MaxOpenConnections)
 	if err != nil {
+		service.ObserveBillingTransaction(started, err)
 		return nil, service.AtBillingStage(service.BillingStageAdmission, err)
 	}
 	defer release()
-	result, canonical, err := r.applyWithUsage(ctx, cmd, usage)
+	result, canonical, err := r.applyWithUsage(ctx, cmd, usage, started)
 	if err != nil {
 		return nil, err
 	}
@@ -86,8 +88,10 @@ func (r *usageBillingRepository) ApplyUsage(ctx context.Context, cmd *service.Us
 	return out, nil
 }
 
-func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *service.UsageBillingCommand, usage *service.UsageLog) (*service.UsageBillingApplyResult, *service.UsageLog, error) {
+func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *service.UsageBillingCommand, usage *service.UsageLog, started time.Time) (*service.UsageBillingApplyResult, *service.UsageLog, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
+	done := service.ObserveBillingTransaction(started, err)
+	defer done()
 	if err != nil {
 		return nil, nil, service.AtBillingStage(service.BillingStageBegin, err)
 	}

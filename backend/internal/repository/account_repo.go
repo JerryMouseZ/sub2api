@@ -51,8 +51,9 @@ import (
 //   - sql: 原生 SQL 执行器，用于复杂查询和批量操作
 //   - schedulerCache: 调度器缓存，用于在账号状态变更时同步快照
 type accountRepository struct {
-	client *dbent.Client // Ent ORM 客户端
-	sql    sqlExecutor   // 原生 SQL 执行接口
+	routeReads chan struct{} // shared across transaction-scoped repository copies
+	client     *dbent.Client // Ent ORM 客户端
+	sql        sqlExecutor   // 原生 SQL 执行接口
 	// schedulerCache 用于在账号状态变更时主动同步快照到缓存，
 	// 确保粘性会话能及时感知账号不可用状态。
 	// Used to proactively sync account snapshot to cache when status changes,
@@ -142,7 +143,15 @@ func NewAdminAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCac
 // newAccountRepositoryWithSQL 是内部构造函数，支持依赖注入 SQL 执行器。
 // 这种设计便于单元测试时注入 mock 对象。
 func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedulerCache service.SchedulerCache) *accountRepository {
-	return &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache, oauth429RoutingModel: new(atomic.Pointer[string])}
+	r := &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache, oauth429RoutingModel: new(atomic.Pointer[string])}
+	if db, ok := sqlq.(*sql.DB); ok && db != nil {
+		if n := db.Stats().MaxOpenConnections; n >= 4 {
+			// Bound read snapshots before they borrow a connection. Leave at
+			// least the settlement permit budget available to other workloads.
+			r.routeReads = make(chan struct{}, n-min(32, n/4))
+		}
+	}
+	return r
 }
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {
@@ -4443,7 +4452,7 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 	return groupsByAccount, groupIDsByAccount, accountGroupsByAccount, nil
 }
 
-func (r *accountRepository) loadGroups(ctx context.Context, groupIDs []int64) (map[int64]*service.Group, error) {
+func (r *accountRepository) loadGroups(ctx context.Context, groupIDs []int64, filters ...dbpredicate.Group) (map[int64]*service.Group, error) {
 	groupMap := make(map[int64]*service.Group)
 	groupIDs = uniquePositiveInt64s(groupIDs)
 	if len(groupIDs) == 0 {
@@ -4455,7 +4464,7 @@ func (r *accountRepository) loadGroups(ctx context.Context, groupIDs []int64) (m
 		if end > len(groupIDs) {
 			end = len(groupIDs)
 		}
-		groups, err := r.client.Group.Query().Where(dbgroup.IDIn(groupIDs[start:end]...)).All(ctx)
+		groups, err := r.client.Group.Query().Where(dbgroup.IDIn(groupIDs[start:end]...)).Where(filters...).All(ctx)
 		if err != nil {
 			return nil, err
 		}

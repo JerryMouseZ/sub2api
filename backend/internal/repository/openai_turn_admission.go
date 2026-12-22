@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	dbaccountgroup "github.com/Wei-Shaw/sub2api/ent/accountgroup"
@@ -22,7 +23,16 @@ var _ service.OpenAITurnAdmissionReader = (*accountRepository)(nil)
 // The transaction remains read-only and repeatable-read: a partial hydration
 // must never combine an old account state with newer group membership.
 func (r *accountRepository) GetOpenAITurnAdmission(ctx context.Context, id int64) (*service.Account, *service.Account, error) {
+	started := time.Now()
+	release, err := r.acquireRouteRead(ctx)
+	if err != nil {
+		service.ObserveRouteTransaction(started, err)
+		return nil, nil, err
+	}
+	defer release()
 	tx, err := r.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	done := service.ObserveRouteTransaction(started, err)
+	defer done()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -53,6 +63,15 @@ func (r *accountRepository) getOpenAITurnAdmissionAccount(ctx context.Context, i
 	account := accountEntityToService(m)
 	if account == nil {
 		return nil, service.ErrAccountNotFound
+	}
+	// A neutral gateway still receives an independent pre-send snapshot.
+	// Select bindings and pauses together without expanding group policy here.
+	if account.IsGateway() && account.Platform == service.PlatformGateway {
+		list := []service.Account{*account}
+		if err := readGatewayRouteState(ctx, r.client, list); err != nil {
+			return nil, err
+		}
+		return &list[0], nil
 	}
 	// Keep independent pauses in repeatable-read exports; the service performs
 	// another uncached authority read immediately before each actual send.

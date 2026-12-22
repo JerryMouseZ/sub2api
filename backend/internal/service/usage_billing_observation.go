@@ -128,7 +128,47 @@ func UsageBillingFailureFields(ctx context.Context, err error) []zap.Field {
 	return []zap.Field{zap.String("request_id", rid), zap.String("billing_ref", ref), zap.String("billing_stage", billingStageNames[stage]), zap.String("billing_outcome", outcome), zap.String("billing_failure", reason)}
 }
 
+// AdmissionStats aggregates local elapsed times for the two bounded SQL
+// paths. Wait ends when BeginTx returns, so it includes both permits and
+// pool checkout. Hold ends on release of the snapshot/settlement transaction.
+type AdmissionStats struct {
+	Started  uint64 `json:"started"`
+	Rejected uint64 `json:"rejected"`
+	WaitNS   int64  `json:"wait_ns"`
+	HoldNS   int64  `json:"hold_ns"`
+}
+
+type admissionTimings struct {
+	started, rejected atomic.Uint64
+	wait, hold        atomic.Int64
+}
+
+var billingTimings, routeTimings admissionTimings
+
+func (s *admissionTimings) snapshot() AdmissionStats {
+	return AdmissionStats{Started: s.started.Load(), Rejected: s.rejected.Load(), WaitNS: s.wait.Load(), HoldNS: s.hold.Load()}
+}
+func (s *admissionTimings) begin(since time.Time, err error) func() {
+	now := time.Now()
+	s.wait.Add(now.Sub(since).Nanoseconds())
+	if err != nil {
+		s.rejected.Add(1)
+		return func() {}
+	}
+	s.started.Add(1)
+	return func() { s.hold.Add(time.Since(now).Nanoseconds()) }
+}
+
+func ObserveRouteTransaction(started time.Time, err error) func() {
+	return routeTimings.begin(started, err)
+}
+func ObserveBillingTransaction(started time.Time, err error) func() {
+	return billingTimings.begin(started, err)
+}
+
 type BillingFailureStats struct {
+	Billing          AdmissionStats    `json:"billing_sql"`
+	Routing          AdmissionStats    `json:"routing_sql"`
 	Since            time.Time         `json:"since"`
 	FailuresByStage  map[string]uint64 `json:"failures_by_stage"`
 	Unknown          uint64            `json:"outcome_unknown"`
@@ -136,7 +176,12 @@ type BillingFailureStats struct {
 }
 
 func UsageBillingFailureStats() BillingFailureStats {
-	stats := BillingFailureStats{Since: billingStatsSince, FailuresByStage: make(map[string]uint64, len(billingFailures)), Unknown: billingUnknown.Load(), ReceiptConfirmed: billingReceiptsConfirmed.Load()}
+	stats := BillingFailureStats{
+		Since:           billingStatsSince,
+		FailuresByStage: make(map[string]uint64, len(billingFailures)),
+		Unknown:         billingUnknown.Load(), ReceiptConfirmed: billingReceiptsConfirmed.Load(),
+		Billing: billingTimings.snapshot(), Routing: routeTimings.snapshot(),
+	}
 	for i, label := range billingStageNames {
 		stats.FailuresByStage[label] = billingFailures[i].Load()
 	}
