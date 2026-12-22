@@ -159,11 +159,11 @@ func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepos
 			// The committed canonical usage is already authoritative. Cache work
 			// stays pending for the recovery worker; never call legacy billing.
 			deferUsageBillingCache(repo, ctx, key)
-			return false, err
+			return false, AtBillingStage(BillingStageCache, err)
 		}
 		if recovered != nil && recovered.NeedsCache {
 			if err := repo.AcknowledgeUsageBillingCache(ctx, key); err != nil {
-				return false, err
+				return false, AtBillingStage(BillingStageCache, err)
 			}
 		}
 		if deps.deferredService != nil && p.Account != nil {

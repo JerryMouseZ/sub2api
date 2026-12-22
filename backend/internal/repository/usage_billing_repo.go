@@ -60,7 +60,7 @@ func (r *usageBillingRepository) ApplyUsage(ctx context.Context, cmd *service.Us
 		// Run after releasing the SQL permit. Keep the original failure visible,
 		// but give the existing recovery worker the exact command to replay.
 		defer func() {
-			if err == nil || errors.Is(err, service.ErrUsageBillingRequestConflict) {
+			if err == nil || errors.Is(err, service.ErrUsageBillingRequestConflict) || service.BillingReceiptConfirmed(err) {
 				return
 			}
 			retry, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -72,7 +72,7 @@ func (r *usageBillingRepository) ApplyUsage(ctx context.Context, cmd *service.Us
 	}
 	release, err := r.admission.acquireSQL(ctx, r.db.Stats().MaxOpenConnections)
 	if err != nil {
-		return nil, err
+		return nil, service.AtBillingStage(service.BillingStageAdmission, err)
 	}
 	defer release()
 	result, canonical, err := r.applyWithUsage(ctx, cmd, usage)
@@ -89,12 +89,12 @@ func (r *usageBillingRepository) ApplyUsage(ctx context.Context, cmd *service.Us
 func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *service.UsageBillingCommand, usage *service.UsageLog) (*service.UsageBillingApplyResult, *service.UsageLog, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, service.AtBillingStage(service.BillingStageBegin, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	applied, err := r.claimUsageBillingKey(ctx, tx, cmd)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, service.AtBillingStage(service.BillingStageDedup, err)
 	}
 	result := &service.UsageBillingApplyResult{Applied: applied}
 	if !applied {
@@ -105,28 +105,28 @@ func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *servic
 		if errors.Is(err, sql.ErrNoRows) {
 			return result, nil, nil
 		}
-		return result, canonical, err
+		return result, canonical, service.AtBillingStage(service.BillingStageVerify, err)
 	}
 	var queuedID int64
 	if r.balanceMergeEnabled(cmd.UserID) && canQueueBalance(cmd, usage) {
 		queuedID, err = enqueueBalanceSettlement(ctx, tx, cmd)
 		result.BalanceQueued = queuedID != 0
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, service.AtBillingStage(service.BillingStageQueue, err)
 		}
 	}
 	if err := r.applyUsageBillingEffects(ctx, tx, cmd, result); err != nil {
-		return nil, nil, err
+		return nil, nil, service.AtBillingStage(service.BillingStageEffects, err)
 	}
 	if err := writeUsageBillingQuote(ctx, tx, cmd, result.BalanceQueued); err != nil {
-		return nil, nil, err
+		return nil, nil, service.AtBillingStage(service.BillingStageQuote, err)
 	}
 	if usage != nil {
 		canonical := *usage
 		logs := usageLogRepository{sql: tx}
 		inserted, err := logs.createSingle(ctx, tx, &canonical)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, service.AtBillingStage(service.BillingStageUsage, err)
 		}
 		if !inserted {
 			return nil, nil, service.ErrUsageBillingRequestConflict
@@ -139,13 +139,36 @@ func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *servic
             SELECT user_id,id%128,amount_usd,1 FROM billing_balance_settlements WHERE id=$1
             ON CONFLICT(user_id,stripe) DO UPDATE SET
             amount_usd=p.amount_usd+EXCLUDED.amount_usd,event_count=p.event_count+1`, queuedID); err != nil {
-			return nil, nil, err
+			return nil, nil, service.AtBillingStage(service.BillingStageQueue, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		// A lost COMMIT response is ambiguous. Probe only this idempotency
+		// key, without creating another money transaction or repeating Redis deltas.
+		confirmed := usage != nil && r.hasUsageReceipt(ctx, cmd)
+		return nil, nil, service.BillingCommitFailure(err, confirmed)
 	}
 	return result, usage, nil
+}
+
+// hasUsageReceipt checks the complete key and fingerprint on the same primary.
+// A timeout, missing row, or mismatched quotation leaves the outcome unknown.
+func (r *usageBillingRepository) hasUsageReceipt(ctx context.Context, cmd *service.UsageBillingCommand) bool {
+	if cmd == nil || cmd.RequestID == "" || cmd.RequestFingerprint == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+	defer cancel()
+	var confirmed bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM usage_billing_dedup AS d
+		JOIN usage_logs AS u USING (request_id,api_key_id)
+		LEFT JOIN usage_billing_quotes AS q USING (request_id,api_key_id)
+		WHERE d.request_id=$1 AND d.api_key_id=$2 AND d.request_fingerprint=$3
+		  AND u.user_id=$4 AND u.account_id=$5
+		  AND (NOT $6::boolean OR (q.request_fingerprint=d.request_fingerprint AND q.canonical_actual_cost=u.actual_cost))
+	)`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, cmd.UserID, cmd.AccountID, cmd.QuotedActualCost != nil).Scan(&confirmed)
+	return err == nil && confirmed
 }
 
 func insertUsageBillingQuote(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) error {

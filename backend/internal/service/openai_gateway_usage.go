@@ -237,7 +237,13 @@ func groupBillsOpenAIFastAtStandard(apiKey *APIKey, account *Account, serviceTie
 // 两者不互相遮蔽：告警出现即说明有请求绕过了预检，需要排查而不是靠记账阶段补拒。
 //
 // RecordUsage records usage and deducts balance
-func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
+func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRecordUsageInput) (recordErr error) {
+	// Errors before constructing the billing command have no ledger key yet.
+	defer func() {
+		if recordErr != nil {
+			recordErr = observeBillingFailure(recordErr, "", BillingStagePrepare)
+		}
+	}()
 	if input == nil {
 		return errors.New("openai usage input is nil")
 	}

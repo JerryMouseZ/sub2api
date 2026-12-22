@@ -396,6 +396,7 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	defer func() {
 		if billingErr != nil {
 			TeamRequestFromContext(ctx).Hold()
+			billingErr = observeBillingFailure(billingErr, requestID, BillingStageApply)
 		}
 	}()
 	if p == nil || deps == nil {
@@ -409,7 +410,7 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 		}
 	}
 	if err := prepareAgentUsageBilling(ctx, requestID, usageLog, p, deps); err != nil {
-		return false, err
+		return false, AtBillingStage(BillingStagePrepare, err)
 	}
 	cmd := buildUsageBillingCommand(requestID, usageLog, p)
 	if cmd != nil && p.APIKey != nil {
