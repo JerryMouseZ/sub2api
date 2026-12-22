@@ -677,6 +677,7 @@ type videoRouteHarness struct {
 }
 
 type videoRouteOptions struct {
+	settings      *service.SettingService
 	moderationSvc *service.ContentModerationService
 	channelSvc    *service.ChannelService
 	cache         service.GatewayCache
@@ -793,7 +794,7 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 		apiKeyService,
 		nil,
 		nil,
-		nil,
+		opt.settings,
 		compositeResolver,
 		cfg,
 	)
@@ -1229,45 +1230,61 @@ func TestGatewayVideoReadAudioFailureNeverReplaysOnAnotherAccount(t *testing.T) 
 }
 
 func TestGatewayVideoReadFailoverBoundaryPreVsPostUpload(t *testing.T) {
-	t.Run("pre-upload 429 on file create fails over to second oauth account", func(t *testing.T) {
-		acc1 := newOAuthVideoTestAccount(301, 1, nil)
-		acc2 := newOAuthVideoTestAccount(302, 2, nil)
-		h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{acc1, acc2})
+	for _, tc := range []struct {
+		name    string
+		retries int
+	}{
+		{"pre-upload 429 returns immediately with zero retry budget", 0},
+		{"pre-upload 429 on file create fails over to second oauth account", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acc1 := newOAuthVideoTestAccount(301, 1, nil)
+			acc2 := newOAuthVideoTestAccount(302, 2, nil)
+			settings := service.NewSettingService(&videoRouteSettingRepo{values: map[string]string{
+				service.SettingKeyRateLimit429CooldownSettings: fmt.Sprintf(`{"retry_count":%d,"enabled":false,"cooldown_seconds":5}`, tc.retries),
+			}}, &config.Config{})
+			h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{acc1, acc2}, videoRouteOptions{settings: settings})
 
-		h.upstream.customReply = func(accountID int64, req *http.Request, _ []byte) *http.Response {
-			if accountID == 301 && req.Method == http.MethodPost && req.URL.String() == "https://chatgpt.com/backend-api/files" {
-				return &http.Response{
-					StatusCode: http.StatusTooManyRequests,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited before upload"}}`)),
+			h.upstream.customReply = func(accountID int64, req *http.Request, _ []byte) *http.Response {
+				if accountID == 301 && req.Method == http.MethodPost && req.URL.String() == "https://chatgpt.com/backend-api/files" {
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited before upload"}}`)),
+					}
 				}
+				return nil
 			}
-			return nil
-		}
 
-		wUpload := httptest.NewRecorder()
-		h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
-		require.Equal(t, http.StatusOK, wUpload.Code)
-		fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
+			wUpload := httptest.NewRecorder()
+			h.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
+			require.Equal(t, http.StatusOK, wUpload.Code)
+			fileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
 
-		wResp := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+			wResp := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
 			"model": "gpt-5.4",
 			"instructions": "Inspect the uploaded video.",
 			"tools": [{"type": "video_read", "execution": "server"}],
 			"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Verify frames."}, {"type": "input_video_reference", "execution": "server", "file_id": "`+fileID+`"}]}]
 		}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer sk-video-alice")
-		h.router.ServeHTTP(wResp, req)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-video-alice")
+			h.router.ServeHTTP(wResp, req)
 
-		require.Equal(t, http.StatusOK, wResp.Code, "%s", wResp.Body.String())
-		require.Equal(t, "Video verified on account 302", gjson.GetBytes(wResp.Body.Bytes(), "output.1.content.0.text").String())
-		calls := h.upstream.snapshot()
-		require.Greater(t, len(calls), 2)
-		require.Equal(t, int64(301), calls[0].accountID)
-		require.Equal(t, int64(302), calls[1].accountID)
-	})
+			if tc.retries == 0 {
+				require.Equal(t, http.StatusTooManyRequests, wResp.Code, wResp.Body.String())
+				require.Len(t, h.upstream.snapshot(), 1, "do not switch accounts after the first 429")
+				return
+			}
+			require.Equal(t, http.StatusOK, wResp.Code, "%s", wResp.Body.String())
+			require.Equal(t, "Video verified on account 302", gjson.GetBytes(wResp.Body.Bytes(), "output.1.content.0.text").String())
+			calls := h.upstream.snapshot()
+			require.Greater(t, len(calls), 2)
+			require.Equal(t, int64(301), calls[0].accountID)
+			require.Equal(t, int64(302), calls[1].accountID)
+		})
+	}
 
 	for _, tc := range []struct {
 		name           string

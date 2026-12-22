@@ -378,6 +378,11 @@ func TestOAuth429WeeklyOnlySequentialCache(t *testing.T) {
 			require.NoError(t, err)
 			rates.HandleUpstreamError(t.Context(), reloaded, 429, nil, nil)
 			require.Empty(t, repo.ids, "rejected weekly headers must not poison a later headerless 429 cache")
+			// Equal timestamps intentionally do not supersede an invalid
+			// observation. On coarse clocks both calls can share a tick.
+			invalidAt, err := time.Parse(time.RFC3339Nano, fmt.Sprint(repo.stored.Extra[openAI429WeeklyInvalidAtKey]))
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return time.Now().After(invalidAt) }, time.Second, time.Millisecond)
 			// A later independently valid weekly observation restores usable evidence.
 			valid := ParseCodexRateLimitHeaders(weekly429Headers("99", "0", false))
 			require.NoError(t, repo.UpdateExtra(t.Context(), a.ID, buildCodexUsageExtraUpdates(valid, time.Now())))
