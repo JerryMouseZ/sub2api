@@ -1697,6 +1697,13 @@ func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
 }
 
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
+	// If none of the removable parameter names or include values can occur,
+	// avoid walking a multi-megabyte input once per missing field. Escaped
+	// keys still need the exact JSON-path checks below.
+	if !bytes.Contains(body, []byte("temperature")) && !bytes.Contains(body, []byte("top_p")) &&
+		!bytes.Contains(body, []byte("logprobs")) && !bytes.Contains(body, []byte(`\u00`)) {
+		return body, false, nil
+	}
 	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
 		return body, false, nil
 	}

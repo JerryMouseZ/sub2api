@@ -2,6 +2,7 @@ package service
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -40,38 +41,61 @@ func deriveCompatPromptCacheKey(req *apicompat.ChatCompletionsRequest, mappedMod
 		normalizedModel = strings.TrimSpace(req.Model)
 	}
 
-	seedParts := []string{"model=" + normalizedModel}
-	if req.ReasoningEffort != "" {
-		seedParts = append(seedParts, "reasoning_effort="+strings.TrimSpace(req.ReasoningEffort))
-	}
-	if len(req.ToolChoice) > 0 {
-		seedParts = append(seedParts, "tool_choice="+normalizeCompatSeedJSON(req.ToolChoice))
-	}
-	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
-			seedParts = append(seedParts, "tools="+normalizeCompatSeedJSON(raw))
+	// Hash the canonical fields in their original order. Starting over on a
+	// rejected JSON value is important: the streaming writer may already have
+	// emitted a partial prefix. No seed or payload survives this request.
+	sum := sha256.New()
+	for _, stream := range []bool{true, false} {
+		sum.Reset()
+		w := &trimTrailingSpaceWriter{dst: sum}
+		writeStringNoCopy(w, "model="+normalizedModel)
+		if req.ReasoningEffort != "" {
+			writeStringNoCopy(w, "|reasoning_effort="+strings.TrimSpace(req.ReasoningEffort))
 		}
-	}
-	if len(req.Functions) > 0 {
-		if raw, err := json.Marshal(req.Functions); err == nil {
-			seedParts = append(seedParts, "functions="+normalizeCompatSeedJSON(raw))
-		}
-	}
-
-	firstUserCaptured := false
-	for _, msg := range req.Messages {
-		switch strings.TrimSpace(msg.Role) {
-		case "system":
-			seedParts = append(seedParts, "system="+normalizeCompatSeedJSON(msg.Content))
-		case "user":
-			if !firstUserCaptured {
-				seedParts = append(seedParts, "first_user="+normalizeCompatSeedJSON(msg.Content))
-				firstUserCaptured = true
+		ok := true
+		field := func(label string, raw json.RawMessage) {
+			if !ok {
+				return
+			}
+			writeStringNoCopy(w, label)
+			if !stream {
+				writeStringNoCopy(w, normalizeCompatSeedJSON(raw))
+			} else if apicompat.CanonicalChatText(raw) {
+				_, _ = w.Write(raw)
+			} else {
+				ok = writeCanonicalSeedJSON(w, openAIWSPayloadStringView(raw))
 			}
 		}
+		if len(req.ToolChoice) > 0 {
+			field("|tool_choice=", req.ToolChoice)
+		}
+		if len(req.Tools) > 0 {
+			if raw, err := json.Marshal(req.Tools); err == nil {
+				field("|tools=", raw)
+			}
+		}
+		if len(req.Functions) > 0 {
+			if raw, err := json.Marshal(req.Functions); err == nil {
+				field("|functions=", raw)
+			}
+		}
+		firstUserCaptured := false
+		for _, msg := range req.Messages {
+			switch strings.TrimSpace(msg.Role) {
+			case "system":
+				field("|system=", msg.Content)
+			case "user":
+				if !firstUserCaptured {
+					field("|first_user=", msg.Content)
+					firstUserCaptured = true
+				}
+			}
+		}
+		if ok {
+			break
+		}
 	}
-
-	return compatPromptCacheKeyPrefix + hashSensitiveValueForLog(strings.Join(seedParts, "|"))
+	return compatPromptCacheKeyPrefix + hex.EncodeToString(sum.Sum(nil)[:8])
 }
 
 func deriveAnthropicCompatPromptCacheKey(req *apicompat.AnthropicRequest, mappedModel string) string {

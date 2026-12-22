@@ -1,11 +1,13 @@
 package apicompat
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
@@ -236,10 +238,46 @@ func chatMessageToResponsesItems(m ChatMessage, anthropicCache bool) ([]Response
 	}
 }
 
+// CanonicalChatText reports whether a string is already byte-for-byte
+// what json.Marshal would produce after decoding it. Unknown encodings,
+// HTML escapes, and malformed input go through the normal decoder.
+// This is only used on immutable request-local content.
+func CanonicalChatText(raw json.RawMessage) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	text := raw[1 : len(raw)-1]
+	for i := 0; i < len(text); i++ {
+		switch ch := text[i]; ch {
+		case '\\':
+			i++
+			if i >= len(text) {
+				return false
+			}
+			switch text[i] {
+			case '"', '\\', 'b', 'f', 'n', 'r', 't':
+			default:
+				return false
+			}
+		case '"', '<', '>', '&':
+			return false
+		default:
+			if ch < 0x20 {
+				return false
+			}
+		}
+	}
+	// JavaScript line/paragraph separators are escaped even in valid UTF-8.
+	return utf8.Valid(text) && !bytes.Contains(text, []byte("\u2028")) && !bytes.Contains(text, []byte("\u2029"))
+}
+
 // chatSystemToResponses converts a system or developer message, keeping its
 // role: the Responses API accepts both, and developer must not be demoted to
 // a user turn.
 func chatSystemToResponses(m ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
+	if CanonicalChatText(m.Content) {
+		return []ResponsesInputItem{{Type: "message", Role: m.Role, Content: m.Content}}, nil
+	}
 	parsed, err := parseChatMessageContent(m.Content)
 	if err != nil {
 		return nil, err
@@ -254,6 +292,9 @@ func chatSystemToResponses(m ChatMessage, anthropicCache bool) ([]ResponsesInput
 // chatUserToResponses converts a user message, handling both plain strings and
 // multi-modal content arrays.
 func chatUserToResponses(m ChatMessage, anthropicCache bool) ([]ResponsesInputItem, error) {
+	if CanonicalChatText(m.Content) {
+		return []ResponsesInputItem{{Type: "message", Role: "user", Content: m.Content}}, nil
+	}
 	parsed, err := parseChatMessageContent(m.Content)
 	if err != nil {
 		return nil, fmt.Errorf("parse user content: %w", err)
@@ -489,9 +530,12 @@ func parseChatMessageContent(raw json.RawMessage) (chatMessageContent, error) {
 		return chatMessageContent{Text: stringPtr("")}, nil
 	}
 
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return chatMessageContent{Text: &s}, nil
+	// For a multimodal array avoid first decoding the entire value as a string.
+	if trimmed := bytes.TrimLeft(raw, " \n\t\r"); len(trimmed) == 0 || trimmed[0] != '[' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return chatMessageContent{Text: &s}, nil
+		}
 	}
 
 	var parts []ChatContentPart

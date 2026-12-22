@@ -348,6 +348,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), fmt.Errorf("convert chat completions to responses: %w", err))
 		}
 		responsesReq.Model = upstreamModel
+		// On the typed API-key path we already own the parsed Responses
+		// object. Add the tenant-isolated key before its only serialization.
+		// Raw Responses and Codex transforms keep their own precedence rules.
+		if account.Type == AccountTypeAPIKey && !account.UsesOpenAICodexProtocol() && strings.TrimSpace(responsesReq.PromptCacheKey) == "" {
+			responsesReq.PromptCacheKey = promptCacheKey
+		}
 		normalizeResponsesRequestServiceTier(responsesReq)
 		responsesBody, err = json.Marshal(responsesReq)
 		if err != nil {
@@ -428,7 +434,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// record the final slug immediately before policy/auth/upstream dispatch.
 	SetOpsUpstreamModel(c, upstreamModel)
 
-	if account.Type == AccountTypeAPIKey {
+	if account.Type == AccountTypeAPIKey && (isResponsesShape || account.UsesOpenAICodexProtocol()) {
 		if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" {
 			var reqBody map[string]any
 			if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
