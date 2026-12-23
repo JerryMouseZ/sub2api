@@ -281,6 +281,24 @@ func (r *usageBillingRepository) applyStagedBatchEffects(ctx context.Context, tx
 	if err := applyUsageBillingBatchBalance(ctx, tx, user, cmds, applied, outcomes); err != nil {
 		return err
 	}
+	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, outcomes); err != nil {
+		return err
+	}
+	// Auto credit is an automatic recharge, evaluated once against the batch's
+	// closing balance. Its wallet lock, cap and ledger identity remain atomic
+	// with the debit; do not manufacture intermediate per-request recharges.
+	for i := len(cmds) - 1; i >= 0; i-- {
+		if applied[i] && cmds[i].BalanceCost > 0 {
+			if err := advanceAutoCreditAfterDebit(ctx, tx, cmds[i], outcomes[i].Result); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	return releaseAppliedPersonalLeases(ctx, tx, user, cmds, applied)
+}
+
+func applyBillingBatchQuotas(ctx context.Context, tx *sql.Tx, user int64, cmds []*service.UsageBillingCommand, applied []bool, outcomes []service.UsageBillingBatchOutcome) error {
 	if err := applyUsageBillingBatchAPIKeys(ctx, tx, cmds, applied, outcomes); err != nil {
 		return err
 	}
@@ -303,16 +321,5 @@ func (r *usageBillingRepository) applyStagedBatchEffects(ctx context.Context, tx
 			outcomes[i].Result.PlatformQuotaApplied = true
 		}
 	}
-	// Auto credit is an automatic recharge, evaluated once against the batch's
-	// closing balance. Its wallet lock, cap and ledger identity remain atomic
-	// with the debit; do not manufacture intermediate per-request recharges.
-	for i := len(cmds) - 1; i >= 0; i-- {
-		if applied[i] && cmds[i].BalanceCost > 0 {
-			if err := advanceAutoCreditAfterDebit(ctx, tx, cmds[i], outcomes[i].Result); err != nil {
-				return err
-			}
-			break
-		}
-	}
-	return releaseAppliedPersonalLeases(ctx, tx, user, cmds, applied)
+	return nil
 }

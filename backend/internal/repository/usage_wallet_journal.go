@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -17,6 +18,7 @@ type postgresWalletJournal struct {
 	db         *sql.DB
 	settlement *usageBillingRepository
 	ownsPool   bool
+	batches    walletSettlementBatches
 }
 
 // A separate, bounded pool keeps intake and direct wallet settlement from
@@ -41,6 +43,9 @@ func (r *usageBillingRepository) OpenWalletJournal(cfg *config.Config) (service.
 		j.db, j.ownsPool = db, true
 		j.settlement = &usageBillingRepository{db: db, mergeOwner: r}
 	}
+	maxOpen := j.db.Stats().MaxOpenConnections
+	slog.Info("wallet settlement limits", "pool", maxOpen, "sql_parallelism", billingSQLLimit(maxOpen),
+		"receipt_batch", walletReceiptBatchLimit, "balance_batch", service.BalanceSettlementBatchSize)
 	return j, nil
 }
 
@@ -51,7 +56,16 @@ func (j *postgresWalletJournal) Close() error {
 	return nil
 }
 func (j *postgresWalletJournal) ApplyUsage(ctx context.Context, c *service.UsageBillingCommand, u *service.UsageLog) (*service.UsageBillingRecovery, error) {
-	return j.settlement.ApplyUsage(ctx, c, u)
+	if c == nil || !canQueueBalance(c, u) || !j.settlement.balanceMergeEnabled(c.UserID) {
+		return j.settlement.ApplyUsage(ctx, c, u)
+	}
+	c.Normalize()
+	if !validUsageBillingPair(c, u) {
+		return nil, service.ErrUsageBillingRequestConflict
+	}
+	call := &walletSettlementCall{ctx: ctx, cmd: c, usage: u}
+	j.batches.submit(j.settlement, call)
+	return call.receipt, call.err
 }
 func (j *postgresWalletJournal) WalletBacklog(ctx context.Context) (pending, blocked int64, err error) {
 	err = j.db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state IN (0,1)),count(*) FILTER (WHERE state=2)

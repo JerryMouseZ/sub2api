@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const BalanceSettlementBatchSize = 256
+const BalanceSettlementBatchSize = 512
 const balanceSettlementPoll = 250 * time.Millisecond
 
 type BalanceSettlementBatch struct {

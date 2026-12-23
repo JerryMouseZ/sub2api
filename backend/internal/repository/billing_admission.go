@@ -60,11 +60,14 @@ func (a *billingAdmission) initLocked(maxOpen int) {
 		return
 	}
 	a.owners = make(map[string]*billingOwner)
-	limit := 32
-	if maxOpen > 0 {
-		limit = min(limit, max(1, maxOpen/4))
+	a.global = semaphore.NewWeighted(int64(billingSQLLimit(maxOpen)))
+}
+
+func billingSQLLimit(maxOpen int) int {
+	if maxOpen <= 0 {
+		return 32
 	}
-	a.global = semaphore.NewWeighted(int64(limit))
+	return min(32, max(1, maxOpen/4))
 }
 
 // Every journal phase shares the settlement budget. In particular a canceled

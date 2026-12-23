@@ -45,6 +45,11 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 	return result, err
 }
 
+func validUsageBillingPair(cmd *service.UsageBillingCommand, usage *service.UsageLog) bool {
+	return cmd.RequestID != "" && cmd.RequestID == usage.RequestID && cmd.APIKeyID == usage.APIKeyID &&
+		cmd.AccountID == usage.AccountID && cmd.UserID == usage.UserID
+}
+
 // ApplyUsage settles a gateway request through the upstream deduplication tables.
 // The canonical usage row is committed with the debit or its durable intent so receipts
 // and retries observe the same amount, including after a lost response.
@@ -53,8 +58,7 @@ func (r *usageBillingRepository) ApplyUsage(ctx context.Context, cmd *service.Us
 		return nil, service.ErrUsageBillingRequestConflict
 	}
 	cmd.Normalize()
-	if cmd.RequestID == "" || cmd.RequestID != usage.RequestID || cmd.APIKeyID != usage.APIKeyID ||
-		cmd.AccountID != usage.AccountID || cmd.UserID != usage.UserID {
+	if !validUsageBillingPair(cmd, usage) {
 		return nil, service.ErrUsageBillingRequestConflict
 	}
 	if cmd.TeamID == nil && cmd.FundingLeaseID != "" {
@@ -159,11 +163,15 @@ func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *servic
 // hasUsageReceipt checks the complete key and fingerprint on the same primary.
 // A timeout, missing row, or mismatched quotation leaves the outcome unknown.
 func (r *usageBillingRepository) hasUsageReceipt(ctx context.Context, cmd *service.UsageBillingCommand) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+	defer cancel()
+	return r.lookupUsageReceipt(ctx, cmd)
+}
+
+func (r *usageBillingRepository) lookupUsageReceipt(ctx context.Context, cmd *service.UsageBillingCommand) bool {
 	if cmd == nil || cmd.RequestID == "" || cmd.RequestFingerprint == "" {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
-	defer cancel()
 	var confirmed bool
 	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM usage_billing_dedup AS d
@@ -180,15 +188,9 @@ func insertUsageBillingQuote(ctx context.Context, tx *sql.Tx, cmd *service.Usage
 	return writeUsageBillingQuote(ctx, tx, cmd, false)
 }
 
-func writeUsageBillingQuote(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, queued bool) error {
-	if err := insertAgentSettlement(ctx, tx, cmd); err != nil {
-		return err
-	}
-	if cmd.QuotedActualCost == nil {
-		return nil
-	}
+func usageBillingQuoteAmounts(cmd *service.UsageBillingCommand) (string, float64, error) {
 	if math.IsNaN(*cmd.QuotedActualCost) || math.IsInf(*cmd.QuotedActualCost, 0) {
-		return errors.New("non-finite usage quotation")
+		return "", 0, errors.New("non-finite usage quotation")
 	}
 	// Preserve the original float64 quotation as an exact decimal round-trip.
 	// NUMERIC without a typmod does not introduce a second ten-place rounding.
@@ -196,6 +198,20 @@ func writeUsageBillingQuote(ctx context.Context, tx *sql.Tx, cmd *service.UsageB
 	// of the quote (and independently of AccountQuotaCost's upstream cost basis).
 	quoted := strconv.FormatFloat(*cmd.QuotedActualCost, 'f', -1, 64)
 	canonical := max(cmd.BalanceCost, cmd.SubscriptionCost, cmd.APIKeyQuotaCost, cmd.APIKeyRateLimitCost)
+	return quoted, canonical, nil
+}
+
+func writeUsageBillingQuote(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, queued bool) error {
+	if err := insertAgentSettlement(ctx, tx, cmd); err != nil {
+		return err
+	}
+	if cmd.QuotedActualCost == nil {
+		return nil
+	}
+	quoted, canonical, err := usageBillingQuoteAmounts(cmd)
+	if err != nil {
+		return err
+	}
 	// Both callers have already applied the normalized command's effects in tx.
 	// Quota-only, subscription and legacy quotes carry no wallet-debit evidence.
 	var payer, debit any
@@ -211,7 +227,7 @@ func writeUsageBillingQuote(ctx context.Context, tx *sql.Tx, cmd *service.UsageB
  VALUES($1,$2,$3,$4::numeric,$5,1,$6,$7)`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, quoted, canonical, *cmd.TeamID, debit)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO usage_billing_quotes
+	_, err = tx.ExecContext(ctx, `INSERT INTO usage_billing_quotes
  (request_id,api_key_id,request_fingerprint,quoted_actual_cost,canonical_actual_cost,quote_encoding_version,debited_user_id,wallet_debit)
  VALUES($1,$2,$3,$4::numeric,$5,1,$6,$7)`, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, quoted, canonical, payer, debit)
 	return err

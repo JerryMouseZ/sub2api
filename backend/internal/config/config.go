@@ -2717,7 +2717,7 @@ func setDefaults() {
 	viper.SetDefault("billing.balance_merge_settlement_user_ids", []int64{})
 	viper.SetDefault("billing.user_platform_quota_cache_ttl_seconds", 86400)
 	viper.SetDefault("billing.user_platform_quota_sentinel_ttl_seconds", 3600)
-	viper.SetDefault("billing.usage_journal_connections", 16)
+	viper.SetDefault("billing.usage_journal_connections", 32)
 	viper.SetDefault("billing.usage_outbox_enabled", true)
 	viper.SetDefault("billing.usage_outbox_directory", "")
 	viper.SetDefault("billing.inflight_reservation.enabled", true)

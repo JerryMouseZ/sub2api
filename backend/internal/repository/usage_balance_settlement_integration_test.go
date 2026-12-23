@@ -258,14 +258,16 @@ func TestBalanceSettlementBoundedAdmission(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, got.Result.BalanceQueued)
 	}
-	for _, want := range []int{257, 1, 0} {
+	require.Equal(t, 512, service.BalanceSettlementBatchSize)
+	const initial = service.BalanceSettlementBatchSize + 1
+	for _, want := range []int{initial, 1, 0} {
 		var rows, total int
 		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*),sum(event_count) FROM billing_balance_pending WHERE user_id=$1`, cmd.UserID).Scan(&rows, &total))
 		require.LessOrEqual(t, rows, 128)
 		require.Equal(t, want, total)
 		available, err := repo.EffectiveBillingBalance(ctx, cmd.UserID)
 		require.NoError(t, err)
-		require.InDelta(t, 97.43, available, 1e-9)
+		require.InDelta(t, 100-initial*0.01, available, 1e-9)
 		batch, err := repo.FlushBalanceSettlements(ctx)
 		require.NoError(t, err)
 		require.Equal(t, min(want, service.BalanceSettlementBatchSize), batch.Selected)

@@ -115,7 +115,7 @@ func (o *usageOutbox) recoverPostgres(ctx context.Context, cache *BillingCacheSe
 	changes := make([]*outboxWrite, len(tickets))
 	var next atomic.Int64
 	var workers sync.WaitGroup
-	for range min(4, len(tickets)) {
+	for range min(8, len(tickets)) {
 		workers.Go(func() {
 			for ctx.Err() == nil {
 				i := int(next.Add(1)) - 1

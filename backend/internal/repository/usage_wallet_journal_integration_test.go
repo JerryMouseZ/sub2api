@@ -37,7 +37,7 @@ func walletFixtureConfig(t *testing.T, r *usageBillingRepository) *config.Config
 		db.SSLMode = "require"
 	}
 	require.NoError(t, r.db.QueryRowContext(t.Context(), "SELECT current_database()").Scan(&db.DBName))
-	cfg.Billing.UsageJournalConnections = 16
+	cfg.Billing.UsageJournalConnections = 32
 	cfg.Billing.BalanceMergeSettlementEnabled = true
 	cfg.Billing.UsageOutboxEnabled = true
 	cfg.Billing.UsageOutboxDirectory = t.TempDir()
