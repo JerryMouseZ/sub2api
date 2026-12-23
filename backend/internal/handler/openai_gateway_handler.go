@@ -1679,7 +1679,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			if service.IsOpenAITurnAdmissionError(err) {
-				h.handleTurnAdmissionError(c, err, streamStarted)
+				h.handleAdmissionAfterSwitch(c, err, lastFailoverErr, switchCount, maxAccountSwitches, result, streamStarted)
 				return
 			}
 			if result != nil && result.ClientDisconnect {

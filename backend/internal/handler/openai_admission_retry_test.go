@@ -309,3 +309,44 @@ func TestInitialAdmissionConcurrentCooldownReselectsOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestInitialAdmissionCooldownAfter429KeepsRateLimit(t *testing.T) {
+	for _, chat := range []bool{false, true} {
+		t.Run(fmt.Sprint(chat), func(t *testing.T) {
+			repo := &initialAdmissionRepo{}
+			// A quota response requires a switch. A transient BPS throttle
+			// can legitimately spend its one retry on the original account.
+			upstream := &excelBPSFailoverUpstream{answer: func(int) *http.Response {
+				return &http.Response{StatusCode: http.StatusTooManyRequests,
+					Header: http.Header{"Content-Type": {"application/json"}},
+					Body:   io.NopCloser(strings.NewReader(`{"error":{"type":"usage_limit_reached","message":"PRIVATE_UPSTREAM"}}`))}
+			}}
+			h := newInitialAdmissionHandler(t, repo, upstream)
+			h.maxAccountSwitches = 1
+			repo.onRead = func() {
+				if repo.initialReads[len(repo.initialReads)-1] == 2 {
+					h.gatewayService.BlockAccountScheduling(&repo.accounts[1], time.Now().Add(time.Minute), "concurrent cooldown")
+				}
+			}
+			ctx := service.WithGateway429Budget(t.Context(), service.NewSettingService(&gateway429Repo{count: 1}, nil))
+			c, w := newExcelBPSFailoverTestContext(ctx, false)
+			if chat {
+				body := `{"model":"gpt-6-astra","stream":false,"messages":[{"role":"user","content":"hello"}]}`
+				c.Request.Body = io.NopCloser(strings.NewReader(body))
+				c.Request.ContentLength = int64(len(body))
+				c.Request.URL.Path = "/v1/chat/completions"
+				h.ChatCompletions(c)
+			} else {
+				h.Responses(c)
+			}
+			require.Contains(t, repo.initialReads, int64(2))
+			require.Equal(t, []int64{1}, upstream.calls())
+			require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), "rate_limit_error")
+			require.NotContains(t, w.Body.String(), "PRIVATE_UPSTREAM")
+			repo.slots.mu.Lock()
+			defer repo.slots.mu.Unlock()
+			require.Equal(t, repo.slots.accountAcquireCalls, repo.slots.accountReleaseCalls)
+		})
+	}
+}

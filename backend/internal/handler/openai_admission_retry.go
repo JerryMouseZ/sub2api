@@ -30,6 +30,19 @@ func retryOpenAIInitialAdmission(c *gin.Context, err error, result *service.Open
 	return true
 }
 
+// A cooldown detected before sending to the last candidate did not
+// supersede an actual upstream 429. Preserve the existing sanitized
+// rate-limit response once the switch budget is gone. Do not forward again.
+func (h *OpenAIGatewayHandler) handleAdmissionAfterSwitch(c *gin.Context, err error, last *service.UpstreamFailoverError, switched, limit int, result *service.OpenAIForwardResult, streamStarted bool) {
+	if last != nil && last.StatusCode == http.StatusTooManyRequests && switched >= limit &&
+		result == nil && !streamStarted && !c.Writer.Written() && c.Request.Context().Err() == nil &&
+		service.IsOpenAIInitialAdmissionRejection(err) {
+		h.handleFailoverExhausted(c, last, false)
+		return
+	}
+	h.handleTurnAdmissionError(c, err, streamStarted)
+}
+
 // handleTurnAdmissionError retains model-capability attribution when a final
 // pre-send check rejects an account after model mapping.
 func (h *OpenAIGatewayHandler) handleTurnAdmissionError(c *gin.Context, err error, streamStarted bool) {

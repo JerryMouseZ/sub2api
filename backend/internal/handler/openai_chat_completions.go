@@ -488,7 +488,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		if err != nil {
 			if service.IsOpenAITurnAdmissionError(err) {
-				h.handleTurnAdmissionError(c, err, streamStarted)
+				h.handleAdmissionAfterSwitch(c, err, lastFailoverErr, switchCount, maxAccountSwitches, result, streamStarted)
 				return
 			}
 			if result != nil && result.ImageCount > 0 {

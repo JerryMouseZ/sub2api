@@ -416,7 +416,6 @@ func (d *distillReplay) router(t *testing.T) http.Handler {
 	slots := service.NewConcurrencyService(&concurrencyCacheMock{acquireUserSlotFn: acquire, acquireAccountSlotFn: acquire})
 	cache := service.NewBillingCacheService(newHandlerInflightCache(1e9), nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(cache.Stop)
-	d.billing.records = make(map[string]int)
 	settings := service.NewSettingService(&staticHandlerSettingRepo{values: map[string]string{
 		service.SettingKeyOpenAIRequestTimezoneEnabled: "true",
 		service.SettingKeyOpenAIRequestTimezoneAuto:    "false",
@@ -470,7 +469,7 @@ type distillStats struct {
 	limited, other, unexpected, errors int
 }
 
-func (d *distillReplay) request(t *testing.T, client *http.Client, url string, i int, s *distillStats) {
+func (d *distillReplay) request(t *testing.T, client *http.Client, url string, i, lane int, s *distillStats) {
 	id := strconv.Itoa(i)
 	f := d.pool[i%len(d.pool)]
 	ctx, cancel := context.WithCancel(context.Background())
@@ -489,6 +488,9 @@ func (d *distillReplay) request(t *testing.T, client *http.Client, url string, i
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Fixture-ID", id)
+	if d.duration == 0 && d.regime == "W2" {
+		req.Header.Set("X-Fixture-Lane", strconv.Itoa(lane))
+	}
 	req.Header.Set("X-Timezone", "Asia/Singapore")
 	if f.compressed {
 		req.Header.Set("Content-Encoding", "zstd")
@@ -660,7 +662,29 @@ func distillRun(t *testing.T, c distillConfig) {
 	d := &distillReplay{distillConfig: c, pool: distillPool(t, c)}
 	d.rx.bytesPerSec, d.tx.bytesPerSec = c.wireLimit*1e6, c.wireLimit*1e6
 	d.upstreamHost, d.upstreamClient = d.serve(t, c.upstream, http.HandlerFunc(d.fixture), false)
-	host, client := d.serve(t, c.bind, d.router(t), true)
+	d.billing.records = make(map[string]int)
+	handler := d.router(t)
+	if c.duration == 0 && c.regime == "W2" {
+		// Each contract worker needs an independent pool for the exact
+		// 38 switches/6 limits expectation. A quota 429 on a shared account
+		// legitimately changes eligibility for the other workers. Timed
+		// TCP replays below always use one shared pool. See also
+		// TestInitialAdmissionCooldownAfter429KeepsRateLimit.
+		workers := make([]http.Handler, c.concurrency)
+		workers[0] = handler
+		for i := 1; i < len(workers); i++ {
+			workers[i] = d.router(t)
+		}
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			worker, err := strconv.Atoi(r.Header.Get("X-Fixture-Lane"))
+			if err != nil || worker < 0 || worker >= len(workers) {
+				http.Error(w, "invalid fixture worker", http.StatusBadRequest)
+				return
+			}
+			workers[worker].ServeHTTP(w, r)
+		})
+	}
+	host, client := d.serve(t, c.bind, handler, true)
 	if c.profile != "" {
 		l, err := net.Listen("tcp", c.profile)
 		require.NoError(t, err)
@@ -679,7 +703,7 @@ func distillRun(t *testing.T, c distillConfig) {
 	runtime.ReadMemStats(&before)
 	cpuStart := distillCPUSeconds(t)
 	start := time.Now()
-	for range c.concurrency {
+	for lane := range c.concurrency {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -688,7 +712,7 @@ func distillRun(t *testing.T, c distillConfig) {
 				if c.duration == 0 && i >= len(d.pool) {
 					return
 				}
-				d.request(t, client, "http://"+host+distillPath, i, s)
+				d.request(t, client, "http://"+host+distillPath, i, lane, s)
 			}
 		}()
 	}
