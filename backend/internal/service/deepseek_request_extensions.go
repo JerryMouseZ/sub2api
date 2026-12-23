@@ -18,15 +18,27 @@ import (
 // Filter before conversion: for example, a Messages server tool could otherwise
 // become an ordinary function with the same name. Keep the input for failover.
 func filterDeepSeekRequest(body []byte, account *Account) []byte {
-	body = filterDeepSeekRequestObject(body, account, true)
+	body, hasResponse := filterDeepSeekObjectFields(body, account, true)
+	if !hasResponse {
+		return body
+	}
 	return filterDeepSeekEnvelope(body, account, "response", true)
 }
 
 func filterDeepSeekRequestObject(body []byte, account *Account, omitEmptyTools bool) []byte {
+	body, _ = filterDeepSeekObjectFields(body, account, omitEmptyTools)
+	return body
+}
+
+// Reuse the top-level traversal so ordinary requests need no envelope search.
+func filterDeepSeekObjectFields(body []byte, account *Account, omitEmptyTools bool) ([]byte, bool) {
+	hasResponse := false
 	deepseek := account != nil && account.Platform == PlatformDeepseek
 	body = filterDeepSeekCatalogs(body, deepseek, omitEmptyTools)
 	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
 		switch strings.ToLower(key.String()) {
+		case "response":
+			hasResponse = hasResponse || value.IsObject()
 		case "title", "safety_check":
 			if !deepseek || !value.IsObject() {
 				body, _ = sjson.DeleteBytes(body, key.String())
@@ -34,7 +46,7 @@ func filterDeepSeekRequestObject(body []byte, account *Account, omitEmptyTools b
 		}
 		return true
 	})
-	return body
+	return body, hasResponse
 }
 
 func filterDeepSeekCatalogs(body []byte, deepseek, omitEmptyTools bool) []byte {
@@ -208,7 +220,30 @@ func filterDeepSeekFrameEnvelope(body []byte, account *Account, field string) []
 	return filterDeepSeekEnvelope(body, account, field, false)
 }
 
+// Search for quotes once across long text. The first escaped letter of
+// response or session must start within the literal key's width.
+func mayHaveDeepSeekEnvelope(body []byte, field string) bool {
+	quoted := []byte(`"` + field + `"`)
+	for len(body) >= len(quoted) {
+		i := bytes.IndexByte(body, '"')
+		if i < 0 {
+			break
+		}
+		body = body[i:]
+		prefix := body[:min(len(body), len(field)+6)]
+		if bytes.HasPrefix(body, quoted) ||
+			(bytes.Contains(prefix, []byte(`\u00`)) && JSONMayEscapePlainASCII(prefix)) {
+			return true
+		}
+		body = body[1:]
+	}
+	return false
+}
+
 func filterDeepSeekEnvelope(body []byte, account *Account, field string, omitEmptyTools bool) []byte {
+	if !mayHaveDeepSeekEnvelope(body, field) {
+		return body
+	}
 	inner := gjson.GetBytes(body, field)
 	if !inner.IsObject() {
 		return body

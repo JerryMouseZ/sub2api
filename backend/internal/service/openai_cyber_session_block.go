@@ -51,9 +51,19 @@ func InheritCyberSessionIdentity(bound CyberSessionIdentityResolution) CyberSess
 // ResolveCyberSessionIdentity derives a typed, API-key-scoped hash and lookup
 // keys without exposing the raw client identity.
 func ResolveCyberSessionIdentity(apiKeyID int64, c *gin.Context, body []byte) CyberSessionIdentityResolution {
-	resolution := resolveOpenAIClientSessionIdentity(c, body)
+	identityBody, claudeBody := body, body
+	if e := OpenAIRequestEnvelopeFromGin(c, body); e != nil {
+		// Keep conflict and invalid-value checks for nested WS and metadata.
+		if !e.HasClientMetadata && !e.hasResponse {
+			identityBody = nil
+		}
+		if !e.HasMetadata {
+			claudeBody = nil
+		}
+	}
+	resolution := resolveOpenAIClientSessionIdentity(c, identityBody)
 	if resolution.metadata.Status == OpenAIClientSessionIdentityMissing {
-		if kind, value := claudeSessionIdentity(c, body); value != "" {
+		if kind, value := claudeSessionIdentity(c, claudeBody); value != "" {
 			source := OpenAIClientSessionIdentitySourceBody
 			if ClaudeCodeSessionIDFromHeader(c) != "" {
 				source = OpenAIClientSessionIdentitySourceHeader

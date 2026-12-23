@@ -144,3 +144,25 @@ func TestOpenAIMediaEventFailoverBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIMediaPlainMessagesToolsSpan(t *testing.T) {
+	s := &OpenAIGatewayService{}
+	for tools, want := range map[string]openAIMediaCapability{
+		`[{"type":"function"}]`:                               0,
+		`[{"type":"video_read","execution":"server"}]`:        mediaHostedVideo,
+		`[{"type":"video_\u0072ead"},{"type":"input_audio"}]`: mediaClientVideo | mediaAudio,
+	} {
+		body := []byte(`{"messages":[{"role":"user","content":"video_read input_audio"}],"tools":` + tools + `}`)
+		env, ok := ParseOpenAIRequestEnvelope(body)
+		require.True(t, ok && env.MessagesPlainTextOnly)
+		ctx := WithOpenAIRequestEnvelope(context.Background(), env)
+		got := s.WithOpenAIMediaRequest(ctx, body)
+		if want == 0 {
+			require.Same(t, ctx, got)
+			continue
+		}
+		route, _ := got.Value(mediaRouteKey{}).(*mediaRoute)
+		require.NotNil(t, route)
+		require.Equal(t, want, route.required)
+	}
+}

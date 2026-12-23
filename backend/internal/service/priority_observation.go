@@ -30,7 +30,31 @@ func UpstreamEffectiveEffort(body []byte) string {
 }
 
 func WithUpstreamEffectiveEffort(ctx context.Context, body []byte) context.Context {
-	return context.WithValue(withPoolEstimate(ctx, body), upstreamEffectiveEffortKey{}, UpstreamEffectiveEffort(body))
+	return context.WithValue(withPoolEstimate(ctx, body), upstreamEffectiveEffortKey{}, effectiveRequestEffort(ctx, body))
+}
+
+func effectiveRequestEffort(ctx context.Context, body []byte) string {
+	e := OpenAIRequestEnvelopeFor(ctx, body)
+	if e == nil {
+		return UpstreamEffectiveEffort(body)
+	}
+	if e.persistentObject || strings.EqualFold(e.ExplicitRequestedEffort, "disabled") {
+		return "persistent"
+	}
+	if e.HasInput {
+		_, latest := latestInputArrayEffort(parseRawJSONView(body[e.InputSpan[0]:e.InputSpan[1]]), recognizedResponsesEffort("gpt-6.3-astra"))
+		if strings.EqualFold(latest, "disabled") {
+			return "persistent"
+		}
+	}
+	return e.canonicalEffort()
+}
+
+func (e *OpenAIRequestEnvelope) canonicalEffort() string {
+	if e.ExplicitRequestedEffort != "" {
+		return normalizeReasoningEffortMappingSource(e.ExplicitRequestedEffort)
+	}
+	return canonicalReasoningEffortFromModelSuffix(e.TrimmedModel)
 }
 
 func WithObservationEffort(ctx context.Context, effort string) context.Context {
@@ -41,6 +65,9 @@ func observationEffort(ctx context.Context) (string, bool) {
 	return value, ok
 }
 func WithObservationRequestEffort(ctx context.Context, body []byte) context.Context {
+	if e := OpenAIRequestEnvelopeFor(ctx, body); e != nil {
+		return WithObservationEffort(ctx, e.canonicalEffort())
+	}
 	value := ""
 	if effort := CanonicalRequestedReasoningEffort(body); effort != nil {
 		value = *effort

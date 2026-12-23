@@ -28,7 +28,7 @@ func ChatCompletionsToResponses(req *ChatCompletionsRequest) (*ResponsesRequest,
 // request using the supplied max_output_tokens floor. Pass zero for a bridge
 // with no minimum output limit.
 func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
-	return chatCompletionsToResponses(req, minOutputTokens, false)
+	return chatCompletionsToResponses(req, minOutputTokens, false, true)
 }
 
 // ChatCompletionsToResponsesForAnthropic preserves Anthropic cache extensions,
@@ -37,10 +37,15 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 // the Responses max_output_tokens floor and carries stop, which the Responses
 // API does not accept.
 func ChatCompletionsToResponsesForAnthropic(req *ChatCompletionsRequest) (*ResponsesRequest, error) {
-	return chatCompletionsToResponses(req, 0, true)
+	return chatCompletionsToResponses(req, 0, true, true)
 }
 
-func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int, anthropicBridge bool) (*ResponsesRequest, error) {
+// ChatCompletionsToResponsesWithoutInput leaves Input nil for direct wire assembly.
+func ChatCompletionsToResponsesWithoutInput(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
+	return chatCompletionsToResponses(req, minOutputTokens, false, false)
+}
+
+func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int, anthropicBridge, includeInput bool) (*ResponsesRequest, error) {
 	// Use one effective effort without changing the caller's field provenance.
 	// Legacy Responses ingress still distinguishes native reasoning from the
 	// flat Chat alias when deciding which top-level fields to replace.
@@ -48,9 +53,13 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 	if err := openai.ValidateGPT61ReasoningEffort(req.Model, effort); err != nil {
 		return nil, err
 	}
-	inputJSON, err := marshalChatMessagesInput(req.Messages, anthropicBridge)
-	if err != nil {
-		return nil, err
+	var inputJSON json.RawMessage
+	if includeInput {
+		var err error
+		inputJSON, err = marshalChatMessagesInput(req.Messages, anthropicBridge)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	out := &ResponsesRequest{
@@ -134,6 +143,89 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 	}
 
 	return out, nil
+}
+
+// ChatMessagesResponsesInputCapHint estimates the input array size for text turns.
+func ChatMessagesResponsesInputCapHint(msgs []ChatMessage) int {
+	capHint := 2
+	for _, m := range msgs {
+		capHint += len(m.Content) + 64
+	}
+	return capHint
+}
+
+// AppendChatMessagesResponsesInputJSON appends one input value. trustedPlainStrings
+// requires prevalidated UTF-8 JSON string tokens without \u escapes.
+func AppendChatMessagesResponsesInputJSON(dst []byte, msgs []ChatMessage, anthropicCache, trustedPlainStrings bool) ([]byte, error) {
+	b := dst
+	b = append(b, '[')
+	legacyIDs := legacyFunctionCallIDs{msgs: msgs}
+	first := true
+	for _, original := range msgs {
+		m := original
+		switch {
+		case m.Role == "assistant" && m.FunctionCall != nil && len(m.ToolCalls) == 0:
+			m.ToolCalls = []ChatToolCall{{ID: legacyIDs.assign(m.FunctionCall.Name), Type: "function", Function: *m.FunctionCall}}
+		case m.Role == "function" && m.ToolCallID == "":
+			m.ToolCallID = legacyIDs.claim(m.Name)
+		}
+		if len(m.Content) > 0 && m.Content[0] == '[' {
+			at := len(b)
+			if !first {
+				b = append(b, ',')
+			}
+			if fast, ok := appendPlainChatMessage(b, m); ok {
+				b, first = fast, false
+				continue
+			}
+			b = b[:at]
+		}
+		if isPlainChatRole(m.Role) {
+			raw := m.Content
+			ok := trustedPlainStrings && len(raw) > 0 && raw[0] == '"'
+			if !ok {
+				raw, ok = extractRawJSONStringLiteral(raw)
+			}
+			if len(m.Content) == 0 {
+				raw, ok = json.RawMessage(`""`), true
+			}
+			if ok {
+				if !first {
+					b = append(b, ',')
+				}
+				first = false
+				b = append(b, `{"type":"message","role":`...)
+				b = append(b, '"')
+				b = append(b, m.Role...)
+				b = append(b, '"')
+				b = append(b, `,"content":`...)
+				b = append(b, raw...)
+				b = append(b, '}')
+				continue
+			}
+		}
+		items, err := chatMessageToResponsesItems(m, anthropicCache)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			raw, err := json.Marshal(item)
+			if err != nil {
+				return nil, err
+			}
+			if !first {
+				b = append(b, ',')
+			}
+			first = false
+			b = append(b, raw...)
+		}
+	}
+	if first {
+		// Match json.Marshal of the original nil item slice.
+		return append(dst, "null"...), nil
+	}
+	b = append(b, ']')
+	return json.RawMessage(b), nil
 }
 
 // marshalChatMessagesInput builds a single wire buffer. Only complex messages

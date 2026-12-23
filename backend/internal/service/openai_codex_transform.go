@@ -1172,16 +1172,23 @@ func applyCodexSparkImageUnsupportedInstructions(reqBody map[string]any) bool {
 		return false
 	}
 	existing, _ := reqBody["instructions"].(string)
-	if strings.Contains(existing, codexSparkImageUnsupportedMarker) {
+	next := codexSparkInstructions(existing)
+	if next == existing {
 		return false
+	}
+	reqBody["instructions"] = next
+	return true
+}
+
+func codexSparkInstructions(existing string) string {
+	if strings.Contains(existing, codexSparkImageUnsupportedMarker) {
+		return existing
 	}
 	existing = strings.TrimRight(existing, " \t\r\n")
 	if strings.TrimSpace(existing) == "" {
-		reqBody["instructions"] = codexSparkImageUnsupportedText
-		return true
+		return codexSparkImageUnsupportedText
 	}
-	reqBody["instructions"] = existing + "\n\n" + codexSparkImageUnsupportedText
-	return true
+	return existing + "\n\n" + codexSparkImageUnsupportedText
 }
 
 func validateOpenAIResponsesImageModel(reqBody map[string]any, model string) error {

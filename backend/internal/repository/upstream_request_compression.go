@@ -2,7 +2,6 @@ package repository
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"io"
 	"log/slog"
@@ -16,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/net/http/httpguts"
 )
@@ -67,16 +67,22 @@ func (t *upstreamRequestCompressionTransport) RoundTrip(req *http.Request) (*htt
 		}
 	}
 
-	var compressed bytes.Buffer
-	if !compressUpstreamRequestBody(req, coding, &compressed) || int64(compressed.Len()) >= req.ContentLength {
+	compressed := upstreamCompressionBufferPool.Get().(*bytes.Buffer)
+	compressed.Reset()
+
+	if !compressUpstreamRequestBody(req, coding, compressed) || int64(compressed.Len()) >= req.ContentLength {
+
+		returnCompressionBuffer(compressed)
 		return t.base.RoundTrip(req)
 	}
+
+	encoded := bytes.Clone(compressed.Bytes())
+	returnCompressionBuffer(compressed)
 
 	// Apply the encoding per physical send. Redirects and provider fallbacks
 	// continue to see the original body and re-evaluate the destination rule.
 	defer func() { _ = req.Body.Close() }()
 	wire := req.Clone(req.Context())
-	encoded := compressed.Bytes()
 	wire.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(encoded)), nil }
 	wire.Body, _ = wire.GetBody()
 	wire.ContentLength = int64(len(encoded))
@@ -218,7 +224,16 @@ var (
 			return w
 		},
 	}
+	upstreamCompressionBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+	upstreamCopyBufferPool        = sync.Pool{New: func() any { return make([]byte, 32<<10) }}
 )
+
+func returnCompressionBuffer(b *bytes.Buffer) {
+	b.Reset()
+	if b.Cap() <= 4<<20 {
+		upstreamCompressionBufferPool.Put(b)
+	}
+}
 
 func compressUpstreamRequestBody(req *http.Request, coding string, dst io.Writer) bool {
 	if req.Context().Err() != nil {
@@ -229,6 +244,14 @@ func compressUpstreamRequestBody(req *http.Request, coding string, dst io.Writer
 		return false
 	}
 	defer func() { _ = src.Close() }()
+	copyBuffer := upstreamCopyBufferPool.Get().([]byte)
+	defer upstreamCopyBufferPool.Put(copyBuffer)
+	copyBody := func(dst io.Writer, reader io.Reader) (int64, error) {
+		if br, ok := reader.(*bytes.Reader); ok {
+			return io.Copy(dst, io.LimitReader(upstreamCompressionReader{req.Context(), br}, req.ContentLength+1))
+		}
+		return io.CopyBuffer(dst, io.LimitReader(upstreamCompressionReader{req.Context(), reader}, req.ContentLength+1), copyBuffer)
+	}
 	switch coding {
 	case "gzip":
 		gw, _ := upstreamGzipWriterPool.Get().(*gzip.Writer)
@@ -240,7 +263,7 @@ func compressUpstreamRequestBody(req *http.Request, coding string, dst io.Writer
 		} else {
 			gw.Reset(dst)
 		}
-		n, copyErr := io.Copy(gw, io.LimitReader(upstreamCompressionReader{req.Context(), src}, req.ContentLength+1))
+		n, copyErr := copyBody(gw, src)
 		closeErr := gw.Close()
 		gw.Reset(io.Discard)
 		upstreamGzipWriterPool.Put(gw)
@@ -255,7 +278,7 @@ func compressUpstreamRequestBody(req *http.Request, coding string, dst io.Writer
 		} else {
 			zw.Reset(dst)
 		}
-		n, copyErr := io.Copy(zw, io.LimitReader(upstreamCompressionReader{req.Context(), src}, req.ContentLength+1))
+		n, copyErr := copyBody(zw, src)
 		closeErr := zw.Close()
 		zw.Reset(io.Discard)
 		upstreamZstdWriterPool.Put(zw)

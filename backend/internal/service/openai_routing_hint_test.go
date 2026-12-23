@@ -370,3 +370,55 @@ func TestOpenAIWSConnPoolUsesRoutingHintAsSoftDialAffinity(t *testing.T) {
 
 	require.Equal(t, 4, dialer.DialCount())
 }
+
+func TestOpenAIOutboundWireMeta(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.6","service\u005ftier":"flex","input":[]}`)
+	base := context.Background()
+	ctx := withOpenAIOutboundWireMeta(base, body, "gpt-5.6", "flex", true)
+	meta := openAIOutboundWireMetaFor(ctx, body)
+	require.NotNil(t, meta)
+	require.True(t, meta.fromChatDirectBridge)
+	require.Nil(t, openAIOutboundWireMetaFor(ctx, bytes.Clone(body)))
+	require.Nil(t, openAIOutboundWireMetaFor(ctx, body[:len(body)-1]))
+	require.Nil(t, openAIOutboundWireMetaFor(withOpenAIOutboundWireMeta(base, body[:0], "", "", true), body[:0]))
+
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "test-account"}}
+	svc := &OpenAIGatewayService{}
+	build := func(ctx context.Context, payload []byte) http.Header {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(payload))
+		req, err := svc.buildUpstreamRequest(ctx, c, account, payload, "test-token", false, "", true)
+		require.NoError(t, err)
+		return req.Header
+	}
+	fallback := build(base, body)
+	require.Equal(t, "model=gpt-5.6;tier=flex", fallback.Get(openAICodexRoutingHintHeader))
+	require.Equal(t, fallback, build(ctx, body))
+	replacement := bytes.Replace(body, []byte("5.6"), []byte("5.5"), 1)
+	require.Equal(t, "model=gpt-5.5;tier=flex", build(ctx, replacement).Get(openAICodexRoutingHintHeader))
+}
+
+func TestOpenAIChatDirectBridgeInvalidContentBeforeTierBlock(t *testing.T) {
+	svc := newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{
+		Rules: []OpenAIFastPolicyRule{{ServiceTier: OpenAIFastTierPriority, Action: BetaPolicyActionBlock, Scope: BetaPolicyScopeAll}},
+	})
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_protocol": APIProtocolResponses}}
+	for _, tc := range []struct {
+		content string
+		status  int
+		kind    string
+	}{
+		{`123`, http.StatusBadRequest, "invalid_request_error"},
+		{`[{"type":"input_audio"}]`, http.StatusBadRequest, "invalid_request_error"},
+		{`"hello"`, http.StatusForbidden, "permission_error"},
+	} {
+		body := []byte(`{"model":"gpt-5.4","service_tier":"priority","messages":[{"role":"user","content":` + tc.content + `}]}`)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+		require.Error(t, err)
+		require.Equal(t, tc.status, rec.Code, err.Error())
+		require.Contains(t, rec.Body.String(), tc.kind)
+	}
+}

@@ -277,3 +277,35 @@ func TestOpenAIInitialAdmissionCannotReplayContinuationOrOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestInitialAdmissionConcurrentCooldownReselectsOnce(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprint(stream), func(t *testing.T) {
+			repo := &initialAdmissionRepo{}
+			upstream := &excelBPSFailoverUpstream{answer: func(int) *http.Response {
+				return excelBPSCompleted()
+			}}
+			h := newInitialAdmissionHandler(t, repo, upstream)
+			h.maxAccountSwitches = 1
+			repo.onRead = func() {
+				// The first account was eligible when selected. A different
+				// request received a limiter response before the final check.
+				repo.onRead = nil
+				h.gatewayService.BlockAccountScheduling(&repo.accounts[0], time.Now().Add(time.Minute), "concurrent cooldown")
+			}
+			c, rec := newExcelBPSFailoverTestContext(context.Background(), stream)
+			body := fmt.Sprintf(`{"model":"gpt-6-astra","stream":%t,"messages":[{"role":"user","content":"hello"}]}`, stream)
+			c.Request.Body = io.NopCloser(strings.NewReader(body))
+			c.Request.ContentLength = int64(len(body))
+			c.Request.URL.Path = "/v1/chat/completions"
+			h.ChatCompletions(c)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, []int64{2}, upstream.calls())
+			require.NotContains(t, rec.Body.String(), "admission_unavailable")
+			repo.slots.mu.Lock()
+			defer repo.slots.mu.Unlock()
+			require.Equal(t, 2, repo.slots.accountAcquireCalls)
+			require.Equal(t, repo.slots.accountAcquireCalls, repo.slots.accountReleaseCalls)
+		})
+	}
+}

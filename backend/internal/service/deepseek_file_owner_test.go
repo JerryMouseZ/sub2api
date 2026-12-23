@@ -825,3 +825,37 @@ func BenchmarkIssue1160DeepseekIngressView(b *testing.B) {
 		}
 	}
 }
+
+func TestDeepseekPlainMessagesFileGuard(t *testing.T) {
+	plain := `{"messages":[{"role":"user","content":"file_id"}]`
+	for _, key := range []string{"", "FiLE_Id", `fi\u006ce_id`} {
+		raw := plain
+		if key != "" {
+			raw += `,"MESSAGES":[{"content":[{"type":"file","` + key + `":"owned"}]}]`
+		}
+		body := []byte(raw + `}`)
+		env, ok := ParseOpenAIRequestEnvelope(body)
+		require.True(t, ok && env.MessagesPlainTextOnly)
+		ctx := WithOpenAIRequestEnvelope(context.Background(), env)
+		require.Equal(t, key == "", plainMessagesWithoutFiles(ctx, body))
+		if key != "" {
+			require.Equal(t, []string{"owned"}, deepseekFileIDs(body, APIProtocolChatCompletions))
+		}
+	}
+}
+
+func TestDeepSeekEscapedEnvelopeGuard(t *testing.T) {
+	for _, key := range []string{"response", `resp\u006fnse`} {
+		body := []byte(`{"messages":[{"content":"` + strings.Repeat("x", 4096) + `"}],"` + key + `":{"tools":[{"type":"deepseek_web_search"}],"title":{}}}`)
+		filtered := filterDeepSeekEnvelope(body, &Account{Platform: PlatformOpenAI}, "response", true)
+		require.JSONEq(t, `{}`, gjson.GetBytes(filtered, "response").Raw)
+		require.Equal(t, body, filterDeepSeekEnvelope(body, &Account{Platform: PlatformDeepseek}, "response", true))
+	}
+}
+
+func BenchmarkDeepSeekEnvelopePlainMessages(b *testing.B) {
+	body := []byte(`{"messages":[{"role":"user","content":"` + strings.Repeat("ordinary text ", 98000) + `"}]}`)
+	for b.Loop() {
+		filterDeepSeekEnvelope(body, &Account{Platform: PlatformOpenAI}, "response", true)
+	}
+}

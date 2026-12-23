@@ -2401,7 +2401,15 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		req.Header.Del("x-codex-turn-state")
 		req.Header.Del("conversation_id")
 	}
-	if err := s.applyOpenAICodexTicket(ctx, account, extractOpenAICodexTicketModel(body), req.Header); err != nil {
+	meta := openAIOutboundWireMetaFor(ctx, body)
+	directChat := meta != nil && meta.fromChatDirectBridge
+	var ticketModel string
+	if meta != nil {
+		ticketModel = normalizeOpenAICodexTicketModel(meta.model)
+	} else {
+		ticketModel = extractOpenAICodexTicketModel(body)
+	}
+	if err := s.applyOpenAICodexTicket(ctx, account, ticketModel, req.Header); err != nil {
 		return nil, err
 	}
 	if account.UsesOpenAICodexProtocol() {
@@ -2419,7 +2427,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 			req.Header.Set("originator", resolveOpenAIUpstreamOriginator(c, isCodexCLI))
 		}
 		apiKeyID := getAPIKeyIDFromContext(c)
-		harvestSession := s.harvestPinnedSessionForModel(ctx, account, extractOpenAICodexTicketModel(body))
+		harvestSession := s.harvestPinnedSessionForModel(ctx, account, ticketModel)
 		sessionSeed := promptCacheKey
 		if recovery := openAIAgentRecoveryFromContext(ctx); recovery != nil && recovery.omittedHistory && sessionSeed == "" && !isOpenAIResponsesCompactPath(c) {
 			// An authorized readable rebuild needs a new upstream namespace even
@@ -2469,7 +2477,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 	// 账号 namespace 不改变客户端身份基数，但确保 scheduler failover 后不会把
 	// 同一组 Codex IDs 发送给另一份 OAuth 凭据。可选指纹收敛随后仍可覆盖这些值。
-	if s.harvestPinnedSessionForModel(ctx, account, extractOpenAICodexTicketModel(body)) == "" {
+	if s.harvestPinnedSessionForModel(ctx, account, ticketModel) == "" {
 		applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
 		applyStagedCodexFingerprintHeaders(c, account, req.Header)
 	}
@@ -2500,7 +2508,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，
 	// 保证不被覆盖丢失）。
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
-	setOpenAICodexRoutingHintFromBody(req.Header, account, body)
+	if meta != nil {
+		setOpenAICodexRoutingHint(req.Header, account, meta.model, meta.serviceTier)
+	} else {
+		setOpenAICodexRoutingHintFromBody(req.Header, account, body)
+	}
 	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http", req.Header, body, "not_applicable")
 	if c != nil && c.Request != nil {
 		s.requestTimezoneHeaders(ctx, account, c.Request.Header, req.Header)
@@ -2509,6 +2521,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err
+	}
+	// Adaptive API keys can use a protocol-specific host instead of the account base URL.
+	if directChat && !account.IsAdaptiveAPIProtocol() && !supportsDeepSeekFileIDs(account) {
+		return req, nil
 	}
 	return withDeepseekWireFiles(req, account, APIProtocolResponses, body), nil
 }

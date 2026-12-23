@@ -7,8 +7,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/tidwall/gjson"
 )
 
 // These settings affect acquisition cost ranking only. They do not grant
@@ -161,12 +159,17 @@ func withPoolEstimate(ctx context.Context, body []byte) context.Context {
 	if len(body) == 0 {
 		return ctx
 	}
+	env := OpenAIRequestEnvelopeFor(ctx, body)
 	estimate := sync.OnceValue(func() poolEstimate {
 		if len(body) > 2<<20 {
 			return poolEstimate{}
 		}
-		root := gjson.ParseBytes(body)
-		if !root.IsObject() || root.Get("previous_response_id").String() != "" || root.Get("conversation").Exists() {
+		root := parseRawJSONView(body)
+		if env != nil {
+			if !env.object || env.PreviousResponseID != "" || env.HasConversation {
+				return poolEstimate{}
+			}
+		} else if !root.IsObject() || root.Get("previous_response_id").String() != "" || root.Get("conversation").Exists() {
 			return poolEstimate{}
 		}
 		for _, tag := range []string{`"input_image"`, `"image_url"`, `"input_audio"`, `"input_file"`, `"file_id"`, `"video_url"`} {
@@ -179,7 +182,11 @@ func withPoolEstimate(ctx context.Context, body []byte) context.Context {
 			return poolEstimate{}
 		}
 		if len(req.Input) == 0 {
-			req.Input = json.RawMessage(root.Get("messages").Raw)
+			if env != nil {
+				req.Input = body[env.MessagesSpan[0]:env.MessagesSpan[1]]
+			} else {
+				req.Input = json.RawMessage(root.Get("messages").Raw)
+			}
 		}
 		if len(req.Input) == 0 {
 			return poolEstimate{}

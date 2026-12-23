@@ -70,6 +70,9 @@ func explicitOpenAISessionID(c *gin.Context, body []byte) string {
 	}
 
 	sessionID := explicitOpenAIHeaderSessionID(c)
+	if e := OpenAIRequestEnvelopeFromGin(c, body); sessionID == "" && e != nil && !e.hasResponse {
+		return e.PromptCacheKey
+	}
 	if sessionID == "" && len(body) > 0 {
 		sessionID = strings.TrimSpace(openAIRequestPayloadView(body).Get("prompt_cache_key").String())
 	}
@@ -109,7 +112,11 @@ func explicitOpenAIRequestSessionID(c *gin.Context, body []byte) string {
 	if sessionID == "" && isGrokRequestContext(c) {
 		sessionID = strings.TrimSpace(c.GetHeader(grokConversationIDHeader))
 	}
-	// Escaped keys still require the original envelope-aware lookup.
+	if sessionID == "" {
+		if e := OpenAIRequestEnvelopeFromGin(c, body); e != nil && !e.hasResponse {
+			return e.sessionSeed(isGrokRequestContext(c))
+		}
+	}
 	if sessionID == "" && (bytes.Contains(body, []byte("prompt_cache_key")) || bytes.Contains(body, []byte(`\u`))) {
 		sessionID = strings.TrimSpace(openAIRequestPayloadView(body).Get("prompt_cache_key").String())
 	}
@@ -117,6 +124,13 @@ func explicitOpenAIRequestSessionID(c *gin.Context, body []byte) string {
 		sessionID = grokPreviousResponseSessionSeed(body)
 	}
 	return sessionID
+}
+
+func (e *OpenAIRequestEnvelope) sessionSeed(grok bool) string {
+	if e.PromptCacheKey == "" && grok && e.PreviousResponseID != "" && ClassifyOpenAIPreviousResponseIDKind(e.PreviousResponseID) == OpenAIPreviousResponseIDKindResponseID {
+		return "grok-prev-resp:" + e.PreviousResponseID
+	}
+	return e.PromptCacheKey
 }
 
 // grokPreviousResponseSessionSeed returns a stable sticky seed from a Responses
@@ -178,8 +192,14 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 	if sessionID == "" && isGrok {
 		sessionID = strings.TrimSpace(c.GetHeader(grokConversationIDHeader))
 	}
+	e := OpenAIRequestEnvelopeFromGin(c, body)
+	if sessionID == "" && e != nil && !e.hasResponse {
+		sessionID = e.sessionSeed(isGrok)
+	}
 	if sessionID != "" {
-		if isGrok {
+		if isGrok && e != nil {
+			sessionID = grokStickyAffinitySeedWithModel(sessionID, strings.ToLower(e.TrimmedModel))
+		} else if isGrok {
 			sessionID = grokStickyAffinitySeed(sessionID, body)
 		}
 		currentHash, legacyHash := deriveOpenAISessionHashes(sessionID)

@@ -487,6 +487,9 @@ func ApplyOpenAIReasoningEffortPolicyFromContext(ctx context.Context, body []byt
 		return body, false, nil
 	}
 	forced, _ := ctx.Value(apiKeyForcedReasoningEffortContextKey{}).(string)
+	if forced == "" {
+		return ApplyOpenAIReasoningEffortPolicyWithContext(ctx, body, policy.maxEffort, policy.mappings, policy.overLimit, policy.requestModel)
+	}
 	return ApplyAPIKeyOpenAIReasoningEffortPolicy(body, forced, policy.maxEffort, policy.mappings, policy.overLimit, policy.requestModel)
 }
 
@@ -557,10 +560,10 @@ func sanitizeGroupReasoningEffortPolicy(group *Group) {
 // items used by Codex CLI for mid-session reasoning effort updates. A client model
 // override keeps mapping scopes tied to the request before routing.
 func ApplyReasoningEffortPolicy(body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, requestModels ...string) ([]byte, bool, error) {
-	return applyReasoningEffortPolicy(body, firstNonEmpty(requestModels...), maxEffort, mappings, overLimit, false)
+	return applyReasoningEffortPolicy(nil, body, firstNonEmpty(requestModels...), maxEffort, mappings, overLimit, false)
 }
 
-func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, gpt63PersistentOnly bool) ([]byte, bool, error) {
+func applyReasoningEffortPolicy(env *OpenAIRequestEnvelope, body []byte, modelOverride, maxEffort string, mappings []ReasoningEffortMapping, overLimit string, gpt63PersistentOnly bool) ([]byte, bool, error) {
 	maxRank, hasMax := reasoningEffortRank(maxEffort)
 	if len(body) == 0 || (!hasMax && (gpt63PersistentOnly || len(mappings) == 0)) {
 		return body, false, nil
@@ -611,12 +614,13 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 
 	result := body
 	changed := false
-	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
-		field := gjson.GetBytes(result, path)
-		if !field.Exists() || field.Type != gjson.String {
-			continue
+	for i, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
+		var original string
+		if env != nil {
+			original = env.policyEfforts[i]
+		} else {
+			original = strings.TrimSpace(parseRawJSONView(result).Get(path).Str)
 		}
-		original := strings.TrimSpace(field.String())
 		if original == "" {
 			continue
 		}
@@ -639,7 +643,7 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 
 	// 公开 Responses API 用独立的持久推理配置，降档时不能同时保留该配置和固定档位。
 	const persistentPath = "reasoning.experimental.persistent"
-	if hasMax && openai.GPT63ModelID(requestModel) != "" && gjson.GetBytes(result, persistentPath).IsObject() {
+	if hasMax && openai.GPT63ModelID(requestModel) != "" && (env == nil || env.persistentObject) && parseRawJSONView(result).Get(persistentPath).IsObject() {
 		if deny {
 			return body, false, &ReasoningEffortOverLimitError{Requested: "persistent", Max: canonicalMax}
 		}
@@ -661,7 +665,18 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 	}
 
 	// Inspect only the active turn. Earlier updates belong to the prompt-cache prefix.
-	if lastIdx, lastEffort := latestResponsesInputEffort(result, recognizedResponsesEffort(requestModel)); lastIdx >= 0 {
+	var lastIdx int
+	var lastEffort string
+	if env != nil {
+		if !env.HasInput {
+			return result, changed, nil
+		}
+		// Edits above only affect top-level fields outside input.
+		lastIdx, lastEffort = latestInputArrayEffort(parseRawJSONView(body[env.InputSpan[0]:env.InputSpan[1]]), recognizedResponsesEffort(requestModel))
+	} else {
+		lastIdx, lastEffort = latestResponsesInputEffort(result, recognizedResponsesEffort(requestModel))
+	}
+	if lastIdx >= 0 {
 		effective, mutated, err := evaluateEffort(lastEffort)
 		if err != nil {
 			return body, false, err
@@ -706,7 +721,7 @@ func enforceOpenAIWSGPT63PersistentCeiling(payload []byte, model string, hooks *
 	if hooks == nil || strings.TrimSpace(hooks.MaxReasoningEffort) == "" || openai.GPT63ModelID(model) == "" {
 		return payload, nil
 	}
-	capped, changed, err := applyReasoningEffortPolicy(payload, model, hooks.MaxReasoningEffort, nil, hooks.MaxReasoningEffortOverLimit, true)
+	capped, changed, err := applyReasoningEffortPolicy(nil, payload, model, hooks.MaxReasoningEffort, nil, hooks.MaxReasoningEffortOverLimit, true)
 	if err != nil {
 		return payload, err
 	}
@@ -736,7 +751,23 @@ func enforceOpenAIGPT63PersistentCeilingFromContext(ctx context.Context, account
 	if strings.TrimSpace(maxEffort) == "" {
 		return body, false, nil
 	}
-	return applyReasoningEffortPolicy(body, upstreamModel, maxEffort, nil, overLimit, true)
+	return applyReasoningEffortPolicy(OpenAIRequestEnvelopeFor(ctx, body), body, upstreamModel, maxEffort, nil, overLimit, true)
+}
+
+// ApplyOpenAIReasoningEffortPolicyWithContext preserves the WS and suffix
+// rewrite paths while avoiding probes for absent fields on ordinary HTTP requests.
+func ApplyOpenAIReasoningEffortPolicyWithContext(ctx context.Context, body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit, model string) ([]byte, bool, error) {
+	if maxEffort == "" && len(mappings) == 0 {
+		return body, false, nil
+	}
+	e := OpenAIRequestEnvelopeFor(ctx, body)
+	if e != nil && !e.hasResponse && e.object {
+		model = firstNonEmpty(model, e.TrimmedModel)
+		if e.ExplicitRequestedEffort != "" || canonicalReasoningEffortFromModelSuffix(model) != "ultra" {
+			return applyReasoningEffortPolicy(e, body, model, maxEffort, mappings, overLimit, false)
+		}
+	}
+	return ApplyOpenAIReasoningEffortPolicy(body, maxEffort, mappings, overLimit, model)
 }
 
 // ApplyOpenAIReasoningEffortPolicy also recognizes explicit ultra model suffixes.
@@ -746,7 +777,8 @@ func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 		return body, false, nil
 	}
 	view := openAIRequestPayloadView(body)
-	payload := []byte(view.Raw)
+	span := envelopeSpan(body, view)
+	payload := body[span[0]:span[1]]
 	// Composite routing may already have replaced body.model. Policy scopes and
 	// suffixes must use the client-written model without changing the route.
 	requestModel := strings.TrimSpace(firstNonEmpty(requestModels...))
@@ -767,7 +799,7 @@ func ApplyOpenAIReasoningEffortPolicy(body []byte, maxEffort string, mappings []
 	if err != nil || !changed {
 		return body, false, err
 	}
-	root := gjson.ParseBytes(body)
+	root := parseRawJSONView(body)
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(root.Get("type").String())), "response.") && root.Get("response").IsObject() {
 		updated, err = sjson.SetBytes(body, "response", json.RawMessage(updated))
 		if err != nil {

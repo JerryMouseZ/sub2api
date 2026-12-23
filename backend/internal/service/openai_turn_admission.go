@@ -42,7 +42,16 @@ func IsOpenAITurnAdmissionError(err error) bool {
 // unmarked: an earlier send may already have executed the request.
 func markOpenAIInitialAdmissionError(err error) error {
 	var denied *OpenAITurnAdmissionError
-	if !errors.As(err, &denied) || denied.Reason != "account_binding_changed" {
+	if !errors.As(err, &denied) || denied == nil {
+		return err
+	}
+	// Another request can install a cooldown after scheduling but before
+	// this attempt sends its first byte. Only a route-specific change may
+	// use the existing bounded reselection path. Never retry a failed DB
+	// read, group/policy rejection, missing ticket or ambiguous send.
+	switch denied.Reason {
+	case "account_binding_changed", "account_runtime_blocked", "model_runtime_blocked", "model_rate_limited":
+	default:
 		return err
 	}
 	copy := *denied

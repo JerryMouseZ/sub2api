@@ -61,7 +61,14 @@ func (c *openAIMediaCapabilityCache) remember(a *Account, model string, cap open
 }
 
 func (s *OpenAIGatewayService) WithOpenAIMediaRequest(ctx context.Context, body []byte) context.Context {
-	required := openAIMediaRequirements(body)
+	var required openAIMediaCapability
+	if e := OpenAIRequestEnvelopeFor(ctx, body); e != nil && e.MessagesPlainTextOnly && !e.HasInput {
+		if start, end := e.ToolsSpan[0], e.ToolsSpan[1]; e.HasTools && end > start {
+			required = classifyOpenAIMedia(body[start:end], true)
+		}
+	} else {
+		required = openAIMediaRequirements(body)
+	}
 	if required == 0 && ctx.Value(mediaRouteKey{}) == nil {
 		return ctx
 	}
@@ -127,6 +134,10 @@ func openAIMediaRouteExcluded(ctx context.Context) bool {
 }
 
 func openAIMediaRequirements(body []byte) openAIMediaCapability {
+	return classifyOpenAIMedia(body, false)
+}
+
+func classifyOpenAIMedia(body []byte, toolsOnly bool) openAIMediaCapability {
 	if !bytes.Contains(body, []byte("video_")) && !bytes.Contains(body, []byte("input_audio")) && !JSONMayEscapePlainASCII(body) {
 		return 0
 	}
@@ -146,6 +157,10 @@ func openAIMediaRequirements(body []byte) openAIMediaCapability {
 				required |= mediaSoundtrack
 			}
 		}
+	}
+	if toolsOnly {
+		eachFilePart(root, visit)
+		return required
 	}
 	eachFilePart(root.Get("tools"), visit)
 	for _, field := range []string{"input", "messages"} {

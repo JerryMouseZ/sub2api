@@ -12,9 +12,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
-
-	"github.com/klauspost/compress/zstd"
+	"sync"
 )
+
+var requestBodyChunkPool = sync.Pool{New: func() any { return make([]byte, requestBodyReadMaxInitCap) }}
+var requestGzipReaderPool sync.Pool
 
 const (
 	requestBodyReadInitCap    = 512
@@ -193,7 +195,14 @@ func readRequestBodyWithBudget(req *http.Request, limits ...int64) (result reque
 // Content-Length before the corresponding bytes have arrived.
 func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, initialCapacity int, contentLength int64) (result requestBodyBuffer, err error) {
 	var reserved int64
+	var borrowed [][]byte
 	defer func() {
+		for _, chunk := range borrowed {
+			// A large single chunk transfers ownership to the caller.
+			if len(result.data) == 0 || &result.data[0] != &chunk[0] {
+				requestBodyChunkPool.Put(chunk)
+			}
+		}
 		// Chunks and the EOF probe are temporary once the final buffer is
 		// assembled. On failure there is no result, so refund all allocations.
 		releaseRequestBodyMemory(ctx, reserved-result.charged)
@@ -210,7 +219,13 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 			return requestBodyBuffer{}, err
 		}
 		reserved += int64(chunkCapacity)
-		chunk := make([]byte, chunkCapacity)
+		var chunk []byte
+		if chunkCapacity == requestBodyReadMaxInitCap && !(total == 0 && contentLength > 0 && contentLength < requestBodyReadMaxInitCap) {
+			chunk = requestBodyChunkPool.Get().([]byte)
+			borrowed = append(borrowed, chunk)
+		} else {
+			chunk = make([]byte, chunkCapacity)
+		}
 		n := 0
 		var err error
 		for n < len(chunk) && err == nil {
@@ -240,7 +255,11 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 				return requestBodyBuffer{}, nil
 			}
 			if len(chunks) == 1 {
-				return requestBodyBuffer{data: chunks[0], charged: int64(cap(chunks[0]))}, nil
+				part := chunks[0]
+				fromPool := len(borrowed) > 0 && &part[0] == &borrowed[0][0]
+				if !fromPool || len(part) > requestBodyReadMaxInitCap/2 {
+					return requestBodyBuffer{data: part, charged: int64(cap(part))}, nil
+				}
 			}
 			if err := reserveRequestBodyMemory(ctx, int64(total)); err != nil {
 				return requestBodyBuffer{}, err
@@ -309,7 +328,6 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 		maxDecodedBytes = limits[0]
 	}
 
-	decoderMaxBytes := maxDecodedBytes
 	if limit, ok := ctx.Value(decodedBodyLimitKey{}).(int64); ok && limit > 0 && limit < maxDecodedBytes {
 		maxDecodedBytes = limit
 	}
@@ -317,25 +335,27 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 	var reader io.Reader
 	switch encoding {
 	case "zstd":
-		if err := reserveRequestBodyMemory(ctx, maxRequestZstdWindowSize); err != nil {
-			return requestBodyBuffer{}, err
-		}
-		defer releaseRequestBodyMemory(ctx, maxRequestZstdWindowSize)
-		dec, err := zstd.NewReader(bytes.NewReader(raw),
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxWindow(maxRequestZstdWindowSize),
-			zstd.WithDecoderMaxMemory(uint64(decoderMaxBytes)))
-		if err != nil {
-			return requestBodyBuffer{}, err
-		}
-		defer dec.Close()
-		reader = dec
+		return decodeZstdRequest(ctx, raw, maxDecodedBytes)
 	case "gzip", "x-gzip":
-		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		// Detach the compressed request before returning the decoder to
+		// the pool. Close alone retains the underlying bytes.Reader.
+		src := bytes.NewReader(raw)
+		gr, _ := requestGzipReaderPool.Get().(*gzip.Reader)
+		var err error
+		if gr != nil {
+			err = gr.Reset(src)
+		} else {
+			gr, err = gzip.NewReader(src)
+		}
 		if err != nil {
 			return requestBodyBuffer{}, err
 		}
-		defer func() { _ = gr.Close() }()
+		defer func() {
+			_ = gr.Close()
+			src.Reset(nil)
+			gr.Header = gzip.Header{}
+			requestGzipReaderPool.Put(gr)
+		}()
 		reader = gr
 	case "deflate":
 		zr, err := zlib.NewReader(bytes.NewReader(raw))
@@ -388,7 +408,17 @@ func normalizeLenientJSONRequestBody(ctx context.Context, body []byte, maxNormal
 	normalizedSize := int64(len(body))
 	inString := false
 	escaped := false
-	for _, b := range body {
+	for i := 0; i < len(body); {
+		if len(body)-i >= 8 {
+			w := binary.LittleEndian.Uint64(body[i:])
+			if (w&jsonHighBits | jsonControlMask(w) | jsonZeroMask(w^0x2222222222222222) | jsonZeroMask(w^0x5c5c5c5c5c5c5c5c)) == 0 {
+				escaped = false
+				i += 8
+				continue
+			}
+		}
+		b := body[i]
+		i++
 		if inString && isJSONControlByte(b) {
 			if maxNormalizedBytes-normalizedSize < 5 {
 				return requestBodyBuffer{}, &http.MaxBytesError{Limit: maxNormalizedBytes}
@@ -459,14 +489,27 @@ func appendJSONUnicodeEscape(dst []byte, b byte) []byte {
 	return append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f])
 }
 
+const jsonHighBits = uint64(0x8080808080808080)
+
+func jsonZeroMask(w uint64) uint64 {
+	return (w - 0x0101010101010101) &^ w & jsonHighBits
+}
+
+func jsonControlMask(w uint64) uint64 {
+	return jsonZeroMask(w&0xe0e0e0e0e0e0e0e0) | jsonZeroMask(w^0x7f7f7f7f7f7f7f7f)
+}
+
 func hasJSONControlBytes(body []byte) bool {
-	const ones, high = uint64(0x0101010101010101), uint64(0x8080808080808080)
+	for len(body) >= 32 {
+		mask := jsonControlMask(binary.LittleEndian.Uint64(body)) | jsonControlMask(binary.LittleEndian.Uint64(body[8:])) |
+			jsonControlMask(binary.LittleEndian.Uint64(body[16:])) | jsonControlMask(binary.LittleEndian.Uint64(body[24:]))
+		if mask != 0 {
+			return true
+		}
+		body = body[32:]
+	}
 	for len(body) >= 8 {
-		word := binary.LittleEndian.Uint64(body)
-		// A zero byte identifies either a value below 0x20 or the DEL byte.
-		low := word & 0xe0e0e0e0e0e0e0e0
-		del := word ^ 0x7f7f7f7f7f7f7f7f
-		if (low-ones)&^low&high != 0 || (del-ones)&^del&high != 0 {
+		if jsonControlMask(binary.LittleEndian.Uint64(body)) != 0 {
 			return true
 		}
 		body = body[8:]

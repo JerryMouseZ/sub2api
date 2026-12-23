@@ -14,7 +14,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
+
 	"go.uber.org/zap"
 )
 
@@ -72,18 +72,19 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 
-	if !gjson.ValidBytes(body) {
+	env, validJSON := service.ParseOpenAIRequestEnvelope(body)
+	if !validJSON {
 		logRequestBodyParseFailure(reqLog, body, nil)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
 
-	modelResult := gjson.GetBytes(body, "model")
-	if !modelResult.Exists() || modelResult.Type != gjson.String || modelResult.String() == "" {
+	service.SetOpenAIRequestEnvelope(c, env)
+	if !env.ModelValid {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
-	reqModel := modelResult.String()
+	reqModel := env.Model
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !openAICompatibleTextTargetAllowed(c, apiKey, reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
@@ -92,19 +93,21 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	if !h.bindDeepseekFileReferences(c, apiKey, service.APIProtocolChatCompletions, &body, h.errorResponse) {
 		return
 	}
-	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
+	env = refreshOpenAIEnvelope(c, body)
+	if cappedBody, changed, err := applyEnvelopeReasoningPolicy(c, apiKey, body, env); err != nil {
 		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
 		return
 	} else if changed {
 		body = cappedBody
+		env = refreshOpenAIEnvelope(c, body)
 	}
 	c.Request = c.Request.WithContext(service.WithUpstreamEffectiveEffort(c.Request.Context(), body))
-	reqStream, ok := parseOpenAICompatibleStream(body)
-	if !ok {
+	reqStream := env.Stream
+	if !env.StreamValid {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
 		return
 	}
-	if _, err := service.ValidateOpenAIServiceTierField(body); err != nil {
+	if err := env.ServiceTierErr; err != nil {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -299,6 +302,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		} else if changed {
 			poolPolicyBody = cappedBody
 		}
+		refreshOpenAIEnvelope(c, poolPolicyBody)
 
 		// composite 账号池 per-attempt 平台策略：对实际选中平台补做 user×platform
 		// 配额预检与渠道映射/限制（准入 CheckBillingEligibility 时池没有 resolved
@@ -344,7 +348,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if isPoolAttempt && attemptPolicy.Mapping.Mapped {
 			capabilityModel = attemptPolicy.Mapping.MappedModel
 		}
-		if service.UpstreamCapabilityBlockedForBody(account, apiKey.GroupID, capabilityModel, "chat_completions", poolPolicyBody) {
+		if service.UpstreamCapabilityBlockedForBodyWithContext(c.Request.Context(), account, apiKey.GroupID, capabilityModel, "chat_completions", poolPolicyBody) {
 			releaseCompositePoolSelection(selection)
 			failedAccountIDs[account.ID] = struct{}{}
 			continue
@@ -414,7 +418,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyChat = body
 		}
-		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, cyberBlockBodyChat, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
+		if service.GetOpsCyberPolicy(c) != nil {
+			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, cyberBlockBodyChat, clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
+		}
 		if service.GetOpsCyberPolicy(c) == nil && service.GetOpsOpenAISafety(c) != nil {
 			h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, body)
 		}

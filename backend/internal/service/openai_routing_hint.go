@@ -1,12 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"strings"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 	"golang.org/x/net/http/httpguts"
 )
@@ -79,8 +80,8 @@ func setOpenAICodexRoutingHintFromBody(headers http.Header, account *Account, bo
 		deleteOpenAIHeaderEqualFold(headers, openAICodexRoutingHintHeader)
 		return
 	}
-	fields := gjson.GetManyBytes(body, "model", "service_tier")
-	setOpenAICodexRoutingHint(headers, account, fields[0].String(), fields[1].String())
+	model, tier := openAIRoutingFields(body)
+	setOpenAICodexRoutingHint(headers, account, model, tier)
 }
 
 // logOpenAIRoutingDiagnostics records only gateway-derived routing state. In
@@ -128,14 +129,48 @@ func logOpenAIRoutingDiagnosticsFromBody(
 	if !logger.FromContext(ctx).Core().Enabled(zap.DebugLevel) {
 		return
 	}
-	fields := gjson.GetManyBytes(body, "model", "service_tier")
+	model, tier := openAIRoutingFields(body)
 	logOpenAIRoutingDiagnostics(
 		ctx,
 		account,
 		transport,
-		fields[0].String(),
-		fields[1].String(),
+		model,
+		tier,
 		strings.TrimSpace(headers.Get(openAICodexRoutingHintHeader)) != "",
 		wsAffinityDecision,
 	)
+}
+
+func openAIRoutingFields(body []byte) (model, tier string) {
+	root := parseRawJSONView(body)
+	model = root.Get("model").String()
+	if bytes.Contains(body, []byte("service_tier")) || (bytes.Contains(body, []byte(`\u00`)) && JSONMayEscapePlainASCII(body)) {
+		tier = root.Get("service_tier").String()
+	}
+	return model, tier
+}
+
+type openAIOutboundWireMetaKey struct{}
+
+// The assembled body must remain immutable while its metadata is attached.
+type openAIOutboundWireMeta struct {
+	bodyPtr              *byte
+	bodyLen              int
+	model, serviceTier   string
+	fromChatDirectBridge bool
+}
+
+func withOpenAIOutboundWireMeta(ctx context.Context, body []byte, model, serviceTier string, fromChatDirectBridge bool) context.Context {
+	return context.WithValue(ctx, openAIOutboundWireMetaKey{}, &openAIOutboundWireMeta{
+		bodyPtr: unsafe.SliceData(body), bodyLen: len(body),
+		model: model, serviceTier: serviceTier, fromChatDirectBridge: fromChatDirectBridge,
+	})
+}
+
+func openAIOutboundWireMetaFor(ctx context.Context, body []byte) *openAIOutboundWireMeta {
+	m, _ := ctx.Value(openAIOutboundWireMetaKey{}).(*openAIOutboundWireMeta)
+	if m != nil && len(body) == m.bodyLen && len(body) > 0 && unsafe.SliceData(body) == m.bodyPtr {
+		return m
+	}
+	return nil
 }

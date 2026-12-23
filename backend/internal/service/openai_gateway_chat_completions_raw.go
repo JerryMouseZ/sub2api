@@ -78,7 +78,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 ) (result *OpenAIForwardResult, resultErr error) {
 
 	// 1. Parse minimal fields needed for routing/billing
-	originalModel := gjson.GetBytes(body, "model").String()
+	env := OpenAIRequestEnvelopeFor(ctx, body)
+	if env == nil {
+		env = ParseOpenAIRequestEnvelopeValidated(body)
+		ctx = WithOpenAIRequestEnvelope(ctx, env)
+	}
+	originalModel := env.Model
 	if originalModel == "" {
 		return nil, rejectGatewayRequest(c, writeChatCompletionsError, "model is required", fmt.Errorf("missing model in request"))
 	}
@@ -92,7 +97,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		return nil, admissionErr
 	}
 	account = latest
-	clientStream := gjson.GetBytes(body, "stream").Bool()
+	clientStream := env.Stream
 
 	// 2. Resolve model mapping (same as ForwardAsChatCompletions)
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
@@ -107,11 +112,11 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		// anchored to the client's stable conversation prefix.
 		grokCacheIdentity = resolveGrokCacheIdentity(c, body, "", upstreamModel)
 	}
-	if openai.RequiresResponsesForToolCalls(upstreamModel) && (len(gjson.GetBytes(body, "tools").Array()) > 0 || len(gjson.GetBytes(body, "functions").Array()) > 0) {
+	if openai.RequiresResponsesForToolCalls(upstreamModel) && env.hasToolEntries {
 		err := fmt.Errorf("%s requires Responses for tool calls; this account only supports Chat Completions", normalizeKnownOpenAICodexModel(upstreamModel))
 		return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), err)
 	}
-	if openai.IsGPT6SolOrLunaModelSpelling(upstreamModel) && (len(gjson.GetBytes(body, "tools").Array()) > 0 || len(gjson.GetBytes(body, "functions").Array()) > 0) && gjson.GetBytes(body, "reasoning_effort").String() != "none" {
+	if openai.IsGPT6SolOrLunaModelSpelling(upstreamModel) && env.hasToolEntries && env.FlatReasoningEffort != "none" {
 		err := fmt.Errorf("%s requires Responses for tool calls with reasoning; this account only supports Chat Completions. Use reasoning_effort=none or a Responses-capable account", upstreamModel)
 		return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), err)
 	}
@@ -241,8 +246,19 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	}
 	// Record the final provider-normalized effort, so usage and pricing match
 	// the outbound request (for example GLM xhigh is forwarded as max).
-	reasoningEffort := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
-	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, upstreamBody, upstreamModel)
+	if !env.MatchesBody(upstreamBody) {
+		env = ParseOpenAIRequestEnvelopeValidated(upstreamBody)
+	}
+	effort := firstNonEmpty(env.ReasoningEffortField, env.FlatReasoningEffort)
+	if env.HasInput {
+		if _, latest := latestInputArrayEffort(parseRawJSONView(upstreamBody[env.InputSpan[0]:env.InputSpan[1]]), recognizedResponsesEffort(upstreamModel)); latest != "" {
+			effort = latest
+		}
+	}
+	reasoningEffort := normalizedBodyEffort(effort, upstreamModel, billingModel, originalModel)
+	if reasoningEffort == nil && (strings.EqualFold(env.ThinkingType, "enabled") || strings.EqualFold(env.ThinkingType, "adaptive")) {
+		reasoningEffort = DefaultEffortForThinkingEnabled(upstreamModel)
+	}
 	forwardBoundary := requesttiming.Now(ctx)
 	defer func() {
 		if result != nil {

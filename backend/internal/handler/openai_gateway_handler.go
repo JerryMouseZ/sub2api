@@ -832,7 +832,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	defer stopCompactKeepalive()
 
 	// 校验请求体 JSON 合法性
-	if !gjson.ValidBytes(body) {
+	env, validJSON := service.ParseOpenAIRequestEnvelope(body)
+	if !validJSON {
 		logRequestBodyParseFailure(reqLog, body, nil)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
@@ -840,26 +841,23 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	service.MarkOpenAIRequestBodyJSONValidated(c)
 
 	// 单次只读扫描顶层校验与路由字段，避免对大请求体重复调用 gjson.GetBytes。
-	ingressFields := parseOpenAIResponsesIngressFields(body)
-	if !ingressFields.ModelValid {
+	service.SetOpenAIRequestEnvelope(c, env)
+	if !env.ModelValid {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
-	reqModel := ingressFields.Model
+	reqModel := env.Model
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !openAICompatibleTextTargetAllowed(c, apiKey, reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
-	ingressBodyChanged := false
-	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequestWithFields(
-		c, apiKey, body, reqModel,
-		ingressFields.ReasoningEffort, ingressFields.ReasoningEffortTop, ingressFields.OutputConfigEffort,
-	); err != nil {
+	if cappedBody, changed, err := applyEnvelopeReasoningPolicy(c, apiKey, body, env); err != nil {
 		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
 		return
 	} else if changed {
 		body = cappedBody
+		refreshOpenAIEnvelope(c, body)
 	}
 	c.Request = c.Request.WithContext(service.WithUpstreamEffectiveEffort(c.Request.Context(), body))
 	videoRead, videoRelease, videoHandled := h.prepareResponsesVideoRead(c, reqLog, apiKey, subject, body, reqModel, legacyCompact, nativeV2, openAICompatibleRequestPlatform(c.Request.Context(), apiKey))
@@ -882,8 +880,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 	}
-	// File binding may rewrite the input while preserving the routing model.
-	ingressBodyChanged = true
 	if legacyCompact {
 		if normalizedBody, changed := apicompat.ApplyCodexLegacyContext(c.Request.Context(), body); changed {
 			body = normalizedBody
@@ -898,35 +894,31 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 	if normalizedBody, changed := normalizeCodexAutomationBootstrap(body); changed {
 		body = normalizedBody
-		ingressBodyChanged = true
 		reqLog.Info("openai.codex_automation_bootstrap_normalized",
 			zap.String("normalization", "call_output_to_user_message"),
 		)
 	}
 	if normalizedBody, changed := normalizeCodexDelegationBootstrap(body); changed {
 		body = normalizedBody
-		ingressBodyChanged = true
 		reqLog.Info("openai.codex_delegation_bootstrap_normalized",
 			zap.String("normalization", "call_output_to_user_message"),
 		)
 	}
-	if ingressBodyChanged {
-		ingressFields = parseOpenAIResponsesIngressFields(body)
-	}
+	env = refreshOpenAIEnvelope(c, body)
 
-	if !ingressFields.StreamValid {
+	if !env.StreamValid {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
 		return
 	}
-	reqStream := ingressFields.Stream
-	if _, err := service.ValidateOpenAIServiceTierResult(ingressFields.ServiceTier); err != nil {
+	reqStream := env.Stream
+	if err := env.ServiceTierErr; err != nil {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 	stopHeaderWait := service.WrapOpenAIResponsesHeaderWait(c, reqStream)
 	defer stopHeaderWait()
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
-	previousResponseID := ingressFields.PreviousResponseID
+	previousResponseID := env.PreviousResponseID
 	mustDiscardUnownedPointer := false
 	if previousResponseID != "" {
 		previousResponseIDKind := service.ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
@@ -970,6 +962,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		shadowCtx, restored := h.gatewayService.RestoreOpenAIReadableShadow(c.Request.Context(), c, body, h.gatewayService.GenerateSessionHash(c, sessionHashBody))
 		c.Request = c.Request.WithContext(shadowCtx)
 		body = restored
+		refreshOpenAIEnvelope(c, body)
 	}
 
 	setOpsRequestContext(c, reqModel, reqStream)
@@ -1031,6 +1024,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	} else {
 		body = prepared
+		refreshOpenAIEnvelope(c, body)
 	}
 
 	// 解析渠道级模型映射
@@ -1191,6 +1185,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		previousResponseID = ""
 		omittedEncryptedHistory = true
 		c.Request = c.Request.WithContext(next)
+		refreshOpenAIEnvelope(c, body)
 		reqLog.Info("openai.encrypted_history_409_omitted", zap.Bool("context_loss", true))
 		return nil
 	}
@@ -1461,6 +1456,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		} else if changed {
 			poolPolicyBody = cappedBody
 		}
+		refreshOpenAIEnvelope(c, poolPolicyBody)
 
 		// composite 账号池 per-attempt 平台策略：对实际选中平台补做 user×platform
 		// 配额预检与渠道映射/限制（准入 CheckBillingEligibility 时池没有 resolved
@@ -1510,7 +1506,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if isPoolAttempt && attemptPolicy.Mapping.Mapped {
 			capabilityModel = attemptPolicy.Mapping.MappedModel
 		}
-		if service.UpstreamCapabilityBlockedForBody(account, apiKey.GroupID, capabilityModel, "responses", poolPolicyBody) {
+		if service.UpstreamCapabilityBlockedForBodyWithContext(c.Request.Context(), account, apiKey.GroupID, capabilityModel, "responses", poolPolicyBody) {
 			releaseCompositePoolSelection(selection)
 			if previousResponseID != "" {
 				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "upstream_unavailable", "Upstream capability unavailable", streamStarted)
@@ -2099,6 +2095,15 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
+	var messagesPayloadHash string
+	var messagesPayloadHashComputed bool
+	getMessagesPayloadHash := func() string {
+		if !messagesPayloadHashComputed {
+			messagesPayloadHash = service.HashUsageRequestPayload(body)
+			messagesPayloadHashComputed = true
+		}
+		return messagesPayloadHash
+	}
 
 	if !gjson.ValidBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
@@ -2400,7 +2405,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyMsg = body
 		}
-		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, cyberBlockBodyMsg, clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, ""), service.HashUsageRequestPayload(body))
+		if service.GetOpsCyberPolicy(c) != nil {
+			h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil && result == nil, cyberBlockBodyMsg, clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, ""), getMessagesPayloadHash())
+		}
 		if service.GetOpsCyberPolicy(c) == nil && service.GetOpsOpenAISafety(c) != nil {
 			h.recordOpenAISafetyIfMarked(c, apiKey, account, reqModel, body)
 		}
@@ -6956,4 +6963,27 @@ func (w *wsRetryTurns) finishAttempt(counts map[int64]int) {
 	if w.advanced.Swap(false) {
 		clear(counts)
 	}
+}
+
+func refreshOpenAIEnvelope(c *gin.Context, body []byte) *service.OpenAIRequestEnvelope {
+	if e := service.OpenAIRequestEnvelopeFromGin(c, body); e != nil {
+		return e
+	}
+	e := service.ParseOpenAIRequestEnvelopeValidated(body)
+	service.SetOpenAIRequestEnvelope(c, e)
+	return e
+}
+
+func applyEnvelopeReasoningPolicy(c *gin.Context, key *service.APIKey, body []byte, e *service.OpenAIRequestEnvelope) ([]byte, bool, error) {
+	model := clientRequestedModel(c, e.TrimmedModel)
+	// Input updates were already resolved against the input span.
+	bindRequestedReasoningEffortWithFields(c, nil, model, e.ExplicitRequestedEffort, "", "")
+	if key != nil && key.ReasoningEffort != "" {
+		return applyOpenAIReasoningEffortPolicyForModel(c, key, body, model)
+	}
+	maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(c, key)
+	if !ok {
+		return body, false, nil
+	}
+	return service.ApplyOpenAIReasoningEffortPolicyWithContext(c.Request.Context(), body, maxEffort, mappings, overLimit, model)
 }

@@ -12,12 +12,13 @@ import (
 )
 
 func TestOpenAIInitialAdmissionMarker(t *testing.T) {
-	for _, reason := range []string{"account_binding_changed", "latest_state_unavailable", "account_ineligible", "model_ticket_unavailable", "group_membership_changed"} {
+	for _, reason := range []string{"account_binding_changed", "account_runtime_blocked", "model_runtime_blocked", "model_rate_limited", "model_not_supported", "latest_state_unavailable", "account_ineligible", "model_ticket_unavailable", "group_membership_changed"} {
 		t.Run(reason, func(t *testing.T) {
 			original := denyOpenAITurn(reason)
 			marked := markOpenAIInitialAdmissionError(original)
 			require.False(t, IsOpenAIInitialAdmissionRejection(original), "later admission errors must remain non-retryable")
-			require.Equal(t, reason == "account_binding_changed", IsOpenAIInitialAdmissionRejection(fmt.Errorf("wrapped: %w", marked)))
+			want := reason == "account_binding_changed" || reason == "account_runtime_blocked" || reason == "model_runtime_blocked" || reason == "model_rate_limited"
+			require.Equal(t, want, IsOpenAIInitialAdmissionRejection(fmt.Errorf("wrapped: %w", marked)))
 			require.True(t, IsOpenAITurnAdmissionError(marked))
 		})
 	}

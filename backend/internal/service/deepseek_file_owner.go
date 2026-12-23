@@ -85,7 +85,8 @@ func deepseekFileBlockType(block gjson.Result, types ...string) bool {
 // ownership checks. Ordinary escaped tool output cannot hide file_id or the
 // optional, case-sensitive ASCII block types. Escaped letters and '_' can.
 func deepseekMayHaveFileID(body []byte, blockTypes ...string) bool {
-	if JSONMayEscapePlainASCII(body) {
+	// Keep conservative malformed-escape handling for small unvalidated inputs.
+	if (len(body) < 1024 || bytes.Contains(body, []byte(`\u00`))) && JSONMayEscapePlainASCII(body) {
 		return true
 	}
 	if !containsLiteralFileID(body) {
@@ -98,6 +99,10 @@ func deepseekMayHaveFileID(body []byte, blockTypes ...string) bool {
 
 // Match every ASCII case variant without lowercasing the whole body.
 func containsLiteralFileID(body []byte) bool {
+	// Mixed-case keys also match the ownership decoder.
+	if !bytes.Contains(body, []byte("file")) && !bytes.Contains(body, []byte("_i")) && !bytes.Contains(body, []byte("_I")) {
+		return false
+	}
 	for offset := 0; offset < len(body); {
 		i := bytes.IndexByte(body[offset:], '_')
 		if i < 0 {
@@ -113,6 +118,17 @@ func containsLiteralFileID(body []byte) bool {
 		offset = i + 1
 	}
 	return false
+}
+
+func plainMessagesWithoutFiles(ctx context.Context, body []byte) bool {
+	e := OpenAIRequestEnvelopeFor(ctx, body)
+	if e == nil || !e.MessagesPlainTextOnly || e.HasInput {
+		return false
+	}
+	// The envelope indexes only the first messages field. Repeated or
+	// differently cased histories outside its span still require ownership checks.
+	return !deepseekMayHaveFileID(body[:e.MessagesSpan[0]]) &&
+		!deepseekMayHaveFileID(body[e.MessagesSpan[1]:])
 }
 
 func deepseekFileIDs(body []byte, protocol string) []string {
@@ -246,7 +262,7 @@ func writeDeepseekReferenceError(c *gin.Context, err error) error {
 // Ordinary Anthropic API-key accounts can be configured against DeepSeek too.
 // Inspect the final Messages body at request construction, including retries.
 func (s *GatewayService) verifyAnthropicDeepseekFiles(ctx context.Context, c *gin.Context, account *Account, dest *url.URL, body []byte) error {
-	if !isDeepseekOfficialHost(dest.String()) {
+	if !isDeepseekOfficialHost(dest.String()) || plainMessagesWithoutFiles(ctx, body) {
 		return nil
 	}
 	ids := deepseekFileIDs(body, APIProtocolAnthropic)
@@ -283,7 +299,7 @@ func chatUsesResponsesShape(body []byte) bool {
 func (s *OpenAIGatewayService) PrepareDeepseekFileIngress(ctx context.Context, platform, protocol string, userID int64, body []byte) (context.Context, []byte, error) {
 	// No history-shape normalization can reveal a file_id absent from the
 	// original bytes. Re-evaluate for each supplied body, including rewrites.
-	if !deepseekMayHaveFileID(body) {
+	if plainMessagesWithoutFiles(ctx, body) || !deepseekMayHaveFileID(body) {
 		return ctx, body, nil
 	}
 	view := parseRawJSONView(body)
@@ -341,6 +357,9 @@ func deepseekReferenceError(err error) error {
 // serve the official DeepSeek endpoint.
 func withDeepseekWireFiles(req *http.Request, account *Account, protocol string, body []byte) *http.Request {
 	if account.Platform != PlatformDeepseek && !isDeepseekOfficialHost(req.URL.String()) {
+		return req
+	}
+	if plainMessagesWithoutFiles(req.Context(), body) {
 		return req
 	}
 	ids := deepseekFileIDs(body, protocol)
