@@ -611,10 +611,13 @@ func TestDistillGatewayContract(t *testing.T) {
 	}
 }
 
+// W2 cancels requests while reusing HTTP connections. Use the same loopback
+// sockets as the timed replay so net/http deadline resets and disconnects
+// have TCP semantics. Keep the 100-request distribution and exact assertions.
 func TestDistillW2Contract(t *testing.T) {
 	for _, account := range []string{"apikey", "oauth"} {
 		t.Run(account, func(t *testing.T) {
-			distillRun(t, distillConfig{memory: true, concurrency: 8, mode: "C", regime: "W2", account: account})
+			distillRun(t, distillConfig{bind: "127.0.0.1:0", upstream: "127.0.0.1:0", concurrency: 8, mode: "C", regime: "W2", account: account})
 		})
 	}
 }
