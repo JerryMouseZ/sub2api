@@ -980,14 +980,89 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		return nil, usage, acc, openAICompatPriorModelAudit{}, "", nil, errors.New("upstream response body is nil")
 	}
 	prior := newOpenAICompatPriorModelAudit(account)
-	recordPrior := func(event *apicompat.ResponsesStreamEvent) {
-		prior.record(event)
-	}
 
 	streamInterval := time.Duration(0)
 	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
 		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
 	}
+
+	var parser openAICompatSSEFrameParser
+	var terminal *apicompat.ResponsesResponse
+	var kind string
+	var rawTerminal []byte
+	processFrame := func(frame openAICompatSSEFrame, atEOF bool) bool {
+		raw := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+		if o := upstreamResponseModelObserverFromContext(c); o != nil && o.search != nil {
+			o.search.observeOpenAI([]byte(raw), gjson.Get(raw, "type").Str)
+		}
+		payload := restoreCodexToolNamesFromContext(c, []byte(raw))
+		outputSlots.Observe(payload)
+
+		var event apicompat.ResponsesStreamEvent
+		if err := json.Unmarshal(payload, &event); err != nil {
+			if !atEOF {
+				logger.L().Warn(logPrefix+": failed to parse event",
+					zap.Error(err),
+					zap.String("request_id", requestID),
+				)
+			}
+			return false
+		}
+		s.parseSSEUsageBytesWithType(payload, event.Type, &usage)
+
+		acc.ProcessEvent(&event)
+		prior.record(&event)
+
+		if response := openAICompatTerminalResponse(&event, payload); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
+			if event.Usage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(event.Usage, usage)
+				if response.Usage == nil {
+					response.Usage = event.Usage
+				}
+			}
+			if response.Usage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(response.Usage, usage)
+			}
+			outputSlots.fillTerminalOutput(event.Type, response)
+			terminal, kind, rawTerminal = response, event.Type, payload
+			return true
+		}
+
+		return false
+	}
+	processLine := func(line string) bool {
+		if isOpenAICompatDoneSentinelLine(line) {
+			return true
+		}
+		frame, ok := parser.AddLine(line)
+		return ok && processFrame(frame, false)
+	}
+	finish := func(err error) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, string, []byte, error) {
+		// Only a clean EOF can dispatch a pending frame.
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				logger.L().Warn(logPrefix+": read error", zap.Error(err), zap.String("request_id", requestID))
+			}
+			return nil, usage, acc, prior, "", nil, &openAICompatBufferedReadError{cause: err}
+		}
+		if frame, ok := parser.Finish(); ok {
+			processFrame(frame, true)
+		}
+		return terminal, usage, acc, prior, kind, rawTerminal, nil
+	}
+
+	if streamInterval <= 0 {
+		buf := getSSEScannerBuf64K()
+		defer putSSEScannerBuf64K(buf)
+		scanner := s.newUpstreamSSEScannerWithBuffer(resp.Body, buf[:])
+		for scanner.Scan() {
+			if processLine(scanner.Text()) {
+				return terminal, usage, acc, prior, kind, rawTerminal, nil
+			}
+		}
+		return finish(scanner.Err())
+	}
+
 	var timeoutCh <-chan time.Time
 	var timeoutTimer *time.Timer
 	resetTimeout := func() {
@@ -1050,92 +1125,19 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	}()
 	defer close(done)
 
-	var parser openAICompatSSEFrameParser
 	for {
 		select {
 		case ev, ok := <-events:
 			if !ok {
-				if frame, ok := parser.Finish(); ok {
-					raw := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
-					if o := upstreamResponseModelObserverFromContext(c); o != nil && o.search != nil {
-						o.search.observeOpenAI([]byte(raw), gjson.Get(raw, "type").Str)
-					}
-					payload := restoreCodexToolNamesFromContext(c, []byte(raw))
-					outputSlots.Observe(payload)
-					var event apicompat.ResponsesStreamEvent
-					if err := json.Unmarshal(payload, &event); err == nil {
-						s.parseSSEUsageBytesWithType(payload, event.Type, &usage)
-						acc.ProcessEvent(&event)
-						recordPrior(&event)
-						if response := openAICompatTerminalResponse(&event, payload); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
-							if event.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(event.Usage, usage)
-								if response.Usage == nil {
-									response.Usage = event.Usage
-								}
-							}
-							if response.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(response.Usage, usage)
-							}
-							outputSlots.fillTerminalOutput(event.Type, response)
-							return response, usage, acc, prior, event.Type, payload, nil
-						}
-					}
-				}
-				return nil, usage, acc, prior, "", nil, nil
+				return finish(nil)
 			}
 			resetTimeout()
 			if ev.err != nil {
-				if !errors.Is(ev.err, context.Canceled) && !errors.Is(ev.err, context.DeadlineExceeded) {
-					logger.L().Warn(logPrefix+": read error",
-						zap.Error(ev.err),
-						zap.String("request_id", requestID),
-					)
-				}
-				return nil, usage, acc, prior, "", nil, &openAICompatBufferedReadError{cause: ev.err}
+				return finish(ev.err)
 			}
-
-			if isOpenAICompatDoneSentinelLine(ev.line) {
-				return nil, usage, acc, prior, "", nil, nil
+			if processLine(ev.line) {
+				return terminal, usage, acc, prior, kind, rawTerminal, nil
 			}
-			frame, ok := parser.AddLine(ev.line)
-			if !ok {
-				continue
-			}
-			raw := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
-			if o := upstreamResponseModelObserverFromContext(c); o != nil && o.search != nil {
-				o.search.observeOpenAI([]byte(raw), gjson.Get(raw, "type").Str)
-			}
-			payload := restoreCodexToolNamesFromContext(c, []byte(raw))
-			outputSlots.Observe(payload)
-
-			var event apicompat.ResponsesStreamEvent
-			if err := json.Unmarshal(payload, &event); err != nil {
-				logger.L().Warn(logPrefix+": failed to parse event",
-					zap.Error(err),
-					zap.String("request_id", requestID),
-				)
-				continue
-			}
-			s.parseSSEUsageBytesWithType(payload, event.Type, &usage)
-
-			acc.ProcessEvent(&event)
-			recordPrior(&event)
-
-			if response := openAICompatTerminalResponse(&event, payload); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
-				if event.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Usage, usage)
-					if response.Usage == nil {
-						response.Usage = event.Usage
-					}
-				}
-				if response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(response.Usage, usage)
-				}
-				outputSlots.fillTerminalOutput(event.Type, response)
-				return response, usage, acc, prior, event.Type, payload, nil
-			}
-
 		case <-timeoutCh:
 			_ = resp.Body.Close()
 			logger.L().Warn(logPrefix+": data interval timeout",

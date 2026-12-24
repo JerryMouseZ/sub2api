@@ -17,6 +17,10 @@ func isOpenAICompatMessagesBridgeBody(body []byte) bool {
 	if bytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardMarker)) {
 		return true
 	}
+	// A JSON key can spell any of its characters with a Unicode escape.
+	if !bytes.Contains(body, []byte("prompt_cache_key")) && !bytes.Contains(body, []byte(`\u`)) {
+		return false
+	}
 	return isOpenAICompatMessagesBridgePromptCacheKey(gjson.GetBytes(body, "prompt_cache_key").String())
 }
 
