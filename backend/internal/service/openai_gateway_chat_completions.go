@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
@@ -77,6 +78,35 @@ func parseChatRequestForBridge(body []byte, platform string, req *apicompat.Chat
 	return nil
 }
 
+// Before admission we only need the protocol view for priority accounting.
+// The scheduler already loaded the binding and its policy together. This
+// provisional view cannot authorize a send: forwardChatWithModel still reads
+// the primary before routing, and the adapter checks again before sending.
+// Regional reservations and readers without a fresh turn snapshot retain the
+// separate live read. Never use the request's group as proof of membership.
+func (s *OpenAIGatewayService) chatGatewaySelectionView(ctx context.Context, account *Account, model string) (*Account, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	group, _ := ctx.Value(ctxkey.Group).(*Group)
+	if s == nil || group == nil || group.ID <= 0 || !account.IsGateway() || model == "" {
+		return nil, ErrGatewayProtocolsPending
+	}
+	_, primary := s.accountRepo.(OpenAITurnAdmissionSnapshotReader)
+	if primary && s.regionalMetering == nil && (s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
+		for _, binding := range account.AccountGroups {
+			if binding.GroupID != group.ID || binding.Group == nil || binding.AccountID != account.ID {
+				continue
+			}
+			if view, err := gatewayProtocolAccountFromSnapshot(ctx, account, account, binding.Group, "openai", model); err == nil {
+				return view, nil
+			}
+			break
+		}
+	}
+	return s.gatewayProtocolAccount(ctx, account, "openai", model)
+}
+
 // ForwardAsChatCompletions accepts a Chat Completions request body, converts it
 // to OpenAI Responses API format, forwards to the OpenAI upstream, and converts
 // the response back to Chat Completions format.
@@ -100,7 +130,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
 	if account.gatewayProtocolsPending() {
-		view, err := s.gatewayProtocolAccount(ctx, account, "openai", gatewayProtocolBodyModel(body))
+		view, err := s.chatGatewaySelectionView(ctx, account, gatewayProtocolBodyModel(body))
 		if err != nil {
 			return nil, err
 		}

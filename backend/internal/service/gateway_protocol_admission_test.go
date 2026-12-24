@@ -217,3 +217,31 @@ func TestOpenAITurnAdmissionGatewaySnapshot(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, 2, repo.reads)
 }
+
+func TestGatewayProtocolChatSelectionStillRequiresLivePolicy(t *testing.T) {
+	fixture, ctx := gatewayProtocolFixture(PlatformOpenAI)
+	selected := fixture.account
+	selected.AccountGroups[0].AccountID = selected.ID
+	selected.AccountGroups[0].Group = fixture.group
+	live := *fixture.group
+	repo := &freshTurnRepo{group: &live}
+	repo.account = selected
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	view, err := svc.chatGatewaySelectionView(ctx, selected, "gpt-5")
+	require.NoError(t, err)
+	require.Zero(t, repo.reads)
+	live.RequireOAuthOnly = true
+	_, err = svc.admitOpenAITurn(ctx, nil, view, "gpt-5")
+	require.ErrorIs(t, err, ErrGatewayAccountGroup)
+	require.Equal(t, 1, repo.reads)
+
+	// This fixture intentionally has no separate gateway policy reader.
+	// Neither metering nor an incomplete selection may use the shortcut.
+	svc.regionalMetering = &RegionalMetering{}
+	_, err = svc.chatGatewaySelectionView(ctx, selected, "gpt-5")
+	require.ErrorIs(t, err, ErrGatewayProtocolsPending)
+	svc.regionalMetering = nil
+	selected.AccountGroups[0].Group = nil
+	_, err = svc.chatGatewaySelectionView(ctx, selected, "gpt-5")
+	require.ErrorIs(t, err, ErrGatewayProtocolsPending)
+}

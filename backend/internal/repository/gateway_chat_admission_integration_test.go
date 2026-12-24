@@ -90,8 +90,8 @@ func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
 	require.NotNil(t, result)
 	require.Equal(t, 1, result.Usage.OutputTokens)
 	require.EqualValues(t, 1, transport.calls.Load())
-	// One protocol view, one initial admission and one final send check.
-	require.Contains(t, timing, `desc="queries=3"`)
+	// Both admission checks read the primary even with a complete scheduler view.
+	require.Contains(t, timing, `desc="queries=2"`)
 
 	// Pause after the initial admission has read an active account. The
 	// final send check must see this change even on the same request.
@@ -100,7 +100,7 @@ func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
 		return ent.QuerierFunc(func(queryCtx context.Context, query ent.Query) (ent.Value, error) {
 			v, queryErr := next.Query(queryCtx, query)
 			reads++
-			if reads == 2 && queryErr == nil {
+			if reads == 1 && queryErr == nil {
 				_, pauseErr := tx.ExecContext(ctx, "INSERT INTO ai_ops_controls(account_id,ai_paused) VALUES ($1,true)", a.ID)
 				require.NoError(t, pauseErr)
 			}
@@ -111,7 +111,7 @@ func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
 	var denied *service.OpenAITurnAdmissionError
 	require.ErrorAs(t, err, &denied)
 	require.Equal(t, "account_ineligible", denied.Reason)
-	require.Equal(t, 3, reads)
+	require.Equal(t, 2, reads)
 	require.EqualValues(t, 1, transport.calls.Load())
 
 	_, err = tx.ExecContext(ctx, "DELETE FROM ai_ops_controls WHERE account_id=$1", a.ID)
