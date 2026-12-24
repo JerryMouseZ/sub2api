@@ -141,3 +141,29 @@ func convertChatMessagesToResponsesInput(msgs []ChatMessage, anthropicCache bool
 	}
 	return out, nil
 }
+
+func TestChatTextTokenWordParity(t *testing.T) {
+	for lane := 0; lane < 8; lane++ {
+		prefix := `"abcdefgh` + strings.Repeat("x", lane)
+		for _, mid := range []string{"世界🚀�", "<", ">", "&", "\u2028", "\u2029", "\x7f", `\"\\\b\f\n\r\t`, `\u003c\u003e\u0026\u2028\u2029`} {
+			raw := []byte(prefix + mid + `abcdefgh"`)
+			token, html := chatTextToken(append(raw, ','))
+			var decoded string
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			want, err := json.Marshal(decoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := appendChatTextToken(nil, token, html); !bytes.Equal(got, want) || !bytes.Equal(token, raw) {
+				t.Fatalf("lane %d input %q: got %q want %q", lane, raw, got, want)
+			}
+		}
+		for _, mid := range []string{"\x00", "\x1f", "\xff", "\xc0\xaf", "\xed\xa0\x80", "\xe2\x82", `\q`, `\/`, `\u003C`, `\u0041`, `\ud83d\ude80`} {
+			if tok, _ := chatTextToken([]byte(prefix + mid + `abcdefgh"`)); tok != nil {
+				t.Fatalf("lane %d accepted %q", lane, mid)
+			}
+		}
+	}
+}

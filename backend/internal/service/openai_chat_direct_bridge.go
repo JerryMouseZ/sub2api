@@ -66,7 +66,9 @@ func directChatRequest(c *gin.Context, body []byte, mode string) (*directChatEnt
 
 func (e *directChatEntry) compatKey(model string) string {
 	if key, ok := e.keys.Load(model); ok {
-		return key.(string)
+		if value, ok := key.(string); ok {
+			return value
+		}
 	}
 	key := deriveCompatPromptCacheKey(&e.request, model)
 	e.keys.Store(model, key)

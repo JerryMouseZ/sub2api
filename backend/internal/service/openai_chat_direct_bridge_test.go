@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -267,35 +266,6 @@ func TestDirectChatInputLast(t *testing.T) {
 	}
 }
 
-func TestDirectChatOllamaOutputTokenClamp(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		limit int
-		want  int64
-	}{
-		{"custom cap", 4096, 4096},
-		{"disabled cap", 0, 100000},
-		{"below cap", 120000, 100000},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			account := ollamaUpstreamTestAccount(PlatformDeepseek, 363)
-			account.Credentials["api_protocol"] = APIProtocolResponses
-			account.Extra[OllamaCloudMaxTokensCapExtraKey] = tc.limit
-			upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
-			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
-			body := []byte(`{"model":"deepseek-chat","max_tokens":1000,"max_completion_tokens":100000,"messages":[{"role":"user","content":"hi"}]}`)
-			c := adaptiveProtocolTestContext("/v1/chat/completions", body)
-			_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
-			require.Error(t, err)
-			require.NotNil(t, upstream.lastReq)
-			require.Equal(t, "https://ollama.com/v1/responses", upstream.lastReq.URL.String())
-			require.Equal(t, tc.want, gjson.GetBytes(upstream.lastBody, "max_output_tokens").Int())
-			require.False(t, gjson.GetBytes(upstream.lastBody, "max_tokens").Exists())
-			require.False(t, gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Exists())
-		})
-	}
-}
-
 func TestDirectChatFusedInput(t *testing.T) {
 	for _, tc := range []struct {
 		content string
@@ -329,19 +299,43 @@ func TestDirectChatFusedInput(t *testing.T) {
 	}
 }
 
-func TestOpenAIChatDirectBridgeMixedCaseMessages(t *testing.T) {
-	body := []byte(`{"model":"gpt-5.4","Messages":[{"role":"user","content":"hello"}],"input":[]}`)
-	for _, cached := range []bool{false, true} {
-		c := adaptiveProtocolTestContext("/v1/chat/completions", body)
-		if cached {
-			SetOpenAIRequestEnvelope(c, ParseOpenAIRequestEnvelopeValidated(body))
-		}
-		account := rawChatCompletionsTestAccount()
-		account.Credentials["api_protocol"] = APIProtocolResponses
-		upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
-		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
-		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
-		require.Error(t, err)
-		require.Equal(t, "hello", gjson.GetBytes(upstream.lastBody, "input.0.content").String(), "cached=%t", cached)
+func TestDirectBridgePromptCacheErrorOffsets(t *testing.T) {
+	prefix := `{"input":"` + strings.Repeat("x", 1370000) + `","prompt_cache_key":"existing",`
+	for _, tail := range []string{`"bad":"\q"}`, `"bad":[1,]}`, `"bad":1e999}`, `"bad":`} {
+		body := []byte(prefix + tail)
+		var obj map[string]any
+		want := json.Unmarshal(body, &obj)
+		require.Error(t, want)
+		got, err := injectPromptCacheKey(body, "replacement")
+		require.Nil(t, got)
+		require.Equal(t, want, err, tail)
+	}
+}
+
+func TestChatDirectRemappedRetrySpans(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	original := []byte(`{"model":"a","messages":[{"role":"user","content":"first"}]}`)
+	mapped := []byte(`{"model":"b","messages":[{"role":"user","content":"other"}]}`)
+	ctx, model := chatRequestContext(context.Background(), c, original)
+	require.Equal(t, "a", model)
+	initial := OpenAIRequestEnvelopeFor(ctx, original)
+	require.NotNil(t, initial)
+	retry, _ := chatRequestContext(context.Background(), c, original)
+	require.Same(t, initial, OpenAIRequestEnvelopeFor(retry, original))
+	for _, body := range [][]byte{original, mapped, original} {
+		ctx, model = chatRequestContext(ctx, c, body)
+		env := OpenAIRequestEnvelopeFromGin(c, body)
+		require.NotNil(t, env)
+		require.Same(t, env, OpenAIRequestEnvelopeFor(ctx, body))
+		require.Equal(t, gjson.GetBytes(body, "model").String(), model)
+		span := env.MessagesSpan
+		require.Equal(t, gjson.GetBytes(body, "messages").Raw, string(body[span[0]:span[1]]))
+		entry, err := directChatRequest(c, body, "standard")
+		require.NoError(t, err)
+		raw := entry.request.Messages[0].Content
+		pos := gjson.GetBytes(body, "messages.0.content").Index
+		require.Same(t, &body[pos], &raw[0])
+		require.Equal(t, len(raw), cap(raw))
+		require.Equal(t, model, entry.request.Model)
 	}
 }

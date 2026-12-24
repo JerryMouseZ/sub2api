@@ -2,7 +2,9 @@ package apicompat
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"math/bits"
 	"unicode/utf8"
 )
 
@@ -15,13 +17,25 @@ func chatTextToken(src []byte) (token []byte, html bool) {
 		return nil, false
 	}
 	for i := 1; i < len(src); i++ {
+		if len(src)-i >= 8 {
+			w := binary.LittleEndian.Uint64(src[i:])
+			// Subtraction flags controls and XOR matches in the high
+			// bits. Borrow can only mark lanes after the first hit.
+			const ones = 0x0101010101010101
+			special := w | (w - 0x20*ones) |
+				((w ^ ('"' * ones)) - ones) | ((w ^ ('\\' * ones)) - ones) |
+				((w ^ ('<' * ones)) - ones) | ((w ^ ('>' * ones)) - ones) |
+				((w ^ ('&' * ones)) - ones)
+			n := bits.TrailingZeros64(special&0x8080808080808080) / 8
+			if n == 8 {
+				i += 7
+				continue
+			}
+			i += n
+		}
 		switch c := src[i]; c {
 		case '"':
-			s := src[1:i]
-			if !utf8.Valid(s) {
-				return nil, false
-			}
-			return src[:i+1], html || bytes.Contains(s, []byte("\u2028")) || bytes.Contains(s, []byte("\u2029"))
+			return src[:i+1], html
 		case '<', '>', '&':
 			html = true
 		case '\\':
@@ -47,6 +61,14 @@ func chatTextToken(src []byte) (token []byte, html bool) {
 		default:
 			if c < 0x20 {
 				return nil, false
+			}
+			if c >= utf8.RuneSelf {
+				r, size := utf8.DecodeRune(src[i:])
+				if size == 1 {
+					return nil, false
+				}
+				html = html || r == 0x2028 || r == 0x2029
+				i += size - 1
 			}
 		}
 	}
