@@ -452,21 +452,23 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		}
 	}
 
-	logFields := []zap.Field{
-		zap.Int64("account_id", account.ID),
-		zap.String("original_model", originalModel),
-		zap.String("billing_model", billingModel),
-		zap.String("upstream_model", upstreamModel),
-		zap.Bool("stream", clientStream),
-		zap.Bool("responses_shape", isResponsesShape),
+	if ce := logger.L().Check(zap.DebugLevel, "openai chat_completions: model mapping applied"); ce != nil {
+		logFields := []zap.Field{
+			zap.Int64("account_id", account.ID),
+			zap.String("original_model", originalModel),
+			zap.String("billing_model", billingModel),
+			zap.String("upstream_model", upstreamModel),
+			zap.Bool("stream", clientStream),
+			zap.Bool("responses_shape", isResponsesShape),
+		}
+		if compatPromptCacheInjected {
+			logFields = append(logFields,
+				zap.Bool("compat_prompt_cache_key_injected", true),
+				zap.String("compat_prompt_cache_key_sha256", hashSensitiveValueForLog(promptCacheKey)),
+			)
+		}
+		ce.Write(logFields...)
 	}
-	if compatPromptCacheInjected {
-		logFields = append(logFields,
-			zap.Bool("compat_prompt_cache_key_injected", true),
-			zap.String("compat_prompt_cache_key_sha256", hashSensitiveValueForLog(promptCacheKey)),
-		)
-	}
-	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
 	if isResponsesShape {
 		if account.UsesOpenAICodexProtocol() {
@@ -995,7 +997,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	}
 	priorModels.apply(observer)
 	observer.Observe(finalResponse.Model, true)
-	if finalResponse.Usage != nil && c.Request != nil {
+	if finalResponse.Usage != nil && c.Request != nil && regionalMeterAttemptFrom(c.Request.Context()) != nil {
 		raw, _ := json.Marshal(finalResponse)
 		regionalMeterObserveUsage(c.Request.Context(), raw, "json")
 	}

@@ -14,10 +14,17 @@ type jsonMetaMember struct {
 	key                 string
 	index, start, value int
 	raw                 []byte
+	escapedKey          bool
 }
 
 func jsonMetaQuoteEnd(b []byte, pos int) int {
 	for pos < len(b) {
+		pos += chatPlainStringRun(b[pos:])
+		if pos < len(b) && b[pos] == '"' {
+			return pos + 1
+		}
+		// The plain run also stops on control and high bytes. Values only
+		// require escape validation here, including on the non-ASCII path.
 		hit := bytes.IndexByte(b[pos:], '"')
 		if hit < 0 {
 			break
@@ -53,6 +60,43 @@ func jsonMetaQuoteEnd(b []byte, pos int) int {
 	return -1
 }
 
+// Only unescaped ASCII keys can bypass gjson validation. Keep scanning past
+// non-ASCII bytes so an escape later in the key still triggers decoding.
+func jsonMetaKeyEnd(b []byte, start int) (end int, escaped bool) {
+	plain := true
+	i := start + 1
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c == '"' || c == '\\' {
+			break
+		}
+		if c < 0x20 || c >= 0x80 {
+			plain = false
+		}
+	}
+	if i == len(b) {
+		return -1, false
+	}
+	escaped = b[i] == '\\'
+	end = i + 1
+	if escaped || !plain {
+		end = jsonMetaQuoteEnd(b, start+1)
+		if end < 0 || !gjson.ValidBytes(b[start:end]) {
+			return -1, false
+		}
+	}
+	return end, escaped
+}
+
+// enter selects containers whose children need callbacks. after receives the
+// completed member and whether its children were visited. Unselected subtrees
+// are still structurally validated. Stream callbacks must check escapedKey
+// before reading key, since a stream alone does not decode escaped names.
+type jsonMetaStream struct {
+	enter func(m jsonMetaMember, open byte) bool
+	after func(m jsonMetaMember, entered bool)
+}
+
 // Check structure and string escapes without decoding string values.
 // Keys must decode unambiguously before a negative is trusted.
 func walkJSONMeta(b []byte, visit func(jsonMetaMember)) bool {
@@ -67,6 +111,10 @@ func walkJSONMeta(b []byte, visit func(jsonMetaMember)) bool {
 // A recursive key probe sees every occurrence, including keys inside duplicate
 // histories. The member visitor only receives immediate children.
 func jsonMetaEnd(b []byte, pos, depth int, visit func(jsonMetaMember), probe func(string)) int {
+	return scanJSONMetaEnd(b, pos, depth, visit, probe, nil)
+}
+
+func scanJSONMetaEnd(b []byte, pos, depth int, visit func(jsonMetaMember), probe func(string), stream *jsonMetaStream) int {
 	if pos >= len(b) {
 		return -1
 	}
@@ -101,19 +149,20 @@ func jsonMetaEnd(b []byte, pos, depth int, visit func(jsonMetaMember), probe fun
 			if b[pos] != '"' {
 				return -1
 			}
-			end := jsonMetaQuoteEnd(b, pos+1)
+			end, escaped := jsonMetaKeyEnd(b, pos)
 			if end < 0 {
 				return -1
 			}
-			key := b[pos:end]
-			if !gjson.ValidBytes(key) {
-				return -1
-			}
-			if visit != nil || probe != nil {
-				m.key = parseRawJSONView(key).Str
-				if probe != nil {
-					probe(m.key)
+			m.escapedKey = escaped
+			if escaped {
+				if visit != nil || probe != nil {
+					m.key = parseRawJSONView(b[pos:end]).Str
 				}
+			} else if visit != nil || probe != nil || stream != nil {
+				m.key = openAIWSPayloadStringView(b[pos+1 : end-1])
+			}
+			if probe != nil {
+				probe(m.key)
 			}
 			pos = skipOpenAIWSJSONSpace(b, end)
 			if pos == len(b) || b[pos] != ':' {
@@ -121,12 +170,19 @@ func jsonMetaEnd(b []byte, pos, depth int, visit func(jsonMetaMember), probe fun
 			}
 			pos = skipOpenAIWSJSONSpace(b, pos+1)
 		}
-		end := jsonMetaEnd(b, pos, depth+1, nil, probe)
+		m.value = pos
+		var child *jsonMetaStream
+		if stream != nil && pos < len(b) && (b[pos] == '{' || b[pos] == '[') && stream.enter(m, b[pos]) {
+			child = stream
+		}
+		end := scanJSONMetaEnd(b, pos, depth+1, nil, probe, child)
 		if end < 0 {
 			return -1
 		}
-		if visit != nil {
-			m.value, m.raw = pos, b[pos:end]
+		m.raw = b[pos:end]
+		if stream != nil {
+			stream.after(m, child != nil)
+		} else if visit != nil {
 			visit(m)
 		}
 		pos = skipOpenAIWSJSONSpace(b, end)

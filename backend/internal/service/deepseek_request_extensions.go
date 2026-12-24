@@ -32,6 +32,23 @@ func filterDeepSeekRequestObject(body []byte, account *Account, omitEmptyTools b
 
 const maxDeepSeekNamespaceDepth = 32
 
+// Each active array needs just one item's state. Its discriminator can
+// follow its child tools, and duplicate fields contribute independently.
+type deepSeekScanArray struct {
+	depth                      int
+	kind                       deepSeekScanKind
+	possible                   bool
+	inItem, eligible, children bool
+}
+
+type deepSeekScanKind uint8
+
+const (
+	deepSeekMessages deepSeekScanKind = iota + 1
+	deepSeekInput
+	deepSeekTools
+)
+
 // Only a complete, unambiguous walk can rule out a rewrite. Keep all
 // mutation and protocol-specific decisions in the gjson/sjson path.
 func scanDeepSeekObjectFast(body []byte, deepseek, catalogsOnly bool) (skip, hasResponse bool) {
@@ -40,88 +57,110 @@ func scanDeepSeekObjectFast(body []byte, deepseek, catalogsOnly bool) (skip, has
 		return false, false
 	}
 	skip = true
-	ok := walkJSONMeta(body, func(m jsonMetaMember) {
-		if !skip {
+	// An optional history array followed by tools levels 0 through the cutoff.
+	var arrays [maxDeepSeekNamespaceDepth + 2]deepSeekScanArray
+	stack := arrays[:0]
+	enter := func(m jsonMetaMember, open byte) bool {
+		if !skip || deepseek || m.escapedKey {
+			return false
+		}
+		var next deepSeekScanArray
+		if len(stack) == 0 {
+			if open != '[' {
+				return false
+			}
+			switch {
+			case strings.EqualFold(m.key, "tools"):
+				next.kind = deepSeekTools
+			case strings.EqualFold(m.key, "messages"):
+				next.kind = deepSeekMessages
+			case strings.EqualFold(m.key, "input"):
+				next.kind = deepSeekInput
+			default:
+				return false
+			}
+		} else {
+			a := &stack[len(stack)-1]
+			if a.possible {
+				return false
+			}
+			if !a.inItem {
+				if open != '{' {
+					return false
+				}
+				a.inItem, a.eligible, a.children = true, false, false
+				return true
+			}
+			if open != '[' || a.children {
+				return false
+			}
+			if !strings.EqualFold(m.key, "tools") && !(a.kind == deepSeekTools && strings.EqualFold(m.key, "children")) {
+				return false
+			}
+			next.kind = deepSeekTools
+			if a.kind == deepSeekTools {
+				next.depth = a.depth + 1
+				next.possible = next.depth >= maxDeepSeekNamespaceDepth
+			}
+		}
+		stack = append(stack, next)
+		return true
+	}
+	after := func(m jsonMetaMember, entered bool) {
+		if entered {
+			a := &stack[len(stack)-1]
+			if m.raw[0] == '{' {
+				a.possible = a.possible || a.eligible && a.children
+				a.inItem = false
+				return
+			}
+			// The marker must occur in this array, even for escaped keys or
+			// excessive depth. Ordinary histories need no second scan.
+			possible := a.possible && mayContainDeepSeekTool(openAIWSPayloadStringView(m.raw))
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				skip = !possible
+			} else if possible {
+				stack[len(stack)-1].children = true
+			}
+			return
+		}
+		if len(stack) == 0 {
+			if !skip {
+				return
+			}
+			switch {
+			case m.escapedKey:
+				skip = false
+			case !catalogsOnly && strings.EqualFold(m.key, "response"):
+				hasResponse = hasResponse || m.raw[0] == '{'
+			case !catalogsOnly && (strings.EqualFold(m.key, "title") || strings.EqualFold(m.key, "safety_check")):
+				skip = deepseek && m.raw[0] == '{'
+			}
+			return
+		}
+		a := &stack[len(stack)-1]
+		if !a.inItem || a.possible {
 			return
 		}
 		switch {
-		case bytes.IndexByte(body[m.start:m.value], '\\') >= 0:
-			skip = false
-		case !catalogsOnly && strings.EqualFold(m.key, "response"):
-			hasResponse = hasResponse || len(m.raw) > 0 && m.raw[0] == '{'
-		case !catalogsOnly && (strings.EqualFold(m.key, "title") || strings.EqualFold(m.key, "safety_check")):
-			skip = deepseek && len(m.raw) > 0 && m.raw[0] == '{'
-		case deepseek || len(m.raw) == 0 || m.raw[0] != '[':
-			return
-		case strings.EqualFold(m.key, "tools"):
-			skip = !rawToolsMayNeedDeepSeekStrip(m.raw, 0)
-		case strings.EqualFold(m.key, "messages"):
-			skip = !rawItemsMayNeedDeepSeekStrip(m.raw, true)
-		case strings.EqualFold(m.key, "input"):
-			skip = !rawItemsMayNeedDeepSeekStrip(m.raw, false)
+		case m.escapedKey:
+			a.possible = true
+		case a.kind == deepSeekMessages && strings.EqualFold(m.key, "role"):
+			a.eligible = a.eligible || bytes.IndexByte(m.raw, '\\') >= 0 || string(m.raw) == `"system"`
+		case a.kind == deepSeekInput && strings.EqualFold(m.key, "type"):
+			a.eligible = a.eligible || bytes.IndexByte(m.raw, '\\') >= 0 ||
+				string(m.raw) == `"additional_tools"` || string(m.raw) == `"tool_search_output"`
+		case a.kind == deepSeekTools && strings.EqualFold(m.key, "type"):
+			a.possible = bytes.IndexByte(m.raw, '\\') >= 0 || apicompat.IsDeepSeekWebTool(parseRawJSONView(m.raw).Str)
+			a.eligible = a.eligible || string(m.raw) == `"namespace"`
 		}
-	})
-	if !ok || !skip {
+	}
+	end := scanJSONMetaEnd(body, start, 0, nil, nil, &jsonMetaStream{enter: enter, after: after})
+	if end < 0 || !skip || skipOpenAIWSJSONSpace(body, end) != len(body) {
 		return false, false
 	}
 	return true, hasResponse
-}
-
-func rawItemsMayNeedDeepSeekStrip(raw []byte, messages bool) bool {
-	if !mayContainDeepSeekTool(openAIWSPayloadStringView(raw)) {
-		return false
-	}
-	possible := false
-	ok := walkJSONMeta(raw, func(item jsonMetaMember) {
-		if possible || item.raw[0] != '{' {
-			return
-		}
-		var eligible, tools bool
-		valid := walkJSONMeta(item.raw, func(m jsonMetaMember) {
-			switch {
-			case bytes.IndexByte(item.raw[m.start:m.value], '\\') >= 0:
-				possible = true
-			case messages && strings.EqualFold(m.key, "role"):
-				eligible = eligible || bytes.IndexByte(m.raw, '\\') >= 0 || string(m.raw) == `"system"`
-			case !messages && strings.EqualFold(m.key, "type"):
-				eligible = eligible || bytes.IndexByte(m.raw, '\\') >= 0 ||
-					string(m.raw) == `"additional_tools"` || string(m.raw) == `"tool_search_output"`
-			case strings.EqualFold(m.key, "tools") && m.raw[0] == '[':
-				tools = tools || rawToolsMayNeedDeepSeekStrip(m.raw, 0)
-			}
-		})
-		possible = possible || !valid || eligible && tools
-	})
-	return !ok || possible
-}
-
-func rawToolsMayNeedDeepSeekStrip(raw []byte, depth int) bool {
-	if !mayContainDeepSeekTool(openAIWSPayloadStringView(raw)) {
-		return false
-	}
-	if depth >= maxDeepSeekNamespaceDepth {
-		return true
-	}
-	possible := false
-	ok := walkJSONMeta(raw, func(tool jsonMetaMember) {
-		if possible || tool.raw[0] != '{' {
-			return
-		}
-		var namespace, children bool
-		valid := walkJSONMeta(tool.raw, func(m jsonMetaMember) {
-			switch {
-			case bytes.IndexByte(tool.raw[m.start:m.value], '\\') >= 0:
-				possible = true
-			case strings.EqualFold(m.key, "type"):
-				possible = possible || bytes.IndexByte(m.raw, '\\') >= 0 || apicompat.IsDeepSeekWebTool(parseRawJSONView(m.raw).Str)
-				namespace = namespace || string(m.raw) == `"namespace"`
-			case m.raw[0] == '[' && (strings.EqualFold(m.key, "tools") || strings.EqualFold(m.key, "children")):
-				children = children || rawToolsMayNeedDeepSeekStrip(m.raw, depth+1)
-			}
-		})
-		possible = possible || !valid || namespace && children
-	})
-	return !ok || possible
 }
 
 // Reuse the top-level traversal so ordinary requests need no envelope search.

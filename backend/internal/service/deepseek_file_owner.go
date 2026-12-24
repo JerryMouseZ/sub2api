@@ -119,8 +119,10 @@ func plainMessagesWithoutFiles(ctx context.Context, body []byte) bool {
 	if e == nil || !e.MessagesPlainTextOnly || e.HasInput {
 		return false
 	}
-	return !deepseekMayHaveFileID(body[:e.MessagesSpan[0]]) &&
-		!deepseekMayHaveFileID(body[e.MessagesSpan[1]:])
+	// The backing bytes may have changed in place since envelope parsing.
+	// Check every key, including the previously plain messages span.
+	possible, ok := deepseekFileKeyProbe(body)
+	return ok && !possible
 }
 
 func deepseekFileIDs(body []byte, protocol string) []string {
