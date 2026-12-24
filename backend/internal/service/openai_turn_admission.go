@@ -556,6 +556,12 @@ func (s *OpenAIGatewayService) readOpenAITurnAccount(
 			return nil, denyOpenAITurn("account_runtime_blocked")
 		}
 	}
+	// Attach the freshly hydrated shadow parent to this turn's private Account
+	// snapshot so forwarding consumers (identity, token, headers) avoid redundant
+	// parent DB lookups without mutating scheduler-owned pointers.
+	if authoritativeRead && latest.IsShadow() && parent != nil {
+		latest.SetAdmittedCredentialParent(parent)
+	}
 	return latest, nil
 }
 

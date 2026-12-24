@@ -1498,8 +1498,35 @@ func (s *OpenAIGatewayService) accessToken(ctx context.Context, account *Account
 	}
 	ctx = openAIAuthReadContext(ctx, s.accountRepo)
 	checkPolicy := s.legacyPolicyChecker()
+	var resolvedParent *Account
 	if attempt == nil && checkPolicy != nil {
-		if err := checkPolicy(ctx, account); err != nil {
+		if s.excelOAuthReauth == nil && account != nil && account.IsOpenAI() && account.AuthConnectionID == "" && account.IsShadow() {
+			if account.AdmittedCredentialParent() == nil {
+				if reader, ok := s.accountRepo.(OpenAITurnAdmissionSnapshotReader); ok {
+					snapshot, err := reader.GetOpenAITurnAdmissionSnapshot(ctx, account.ID, 0)
+					if err != nil {
+						if errors.Is(err, ErrAccountNotFound) {
+							return "", "", err
+						}
+						return "", "", authConnectionFenceError(ctx, err)
+					}
+					if snapshot == nil {
+						return "", "", denyOpenAITurn("latest_state_unavailable")
+					}
+					checker, _ := s.accountRepo.(legacyAuthConnectionPolicyChecker)
+					managed, err := legacySnapshotManaged(ctx, checker, snapshot, account.ID)
+					if err != nil {
+						return "", "", authConnectionFenceError(ctx, err)
+					}
+					if managed {
+						return "", "", legacySelectionChanged()
+					}
+					resolvedParent = snapshot.Parent
+				} else if err := checkPolicy(ctx, account); err != nil {
+					return "", "", err
+				}
+			}
+		} else if err := checkPolicy(ctx, account); err != nil {
 			return "", "", err
 		}
 	}
@@ -1527,11 +1554,15 @@ func (s *OpenAIGatewayService) accessToken(ctx context.Context, account *Account
 	}
 	selectedSIWC := account.IsSIWCEnabled()
 	if account.IsShadow() {
-		credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
-		if err != nil {
-			return "", "", err
+		if resolvedParent != nil {
+			account = resolvedParent
+		} else {
+			credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+			if err != nil {
+				return "", "", err
+			}
+			account = credAccount
 		}
-		account = credAccount
 	}
 	if selectedSIWC {
 		if s.excelOAuthReauth == nil {

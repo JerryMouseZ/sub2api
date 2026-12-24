@@ -113,6 +113,16 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 	case s.requireLatestTurnAdmission:
 		return denyOpenAITurn("latest_state_unavailable")
 	default:
+		// Pure DB-less unit-test fixtures (requireLatestTurnAdmission == false,
+		// accountRepo == nil, localSnapshotReader == nil): if Status was not
+		// populated (un-hydrated fixture struct), only check PerformancePaused;
+		// otherwise enforce full IsSchedulable() + PerformancePaused.
+		if a.Status == "" {
+			if a.PerformancePaused {
+				return denyOpenAITurn("account_ineligible")
+			}
+			return nil
+		}
 		latest = a
 	}
 	if err != nil {

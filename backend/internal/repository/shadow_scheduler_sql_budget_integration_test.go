@@ -174,14 +174,23 @@ func TestShadowSchedulerSQLBudgetIntegration(t *testing.T) {
 	require.Equal(t, before, *selected)
 	require.Nil(t, selected.AdmittedCredentialParent())
 
-	// Simulate binding only after a fresh turn admission, never on the
-	// scheduler's account. All four consumers must reuse this attempt's owner.
-	admitted, admittedOwner, err := repo.GetOpenAITurnAdmission(ctx, child.ID)
-	require.NoError(t, err)
+	// AdmitOpenAITurn must attach the freshly hydrated shadow parent to the
+	// turn's private Account snapshot without mutating the scheduler's pointer,
+	// so all four forwarding consumers reuse it with 0 extra SQL queries.
+	var admitted *service.Account
+	budget(1, func(ctx context.Context) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/alpha/search", nil)
+		admitted, err = gateway.AdmitOpenAITurn(ctx, c, selected, "gpt-5.3-codex-spark")
+		require.NoError(t, err)
+	})
 	require.NotSame(t, selected, admitted)
-	admitted.SetAdmittedCredentialParent(admittedOwner)
-	require.Same(t, admittedOwner, admitted.AdmittedCredentialParent())
-	budget(0, func(ctx context.Context) {
+	require.Nil(t, selected.AdmittedCredentialParent())
+	require.NotNil(t, admitted.AdmittedCredentialParent())
+	require.Equal(t, parent.ID, admitted.AdmittedCredentialParent().ID)
+	// All four forwarding consumers reuse the admitted shadow parent with 0 extra
+	// SQL queries; the single query during search is the mandatory pre-send egress fence.
+	budget(1, func(ctx context.Context) {
 		require.NoError(t, search(ctx, admitted))
 	})
 

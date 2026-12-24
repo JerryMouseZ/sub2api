@@ -2525,7 +2525,7 @@ func (s *defaultOpenAIAccountScheduler) lookupShadowParentAccount(ctx context.Co
 	if s.service.accountRepo == nil {
 		return nil
 	}
-	account, _ := s.service.accountRepo.GetByID(ctx, id)
+	account, _ := readSchedulingAccount(ctx, s.service.accountRepo, id)
 	return account
 }
 
