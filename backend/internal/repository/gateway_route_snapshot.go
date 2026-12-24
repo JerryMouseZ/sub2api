@@ -11,7 +11,6 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
-	dbgroup "github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -238,32 +237,4 @@ func attachRouteGroups(a *service.Account, groups map[int64]*service.Group) {
 			a.Groups = append(a.Groups, link.Group)
 		}
 	}
-}
-
-// Batch candidates share a single group lookup for other memberships. Avoid
-// fetching, encoding and decoding the same policy per account.
-func (r *accountRepository) loadGatewayAccounts(ctx context.Context, entities []*dbent.Account, known *service.Group) ([]service.Account, *service.Group, error) {
-	accounts := make([]service.Account, len(entities))
-	var needed []int64
-	for i, m := range entities {
-		a, err := hydrateRouteAccount(m)
-		if err != nil {
-			return nil, nil, err
-		}
-		accounts[i] = *a
-		for _, id := range a.GroupIDs {
-			if known.ID != id {
-				needed = append(needed, id)
-			}
-		}
-	}
-	groups, err := r.loadGroups(ctx, needed, dbgroup.DeletedAtIsNil())
-	if err != nil {
-		return nil, nil, err
-	}
-	groups[known.ID] = known
-	for i := range accounts {
-		attachRouteGroups(&accounts[i], groups)
-	}
-	return accounts, known, nil
 }

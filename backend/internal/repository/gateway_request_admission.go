@@ -2,8 +2,6 @@ package repository
 
 import (
 	"context"
-	"database/sql"
-	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -110,43 +108,6 @@ func hydrateSchedulingAccount(m *dbent.Account, groupID int64) (*service.Account
 	}
 	attachRouteGroups(a, groups)
 	return a, live, nil
-}
-
-// Reuse the caller's transaction when present. Otherwise keep the account,
-// bindings and group policy in one repeatable-read snapshot.
-func withGatewayReadSnapshot[T any](ctx context.Context, r *accountRepository, read func(context.Context, *accountRepository) (T, *service.Group, error)) (T, *service.Group, error) {
-	tx := dbent.TxFromContext(ctx)
-	if tx == nil {
-		tx, _ = r.sql.(*dbent.Tx)
-	}
-	if tx != nil {
-		ctx = dbent.NewTxContext(ctx, tx)
-		return read(ctx, r.accountTransactionScope(ctx))
-	}
-	var zero T
-	started := time.Now()
-	release, err := r.acquireRouteRead(ctx)
-	if err != nil {
-		service.ObserveRouteTransaction(started, err)
-		return zero, nil, err
-	}
-	defer release()
-	tx, err = r.client.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
-	done := service.ObserveRouteTransaction(started, err)
-	defer done()
-	if err != nil {
-		return zero, nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	ctx = dbent.NewTxContext(ctx, tx)
-	value, group, err := read(ctx, r.accountTransactionScope(ctx))
-	if err != nil {
-		return zero, nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return zero, nil, err
-	}
-	return value, group, nil
 }
 
 // Callers already inside a transaction must never queue for a second permit.

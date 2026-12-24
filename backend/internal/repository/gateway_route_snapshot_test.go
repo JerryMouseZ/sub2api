@@ -30,9 +30,7 @@ const gatewayReadRE = `SELECT .*account_performance_monitors.*ai_ops_controls.*a
 func routeRowsWithPolicy() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"id", "platform", "type", "status", "schedulable", "proxy_id", "proxy_fallback_origin_id", routePause, routeLinks, routeProxy, routeOrigin, routePolicies})
 }
-func routeTestGroups() *sqlmock.Rows {
-	return sqlmock.NewRows([]string{"id", "name", "platform", "status"}).AddRow(8, "target", service.PlatformOpenAI, service.StatusActive)
-}
+
 func TestGatewayRequestOneAccountSingleReadAndRevocation(t *testing.T) {
 	r, m := routeTestRepo(t)
 	for _, revoked := range []bool{false, true} {
@@ -65,22 +63,62 @@ func TestGatewayRequestOneAccountSingleReadAndRevocation(t *testing.T) {
 
 func TestGatewayRequestCandidatesBatchPreservesOrder(t *testing.T) {
 	r, m := routeTestRepo(t)
-	m.ExpectBegin()
-	m.ExpectQuery(`SELECT .* FROM "groups"`).WillReturnRows(routeTestGroups())
-	m.ExpectQuery(`SELECT .*account_performance_monitors.*ai_ops_controls.*account_groups.* FROM "accounts".*ORDER BY`).WillReturnRows(turnReadRows().
-		AddRow(7, "gateway", "gateway", "active", true, nil, false, []byte(`[{"account_id":7,"group_id":8}]`), nil, nil).
-		AddRow(9, "gateway", "gateway", "active", true, nil, true, []byte(`[{"account_id":9,"group_id":8}]`), nil, nil))
-	m.ExpectCommit()
+	const query = `^WITH "target_group" AS .*FROM "groups".*"candidates" AS .*FROM "accounts".*"route_unmatched".*"route_target".*"route_policies".*` +
+		`account_performance_monitors.*ai_ops_controls.*account_groups.*RIGHT JOIN "target_group".*ORDER BY "accounts"\."priority" ASC, "accounts"\."id" ASC$`
+	expectRead := func() *sqlmock.Rows {
+		rows := sqlmock.NewRows([]string{"id", "platform", "type", "status", "schedulable", routeUnmatched, routeTarget, routePolicies, routePause, routeLinks, routeProxy, routeOrigin})
+		m.ExpectQuery(query).WithArgs(int64(8), service.StatusActive, service.PlatformOpenAI, service.PlatformComposite,
+			service.PlatformGateway, service.AccountTypeGateway, service.StatusActive, int64(8)).WillReturnRows(rows)
+		return rows
+	}
+	target := []byte(`{"id":8,"name":"target","status":"active","platform":"openai"}`)
+	policies := []byte(`[{"id":12,"name":"other","status":"active","platform":"openai"}]`)
+	expectRead().
+		AddRow(7, "gateway", "gateway", "active", true, false, target, policies, false, []byte(`[{"account_id":7,"group_id":8},{"account_id":7,"group_id":12}]`), nil, nil).
+		AddRow(9, "gateway", "gateway", "active", true, false, nil, nil, true, []byte(`[{"account_id":9,"group_id":8},{"account_id":9,"group_id":12}]`), nil, nil)
 	accounts, g, err := r.ListGatewayRequestCandidates(t.Context(), 8, service.PlatformOpenAI)
 	require.NoError(t, err)
 	require.Len(t, accounts, 2)
+	require.NotNil(t, g)
+	require.EqualValues(t, 8, g.ID)
 	require.EqualValues(t, 7, accounts[0].ID)
 	require.EqualValues(t, 9, accounts[1].ID)
 	require.False(t, accounts[0].PerformancePaused)
 	require.True(t, accounts[1].PerformancePaused)
 	for i := range accounts {
+		require.Len(t, accounts[i].AccountGroups, 2)
+		require.Len(t, accounts[i].Groups, 2)
 		require.Same(t, g, accounts[i].AccountGroups[0].Group)
+		require.Same(t, g, accounts[i].Groups[0])
+		require.Same(t, accounts[i].Groups[1], accounts[i].AccountGroups[1].Group)
 	}
+	require.EqualValues(t, 12, accounts[0].Groups[1].ID)
+	require.Same(t, accounts[0].Groups[1], accounts[1].Groups[1])
+	require.Empty(t, r.routeReads)
+
+	// An existing group without candidates produces one NULL account row.
+	expectRead().AddRow(nil, nil, nil, nil, nil, true, target, nil, false, nil, nil, nil)
+	accounts, g, err = r.ListGatewayRequestCandidates(t.Context(), 8, service.PlatformOpenAI)
+	require.NoError(t, err)
+	require.Equal(t, []service.Account{}, accounts)
+	require.NotNil(t, g)
+	require.EqualValues(t, 8, g.ID)
+	require.Empty(t, r.routeReads)
+
+	// A malformed id=0 row with route_unmatched=false must not be treated as an empty group.
+	expectRead().AddRow(0, "gateway", "gateway", "active", true, false, target, nil, false, nil, nil, nil)
+	accounts, g, err = r.ListGatewayRequestCandidates(t.Context(), 8, service.PlatformOpenAI)
+	require.ErrorIs(t, err, service.ErrAccountNotFound)
+	require.Nil(t, accounts)
+	require.Nil(t, g)
+	require.Empty(t, r.routeReads)
+
+	// A missing group produces no rows.
+	expectRead()
+	accounts, g, err = r.ListGatewayRequestCandidates(t.Context(), 8, service.PlatformOpenAI)
+	require.ErrorIs(t, err, service.ErrGroupNotFound)
+	require.Nil(t, accounts)
+	require.Nil(t, g)
 	require.Empty(t, r.routeReads)
 	require.NoError(t, m.ExpectationsWereMet())
 }
