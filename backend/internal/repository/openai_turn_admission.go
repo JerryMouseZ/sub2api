@@ -11,6 +11,25 @@ import (
 
 var _ service.OpenAITurnAdmissionReader = (*accountRepository)(nil)
 
+var _ service.OpenAITurnAdmissionSnapshotReader = (*accountRepository)(nil)
+
+// Both projections use readRouteEntities: one statement captures bindings,
+// proxy and both pause sources under the caller's transaction or route permit.
+// Gateway identities cannot have parents and require a live policy instead.
+func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, accountID, gatewayGroupID int64) (*service.OpenAITurnAdmissionSnapshot, error) {
+	var snapshot service.OpenAITurnAdmissionSnapshot
+	var err error
+	if gatewayGroupID != 0 {
+		snapshot.Account, snapshot.LiveGroup, err = r.GatewayRequestAccount(ctx, accountID, gatewayGroupID)
+	} else {
+		snapshot.Account, snapshot.Parent, err = r.GetOpenAITurnAdmission(ctx, accountID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &snapshot, nil
+}
+
 // Read the selected account and its optional parent in the same statement.
 // The outer Ent query applies the observer and live-account predicates to BOTH.
 // Turn admission needs membership/model restrictions, not group pricing.

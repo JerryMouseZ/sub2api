@@ -158,3 +158,25 @@ func TestGatewayRouteTurnRequiresFreshLightweightState(t *testing.T) {
 	require.Empty(t, r.routeReads)
 	require.NoError(t, m.ExpectationsWereMet())
 }
+
+func TestOpenAITurnAdmissionSnapshotSingleRead(t *testing.T) {
+	repo, m := turnReadFixture(t)
+	m.ExpectQuery(turnReadRE).WithArgs(int64(7)).WillReturnRows(turnReadRows().
+		AddRow(7, "openai", "oauth", "active", true, 2, true, nil, nil, nil).
+		AddRow(2, "openai", "oauth", "active", true, nil, false, nil, nil, nil))
+	turn, err := repo.GetOpenAITurnAdmissionSnapshot(t.Context(), 7, 0)
+	require.NoError(t, err)
+	require.True(t, turn.Account.PerformancePaused)
+	require.EqualValues(t, 2, turn.Parent.ID)
+	require.Nil(t, turn.LiveGroup)
+
+	m.ExpectQuery(gatewayReadRE).WithArgs(int64(8), int64(7)).WillReturnRows(routeRowsWithPolicy().
+		AddRow(7, "gateway", "gateway", "active", true, nil, nil, false, []byte(`[{"account_id":7,"group_id":8}]`), nil, nil,
+			[]byte(`[{"id":8,"status":"active","platform":"openai"}]`)))
+	turn, err = repo.GetOpenAITurnAdmissionSnapshot(t.Context(), 7, 8)
+	require.NoError(t, err)
+	require.Same(t, turn.LiveGroup, turn.Account.AccountGroups[0].Group)
+	require.EqualValues(t, 8, turn.LiveGroup.ID)
+	require.Nil(t, turn.Parent)
+	require.Empty(t, repo.routeReads)
+}

@@ -21,6 +21,18 @@ type OpenAITurnAdmissionReader interface {
 	GetOpenAITurnAdmission(context.Context, int64) (*Account, *Account, error)
 }
 
+// OpenAITurnAdmissionSnapshotReader reads fresh state for each send. The
+// account must include both monitor and AI pauses in PerformancePaused.
+// A positive gatewayGroupID also requests the live gateway policy.
+type OpenAITurnAdmissionSnapshotReader interface {
+	GetOpenAITurnAdmissionSnapshot(ctx context.Context, accountID, gatewayGroupID int64) (*OpenAITurnAdmissionSnapshot, error)
+}
+
+type OpenAITurnAdmissionSnapshot struct {
+	Account, Parent *Account
+	LiveGroup       *Group
+}
+
 // OpenAITurnAdmissionError is a local, PRE-SEND rejection, not an upstream
 // failure. In particular it must not update account/proxy health or cooldown.
 type OpenAITurnAdmissionError struct {
@@ -285,6 +297,7 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 	}
 	latest := selected
 	var parent *Account
+	var snapshot *OpenAITurnAdmissionSnapshot
 	authoritativeRead := false
 	if s.schedulerSnapshot != nil && s.schedulerSnapshot.localSnapshotReader != nil {
 		// A regional reader is authoritative for every pre-send recheck. Its TTL
@@ -305,6 +318,23 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 			return nil, denyOpenAITurn("latest_state_unavailable")
 		}
 		authoritativeRead = true
+	} else if reader, ok := s.accountRepo.(OpenAITurnAdmissionSnapshotReader); ok {
+		var policyID int64
+		if gatewayView {
+			group, _ := ctx.Value(ctxkey.Group).(*Group)
+			if group == nil || group.ID <= 0 || (enforceGroup && group.ID != groupID) {
+				return nil, denyOpenAITurn("group_membership_changed")
+			}
+			policyID = group.ID
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		var err error
+		snapshot, err = reader.GetOpenAITurnAdmissionSnapshot(readCtx, selected.ID, policyID)
+		cancel()
+		if err != nil || snapshot == nil || snapshot.Account == nil || snapshot.Account.ID != selected.ID {
+			return nil, &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
+		}
+		latest, parent, authoritativeRead = snapshot.Account, snapshot.Parent, true
 	} else {
 		if ttl := s.openAITurnAdmissionCacheTTL(); ttl > 0 && !gatewayView {
 			if cached, cachedParent, ok := s.openAITurnAdmissionCache.load(selected.ID, ttl); ok {
@@ -349,7 +379,7 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 	// Independent AI pauses must be checked at the final send boundary as well
 	// as slot acquisition. The normal account admission cache cannot grant
 	// permission after an AI control transaction paused the selected account.
-	if s != nil && s.accountRepo != nil && (s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
+	if snapshot == nil && s != nil && s.accountRepo != nil && (s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
 		if guard, ok := s.accountRepo.(interface {
 			AIOpsRuntime(context.Context, []int64) (map[int64]AIOpsRuntime, error)
 		}); ok {
@@ -366,23 +396,28 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 		}
 	}
 	if gatewayView {
-		// Keep the real turn reader and all common admission guards. Validate
-		// both uncached snapshots against the original neutral identity, then
-		// rebuild a view; never make the stored gateway schedulable.
-		reader := gatewayAccountReader(s.accountRepo, s.schedulerSnapshot)
-		if reader == nil || !authoritativeRead {
-			return nil, denyOpenAITurn("latest_state_unavailable")
-		}
-		group, _ := ctx.Value(ctxkey.Group).(*Group)
-		if group == nil || (enforceGroup && group.ID != groupID) {
-			return nil, denyOpenAITurn("group_membership_changed")
-		}
-		current, liveGroup, err := reader.GatewayRequestAccount(ctx, selected.ID, group.ID)
-		if err != nil {
-			return nil, &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
-		}
-		if _, err := gatewayProtocolAccountFromSnapshot(ctx, selected, current, liveGroup, "openai", gatewayModel); err != nil {
-			return nil, &OpenAITurnAdmissionError{Reason: "account_ineligible", cause: err}
+		var liveGroup *Group
+		if snapshot != nil {
+			liveGroup = snapshot.LiveGroup
+		} else {
+			// Legacy and regional readers still need the separate policy read.
+			reader := gatewayAccountReader(s.accountRepo, s.schedulerSnapshot)
+			if reader == nil || !authoritativeRead {
+				return nil, denyOpenAITurn("latest_state_unavailable")
+			}
+			group, _ := ctx.Value(ctxkey.Group).(*Group)
+			if group == nil || (enforceGroup && group.ID != groupID) {
+				return nil, denyOpenAITurn("group_membership_changed")
+			}
+			var current *Account
+			var err error
+			current, liveGroup, err = reader.GatewayRequestAccount(ctx, selected.ID, group.ID)
+			if err != nil {
+				return nil, &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
+			}
+			if _, err := gatewayProtocolAccountFromSnapshot(ctx, selected, current, liveGroup, "openai", gatewayModel); err != nil {
+				return nil, &OpenAITurnAdmissionError{Reason: "account_ineligible", cause: err}
+			}
 		}
 		view, err := gatewayProtocolAccountFromSnapshot(ctx, selected, latest, liveGroup, "openai", gatewayModel)
 		if err != nil {

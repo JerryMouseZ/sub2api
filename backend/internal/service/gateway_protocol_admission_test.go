@@ -201,3 +201,19 @@ func TestGatewayProtocolAdmissionPreservesModelCooldown(t *testing.T) {
 	_, err = prepareGatewayProtocolAccount(ctx, repo.account, repo, domain.PlatformGatewayOpenAI, "another-model")
 	require.NoError(t, err, "a model cooldown does not erase other model capacity")
 }
+
+func TestOpenAITurnAdmissionGatewaySnapshot(t *testing.T) {
+	fixture, ctx := gatewayProtocolFixture(PlatformOpenAI)
+	selected, err := prepareGatewayProtocolAccount(ctx, fixture.account, fixture, domain.PlatformGatewayOpenAI, "gpt-5")
+	require.NoError(t, err)
+	repo := &freshTurnRepo{group: fixture.group}
+	repo.account = fixture.account
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	_, err = svc.latestOpenAITurnAccountForGroup(ctx, selected, fixture.group.ID, true)
+	require.NoError(t, err)
+	require.Equal(t, fixture.group.ID, repo.requestedPolicy)
+	repo.group = nil
+	_, err = svc.latestOpenAITurnAccountForGroup(ctx, selected, fixture.group.ID, true)
+	require.Error(t, err)
+	require.Equal(t, 2, repo.reads)
+}

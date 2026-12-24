@@ -472,3 +472,46 @@ func TestQualityIsolationAllowsOnlyInternalRecoveryProbeAdmission(t *testing.T) 
 	_, err = s.admitOpenAITurn(ctx, c, selected, "gpt-6-astra")
 	require.NoError(t, err, "the model must remain testable for independent recovery")
 }
+
+type freshTurnRepo struct {
+	aiOpsAdmissionRepo
+	group           *Group
+	requestedPolicy int64
+}
+
+func (r *freshTurnRepo) GetOpenAITurnAdmissionSnapshot(_ context.Context, _ int64, policy int64) (*OpenAITurnAdmissionSnapshot, error) {
+	r.reads++
+	r.requestedPolicy = policy
+	return &OpenAITurnAdmissionSnapshot{Account: r.account, Parent: r.parent, LiveGroup: r.group}, r.err
+}
+
+func TestOpenAITurnAdmissionFreshSnapshot(t *testing.T) {
+	selected := ticketTestAccount(901)
+	selected.GroupIDs = []int64{9}
+	latest := *selected
+	repo := &freshTurnRepo{}
+	repo.errAI = errors.New("unexpected second runtime query")
+	cfg := &config.Config{}
+	cfg.Gateway.Scheduling.OpenAITurnAdmissionCacheTTLSeconds = 300
+	svc := &OpenAIGatewayService{accountRepo: repo, cfg: cfg}
+	for _, step := range []string{"active", "paused", "revoked", "failure"} {
+		next := latest
+		repo.account = &next
+		switch step {
+		case "paused":
+			next.PerformancePaused = true
+		case "revoked":
+			next.GroupIDs = nil
+		case "failure":
+			repo.err = errors.New("read failed")
+		}
+		_, err := svc.latestOpenAITurnAccountForGroup(t.Context(), selected, 9, true)
+		if step == "active" {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err, step)
+		}
+	}
+	require.Equal(t, 4, repo.reads)
+	require.Zero(t, repo.requestedPolicy)
+}
