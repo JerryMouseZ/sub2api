@@ -198,3 +198,21 @@ func TestGatewayProtocolOpenAIResponsesMappedWireModel(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayProtocolLegacyEgressRechecksPause(t *testing.T) {
+	base, ctx := gatewayProtocolFixture(PlatformOpenAI)
+	repo := &gatewayProtocolOpenAIRepo{gatewayProtocolAdmissionRepo: base}
+	svc := &OpenAIGatewayService{accountRepo: repo, requireLatestTurnAdmission: true}
+	view, err := gatewayProtocolAccountFromSnapshot(ctx, base.account, base.account, base.group, "openai", "public-model")
+	require.NoError(t, err)
+	require.NoError(t, svc.fenceAuthConnectionEgress(ctx, nil, view))
+
+	// The group reader still supplies an active account. A newer pause on
+	// the separate turn reader must nevertheless block a retry.
+	repo.changeAt = repo.turnReads + 1
+	repo.change = func(a *Account) { a.PerformancePaused = true }
+	err = svc.fenceAuthConnectionEgress(ctx, nil, view)
+	var denied *OpenAITurnAdmissionError
+	require.ErrorAs(t, err, &denied)
+	require.Equal(t, "account_ineligible", denied.Reason)
+}

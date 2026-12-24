@@ -104,6 +104,10 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 			}
 		}
 		latest, liveGroup = snapshot.Account, snapshot.LiveGroup
+	case a.gatewayProtocolSource != nil && s.accountRepo != nil:
+		// Legacy readers split turn state and group policy. Rebuild the
+		// protocol view from both, as a raw gateway is never schedulable.
+		latest, err = s.latestOpenAITurnAccountForGroup(ctx, a, 0, false)
 	case s.accountRepo != nil:
 		if admission, ok := s.accountRepo.(OpenAITurnAdmissionReader); ok {
 			latest, _, err = admission.GetOpenAITurnAdmission(ctx, a.ID)
@@ -147,7 +151,7 @@ func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context
 		}
 		if guard, ok := s.accountRepo.(interface {
 			AIOpsRuntime(context.Context, []int64) (map[int64]AIOpsRuntime, error)
-		}); ok {
+		}); ok && a.gatewayProtocolSource == nil { // Legacy gateway admission already checked AI pauses.
 			controls, err := guard.AIOpsRuntime(ctx, []int64{a.ID})
 			if err != nil {
 				return err
