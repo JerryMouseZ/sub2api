@@ -35,19 +35,22 @@ type directChatEntry struct {
 
 func directChatRequest(c *gin.Context, body []byte, mode string) (*directChatEntry, error) {
 	data := unsafe.SliceData(body)
-	var entries *[4]*directChatEntry
+	var entries []*directChatEntry
 	if c != nil {
 		v, _ := c.Get(directChatCacheKey)
-		entries, _ = v.(*[4]*directChatEntry)
+		switch cached := v.(type) {
+		case *directChatEntry:
+			entries = []*directChatEntry{cached}
+		case *[4]*directChatEntry:
+			entries = cached[:]
+		}
 	}
-	if entries != nil {
-		for _, e := range entries {
-			if e == nil {
-				break
-			}
-			if e.data == data && e.length == len(body) && e.mode == mode {
-				return e, nil
-			}
+	for _, e := range entries {
+		if e == nil {
+			break
+		}
+		if e.data == data && e.length == len(body) && e.mode == mode {
+			return e, nil
 		}
 	}
 	e := &directChatEntry{data: data, length: len(body), mode: mode}
@@ -59,11 +62,14 @@ func directChatRequest(c *gin.Context, body []byte, mode string) (*directChatEnt
 	if c != nil {
 		// Publish an immutable snapshot. Keep parsed requests and their
 		// model-specific keys local to this Gin context, never on the envelope.
-		next := &[4]*directChatEntry{e}
-		if entries != nil {
-			copy(next[1:], entries[:])
+		if entries == nil {
+			c.Set(directChatCacheKey, e)
+		} else {
+			// Bounded FIFO, newest first. Cache hits leave insertion order intact.
+			next := &[4]*directChatEntry{e}
+			copy(next[1:], entries)
+			c.Set(directChatCacheKey, next)
 		}
-		c.Set(directChatCacheKey, next)
 	}
 	return e, nil
 }
@@ -130,38 +136,177 @@ func marshalDirectChatWire(header any, rawInput json.RawMessage, alreadyMarshale
 	if len(rawInput) == 0 {
 		return nil, fmt.Errorf("empty input JSON")
 	}
-	size := len(encoded) + len(rawInput) + 9
-	if len(encoded) == 2 {
-		size--
-	}
-	out := make([]byte, 0, size)
-	out = appendDirectChatHeader(out, encoded)
-	out = append(out, rawInput...)
-	return append(out, '}'), nil
+	return joinDirectChatWire(encoded, directChatInputKey, rawInput, directChatObjectEnd), nil
 }
 
-func appendDirectChatHeader(out, encoded []byte) []byte {
-	out = append(out, encoded[:len(encoded)-1]...)
+// Read-only wire fragments. bytes.Join copies these and the borrowed content
+// into one exact-sized result without zeroing the output buffer first.
+var (
+	directChatComma           = []byte(",")
+	directChatObjectEnd       = []byte("}")
+	directChatInputKey        = []byte(`"input":`)
+	directChatInputStart      = []byte(`"input":[`)
+	directChatInputEnd        = []byte("]}")
+	directChatEmptyInput      = []byte(`"input":[]}`)
+	directChatNullInput       = []byte(`"input":null}`)
+	directChatEmptyString     = []byte(`""`)
+	directChatSystemPrefix    = []byte(`{"type":"message","role":"system","content":`)
+	directChatDeveloperPrefix = []byte(`{"type":"message","role":"developer","content":`)
+	directChatUserPrefix      = []byte(`{"type":"message","role":"user","content":`)
+	directChatAssistantPrefix = []byte(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":`)
+	directChatAssistantEnd    = []byte("}]}")
+)
+
+func appendDirectChatHeaderSegments(segs [][]byte, encoded []byte) [][]byte {
+	segs = append(segs, encoded[:len(encoded)-1])
 	if len(encoded) > 2 {
-		out = append(out, ',')
+		segs = append(segs, directChatComma)
 	}
-	out = append(out, `"input":`...)
-	return out
+	return segs
+}
+
+func joinDirectChatWire(encoded []byte, tail ...[]byte) []byte {
+	var buf [6][]byte
+	segs := appendDirectChatHeaderSegments(buf[:0], encoded)
+	return bytes.Join(append(segs, tail...), nil)
+}
+
+func appendDirectChatHeader(body, encoded []byte) []byte {
+	body = append(body, encoded[:len(encoded)-1]...)
+	if len(encoded) > 2 {
+		body = append(body, ',')
+	}
+	return append(body, directChatInputKey...)
+}
+
+func hasDirectChatLegacyCalls(msgs []apicompat.ChatMessage) bool {
+	return slices.ContainsFunc(msgs, func(m apicompat.ChatMessage) bool {
+		return (m.Role == "assistant" && m.FunctionCall != nil && len(m.ToolCalls) == 0) ||
+			(m.Role == "function" && m.ToolCallID == "")
+	})
+}
+
+const directChatNonPlainLimit = 4096
+
+// Bound the input we need to convert separately before allocating any segments.
+// Plain turns borrow their content regardless of its size.
+func directChatNeedsFallback(msgs []apicompat.ChatMessage, trustedStrings bool) bool {
+	// Bound descriptor storage for histories with many short turns.
+	if len(msgs) > chatIndexMaxMessages {
+		return true
+	}
+	if hasDirectChatLegacyCalls(msgs) {
+		// Legacy pairing needs the full history, including later reserved IDs.
+		return true
+	}
+	nonPlainBytes := 0
+	for i := range msgs {
+		m := &msgs[i]
+		if prefix, _, _ := directChatPlainTurn(m, m.Role == "assistant" || !trustedStrings); prefix != nil {
+			continue
+		}
+		nonPlainBytes += len(m.Content)
+		switch m.Role {
+		case "assistant":
+			nonPlainBytes += len(m.ReasoningContent)
+			for j := range m.ToolCalls {
+				call := &m.ToolCalls[j]
+				nonPlainBytes += 96 + len(call.ID) + len(call.Function.Name) + len(call.Function.Arguments)
+				if nonPlainBytes > directChatNonPlainLimit {
+					return true
+				}
+			}
+		case "tool", "function":
+			nonPlainBytes += 96 + len(m.ToolCallID)
+		}
+		if nonPlainBytes > directChatNonPlainLimit {
+			return true
+		}
+	}
+	return false
 }
 
 func marshalDirectChatMessages(encoded []byte, msgs []apicompat.ChatMessage, promotedAll, trustedStrings bool) ([]byte, error) {
-	body := make([]byte, 0, len(encoded)+apicompat.ChatMessagesResponsesInputCapHint(msgs)+12)
-	body = appendDirectChatHeader(body, encoded)
 	if promotedAll {
-		body = append(body, "[]"...)
-	} else {
-		var err error
-		body, err = apicompat.AppendChatMessagesResponsesInputJSON(body, msgs, false, trustedStrings)
+		return joinDirectChatWire(encoded, directChatEmptyInput), nil
+	}
+	if directChatNeedsFallback(msgs, trustedStrings) {
+		body := make([]byte, 0, len(encoded)+apicompat.ChatMessagesResponsesInputCapHint(msgs)+12)
+		body = appendDirectChatHeader(body, encoded)
+		body, err := apicompat.AppendChatMessagesResponsesInputJSON(body, msgs, false, trustedStrings)
 		if err != nil {
 			return nil, err
 		}
+		return append(body, '}'), nil
 	}
-	return append(body, '}'), nil
+
+	var segBuf [64][]byte
+	segs := appendDirectChatHeaderSegments(segBuf[:0], encoded)
+	headerLen := len(segs)
+	for i := range msgs {
+		m := &msgs[i]
+		// Any larger token had to pass the plain-turn check above. Avoid
+		// scanning multi-MiB assistant or untrusted strings a second time.
+		validate := len(m.Content) <= directChatNonPlainLimit && (m.Role == "assistant" || !trustedStrings)
+		prefix, raw, suffix := directChatPlainTurn(m, validate)
+		if prefix == nil {
+			// A complex turn may emit zero, one, or several items. Keep the
+			// converter's internal commas and borrow only the array contents.
+			turn, err := apicompat.AppendChatMessagesResponsesInputJSON(nil, msgs[i:i+1], false, trustedStrings)
+			if err != nil {
+				return nil, err
+			}
+			if string(turn) == "null" {
+				continue
+			}
+			raw = turn[1 : len(turn)-1]
+		}
+		if len(segs) == headerLen {
+			segs = append(segs, directChatInputStart)
+		} else {
+			segs = append(segs, directChatComma)
+		}
+		if prefix == nil {
+			segs = append(segs, raw)
+		} else {
+			segs = append(segs, prefix, raw, suffix)
+		}
+	}
+	if len(segs) == headerLen {
+		return bytes.Join(append(segs, directChatNullInput), nil), nil
+	}
+	return bytes.Join(append(segs, directChatInputEnd), nil), nil
+}
+
+// A nil prefix delegates the turn to the converter.
+func directChatPlainTurn(m *apicompat.ChatMessage, validate bool) (prefix, raw, suffix []byte) {
+	raw = m.Content
+	suffix = directChatObjectEnd
+	switch m.Role {
+	case "system":
+		prefix = directChatSystemPrefix
+	case "developer":
+		prefix = directChatDeveloperPrefix
+	case "user":
+		prefix = directChatUserPrefix
+	case "assistant":
+		if m.FunctionCall != nil || len(m.ToolCalls) != 0 || m.ReasoningContent != "" || len(raw) <= 2 {
+			return nil, nil, nil
+		}
+		prefix, suffix = directChatAssistantPrefix, directChatAssistantEnd
+	default:
+		return nil, nil, nil
+	}
+	if len(raw) == 0 {
+		raw = directChatEmptyString
+	} else if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return nil, nil, nil
+	} else if validate && !apicompat.CanonicalChatText(raw) {
+		// Assistant output is re-marshaled. When another turn disabled
+		// request-wide trust, independently validate this token as well.
+		return nil, nil, nil
+	}
+	return prefix, raw, suffix
 }
 
 func directSystemText(raw json.RawMessage, oauth bool) (string, bool) {
@@ -205,10 +350,7 @@ func prepareDirectChat(req *apicompat.ChatCompletionsRequest, oauth bool) (direc
 	keep := strings.EqualFold(strings.TrimSpace(gjson.GetBytes(req.ResponseFormat, "type").String()), "json_object")
 	// apicompat reserves existing IDs when assigning legacy call_legacy_N
 	// IDs. In mixed histories, keep the original IDs until pairing is done.
-	transform.legacy = oauth && slices.ContainsFunc(req.Messages, func(m apicompat.ChatMessage) bool {
-		return (m.Role == "assistant" && m.FunctionCall != nil && len(m.ToolCalls) == 0) ||
-			(m.Role == "function" && m.ToolCallID == "")
-	})
+	transform.legacy = oauth && hasDirectChatLegacyCalls(req.Messages)
 	var instructions []string
 	var out []apicompat.ChatMessage
 	for i, msg := range req.Messages {
