@@ -362,7 +362,7 @@ func TestDeepSeekStrippedToolsDoNotTriggerSolChatFailover(t *testing.T) {
 	}}
 	svc := &OpenAIGatewayService{
 		cfg:          rawChatCompletionsTestConfig(),
-		accountRepo:  &accountRepoStub{},
+		accountRepo:  schedulerTestOpenAIAccountRepo{accounts: []Account{*account}},
 		httpUpstream: up,
 	}
 	res, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, account, filtered, time.Now())

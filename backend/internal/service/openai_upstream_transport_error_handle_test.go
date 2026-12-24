@@ -21,10 +21,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// openaiTransportAccountRepoStub records SetTempUnschedulable calls. It embeds the
-// (nil) AccountRepository interface so any other method call would panic — the
-// helper under test must only touch SetTempUnschedulable. tempUnschedCall is shared
-// with antigravity_internal500_penalty_test.go (same package).
+// openaiTransportAccountRepoStub records cooldowns. Only full forwarding tests
+// supply a reader for the pre-send account check. Other calls still panic.
 type openaiTransportAccountRepoStub struct {
 	AccountRepository
 	tempUnschedCalls []tempUnschedCall
@@ -413,6 +411,8 @@ func TestForwardAsRawChatCompletions_TransportErrorFailsOver(t *testing.T) {
 		ProxyID:     &proxyID,
 		Proxy:       proxy,
 	}
+	account.Status, account.Schedulable = StatusActive, true
+	repo.AccountRepository = schedulerTestOpenAIAccountRepo{accounts: []Account{*account}}
 	c, rec := newOpenAITransportErrTestContext()
 	body := []byte(`{"model":"deepseek-v4-flash-free","messages":[{"role":"user","content":"hello"}]}`)
 
@@ -439,7 +439,6 @@ func TestForwardAsRawChatCompletions_TransportErrorFailsOver(t *testing.T) {
 func TestForwardAsRawChatCompletions_RecordsProxyPerAccountAttempt(t *testing.T) {
 	upstream := &failingOpenAIHTTPUpstream{err: errors.New("EOF")}
 	svc := &OpenAIGatewayService{
-		accountRepo:  &openaiTransportAccountRepoStub{},
 		httpUpstream: upstream,
 		cfg: &config.Config{Security: config.SecurityConfig{
 			URLAllowlist: config.URLAllowlistConfig{Enabled: false},
@@ -453,6 +452,12 @@ func TestForwardAsRawChatCompletions_RecordsProxyPerAccountAttempt(t *testing.T)
 		{ID: 82, Name: "account-b", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "b", "base_url": "https://example.com/v1"}, ProxyID: &proxyB.ID, Proxy: proxyB, ProxyFallbackOriginID: &fallbackOriginID},
 		{ID: 83, Name: "account-direct", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "c", "base_url": "https://example.com/v1"}},
 	}
+	var live schedulerTestOpenAIAccountRepo
+	for _, account := range accounts {
+		account.Status, account.Schedulable = StatusActive, true
+		live.accounts = append(live.accounts, *account)
+	}
+	svc.accountRepo = &openaiTransportAccountRepoStub{AccountRepository: live}
 	c, _ := newOpenAITransportErrTestContext()
 	body := []byte(`{"model":"test","messages":[{"role":"user","content":"hello"}]}`)
 

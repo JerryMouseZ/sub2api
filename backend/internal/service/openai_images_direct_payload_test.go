@@ -107,12 +107,14 @@ func TestCodexImagesLunaErrorDoesNotCoolImageAccount(t *testing.T) {
 func TestCodexDirectImagesShadowCredentials(t *testing.T) {
 	parent := directImagesTestAccount()
 	parent.Status = StatusActive
-	shadow := &Account{ID: 99, ParentAccountID: &parent.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	shadow := &Account{ID: 99, ParentAccountID: &parent.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Status: StatusActive, Schedulable: true}
 	body := []byte(`{"model":"gpt-image-2","prompt":"draw"}`)
 	c, _ := newOpenAIImagesTestContext(t, body)
 	upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
 	svc := newOpenAIImagesTestService(upstream)
-	svc.accountRepo = newStubCredRepo(parent)
+	// Credential resolution reads the parent, but the egress check must read the child.
+	svc.accountRepo = schedulerTestOpenAIAccountRepo{accounts: []Account{*shadow, *parent}}
 	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
 	_, err = svc.ForwardImages(context.Background(), c, shadow, body, parsed, "")
