@@ -2266,10 +2266,10 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
 	model := firstNonEmpty(modelCandidates...)
 	_, reasoningEffort := latestResponsesInputEffort(body, recognizedResponsesEffort(model))
 	if reasoningEffort == "" {
-		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+		reasoningEffort = strings.TrimSpace(parseRawJSONView(jsonMetaField(body, "reasoning.effort")).String())
 	}
 	if reasoningEffort == "" {
-		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
+		reasoningEffort = strings.TrimSpace(parseRawJSONView(jsonMetaField(body, "reasoning_effort")).String())
 	}
 	return normalizedBodyEffort(reasoningEffort, modelCandidates...)
 }
@@ -2287,15 +2287,34 @@ func recognizedResponsesEffort(model string) func(string) bool {
 // Responses clients can pin the top-level effort for prompt caching. Return the
 // index as well so policy only rewrites the active update, leaving history intact.
 func latestResponsesInputEffort(body []byte, accept func(string) bool) (int, string) {
-	if !bytes.Contains(body, []byte(responsesConfigurationUpdate)) && !JSONMayEscapePlainASCII(body) {
+	return latestRawInputEffort(jsonMetaField(body, "input"), accept)
+}
+
+// A string input can itself be the entire prompt. Avoid decoding it just
+// to ask whether it is an array.
+func latestRawInputEffort(raw []byte, accept func(string) bool) (int, string) {
+	if len(raw) == 0 || raw[0] != '[' {
 		return -1, ""
 	}
-	return latestInputArrayEffort(parseRawJSONView(body).Get("input"), accept)
+	return latestInputArrayEffort(parseRawJSONView(raw), accept)
 }
 
 func latestInputArrayEffort(input gjson.Result, accept func(string) bool) (int, string) {
 	if !input.IsArray() {
 		return -1, ""
+	}
+	raw := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
+	last, effort := -1, ""
+	if walkJSONMeta(raw, func(item jsonMetaMember) {
+		if item.raw[0] != '{' || parseRawJSONView(jsonMetaField(item.raw, "type")).Str != responsesConfigurationUpdate {
+			return
+		}
+		value := strings.TrimSpace(parseRawJSONView(jsonMetaField(item.raw, "reasoning.effort")).Str)
+		if value != "" && (accept == nil || accept(value)) {
+			last, effort = item.index, value
+		}
+	}) {
+		return last, effort
 	}
 	idx, lastIdx := 0, -1
 	var latest string
@@ -2319,59 +2338,48 @@ func ExplicitRequestedReasoningEffortFromContext(ctx context.Context, body []byt
 }
 
 func explicitRequestedReasoningEffortFromBody(body []byte) string {
-	if _, latest := latestResponsesInputEffort(body, nil); latest != "" {
-		return latest
-	}
-	if !bytes.Contains(body, []byte("reasoning")) && !bytes.Contains(body, []byte("output_config")) && !JSONMayEscapePlainASCII(body) {
-		return ""
-	}
-	root := parseRawJSONView(body)
-	if !root.IsObject() {
-		return ""
-	}
-	var (
-		reasoningEffort    string
-		reasoningEffortTop string
-		outputConfigEffort string
-		seenReasoning      bool
-		seenReasoningTop   bool
-		seenOutputConfig   bool
-	)
-	root.ForEach(func(key, value gjson.Result) bool {
-		switch key.Str {
+	var input, reasoning, top, output []byte
+	var fallback bool
+	ok := walkJSONMeta(body, func(m jsonMetaMember) {
+		if fallback || bytes.IndexByte(body[m.start:m.value], '\\') >= 0 {
+			fallback = true
+			return
+		}
+		switch m.key {
+		case "input":
+			if input == nil {
+				input = m.raw
+			}
 		case "reasoning":
-			if !seenReasoning {
-				if effort := value.Get("effort"); effort.Exists() {
-					seenReasoning = true
-					reasoningEffort = strings.TrimSpace(effort.String())
-					if reasoningEffort != "" {
-						return false
-					}
-				}
-			}
+			fallback = reasoning != nil
+			reasoning = m.raw
 		case "reasoning_effort":
-			if !seenReasoningTop {
-				seenReasoningTop = true
-				reasoningEffortTop = strings.TrimSpace(value.String())
-			}
+			fallback = top != nil
+			top = m.raw
 		case "output_config":
-			if !seenOutputConfig {
-				if effort := value.Get("effort"); effort.Exists() {
-					seenOutputConfig = true
-					outputConfigEffort = strings.TrimSpace(effort.String())
-				}
+			fallback = output != nil
+			output = m.raw
+		}
+	})
+	if !ok || fallback {
+		root := parseRawJSONView(body)
+		if _, latest := latestInputArrayEffort(root.Get("input"), nil); latest != "" {
+			return latest
+		}
+		for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
+			if value := strings.TrimSpace(root.Get(path).String()); value != "" {
+				return strings.Clone(value)
 			}
 		}
-		return !seenReasoning || !seenReasoningTop || !seenOutputConfig
-	})
-	if reasoningEffort != "" {
-		return strings.Clone(reasoningEffort)
+		return ""
 	}
-	if reasoningEffortTop != "" {
-		return strings.Clone(reasoningEffortTop)
+	if _, latest := latestRawInputEffort(input, nil); latest != "" {
+		return latest
 	}
-	if outputConfigEffort != "" {
-		return strings.Clone(outputConfigEffort)
+	for _, raw := range [][]byte{jsonMetaField(reasoning, "effort"), top, jsonMetaField(output, "effort")} {
+		if value := strings.TrimSpace(parseRawJSONView(raw).String()); value != "" {
+			return strings.Clone(value)
+		}
 	}
 	return ""
 }
@@ -2455,11 +2463,24 @@ func extractOpenAIServiceTier(reqBody map[string]any) *string {
 	return normalizeOpenAIServiceTier(raw)
 }
 
+func rawOpenAIServiceTierFromBody(body []byte) string {
+	return parseRawJSONView(jsonMetaField(body, "service_tier")).String()
+}
+
 func extractOpenAIServiceTierFromBody(body []byte) *string {
 	if len(body) == 0 {
 		return nil
 	}
-	return normalizeOpenAIServiceTier(gjson.GetBytes(body, "service_tier").String())
+	raw := rawOpenAIServiceTierFromBody(body)
+	if raw == "" {
+		return nil
+	}
+	tier := normalizeOpenAIServiceTier(raw)
+	if tier != nil {
+		// WebSocket usage metadata can outlive the borrowed request buffer.
+		*tier = strings.Clone(*tier)
+	}
+	return tier
 }
 
 func normalizeOpenAIServiceTier(raw string) *string {
@@ -2515,10 +2536,7 @@ func boundInvalidOpenAIServiceTierValue(raw string) string {
 //     unknown value → *ErrInvalidOpenAIServiceTier (handler maps to HTTP 400),
 //     matching OpenAI's enum validation semantics
 func ValidateOpenAIServiceTierField(body []byte) (string, error) {
-	if !bytes.Contains(body, []byte(`"service_tier"`)) && !JSONMayEscapePlainASCII(body) {
-		return "", nil
-	}
-	return ValidateOpenAIServiceTierResult(parseRawJSONView(body).Get("service_tier"))
+	return ValidateOpenAIServiceTierResult(parseRawJSONView(jsonMetaField(body, "service_tier")))
 }
 
 // ValidateOpenAIServiceTierResult 对已提取的 service_tier 字段值执行枚举校验。
@@ -2726,7 +2744,7 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 	}
 	rawTier := ""
 	if env := OpenAIRequestEnvelopeFor(ctx, body); env == nil || env.HasServiceTier {
-		rawTier = gjson.GetBytes(body, "service_tier").String()
+		rawTier = rawOpenAIServiceTierFromBody(body)
 	}
 	if rawTier == "" {
 		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
@@ -2881,7 +2899,7 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToWSResponseCreate(
 		}
 		frame = updated
 	}
-	rawTier := gjson.GetBytes(frame, "service_tier").String()
+	rawTier := rawOpenAIServiceTierFromBody(frame)
 	if rawTier == "" {
 		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
 			updated, err := sjson.SetBytes(frame, "service_tier", OpenAIFastTierPriority)

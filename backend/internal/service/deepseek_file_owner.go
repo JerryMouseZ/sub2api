@@ -85,11 +85,16 @@ func deepseekFileBlockType(block gjson.Result, types ...string) bool {
 // ownership checks. Ordinary escaped tool output cannot hide file_id or the
 // optional, case-sensitive ASCII block types. Escaped letters and '_' can.
 func deepseekMayHaveFileID(body []byte, blockTypes ...string) bool {
+	if len(body) >= 1024 && len(blockTypes) == 0 {
+		if possible, ok := deepseekFileKeyProbe(body); ok {
+			return possible
+		}
+	}
 	// Keep conservative malformed-escape handling for small unvalidated inputs.
 	if (len(body) < 1024 || bytes.Contains(body, []byte(`\u00`))) && JSONMayEscapePlainASCII(body) {
 		return true
 	}
-	if !containsLiteralFileID(body) {
+	if !containsASCIIFold(body, []byte("file_id")) {
 		return false
 	}
 	return len(blockTypes) == 0 || slices.ContainsFunc(blockTypes, func(kind string) bool {
@@ -97,27 +102,16 @@ func deepseekMayHaveFileID(body []byte, blockTypes ...string) bool {
 	})
 }
 
-// Match every ASCII case variant without lowercasing the whole body.
-func containsLiteralFileID(body []byte) bool {
-	// Mixed-case keys also match the ownership decoder.
-	if !bytes.Contains(body, []byte("file")) && !bytes.Contains(body, []byte("_i")) && !bytes.Contains(body, []byte("_I")) {
-		return false
+func deepseekFileKeyProbe(body []byte) (bool, bool) {
+	start := skipOpenAIWSJSONSpace(body, 0)
+	if start == len(body) || body[start] != '{' {
+		return false, false
 	}
-	for offset := 0; offset < len(body); {
-		i := bytes.IndexByte(body[offset:], '_')
-		if i < 0 {
-			return false
-		}
-		i += offset
-		if i >= 4 && i+2 < len(body) &&
-			body[i-4]|0x20 == 'f' && body[i-3]|0x20 == 'i' &&
-			body[i-2]|0x20 == 'l' && body[i-1]|0x20 == 'e' &&
-			body[i+1]|0x20 == 'i' && body[i+2]|0x20 == 'd' {
-			return true
-		}
-		offset = i + 1
-	}
-	return false
+	found := false
+	end := jsonMetaEnd(body, start, 0, nil, func(key string) {
+		found = found || strings.EqualFold(key, "file_id")
+	})
+	return found, end > 0 && skipOpenAIWSJSONSpace(body, end) == len(body)
 }
 
 func plainMessagesWithoutFiles(ctx context.Context, body []byte) bool {
@@ -125,10 +119,9 @@ func plainMessagesWithoutFiles(ctx context.Context, body []byte) bool {
 	if e == nil || !e.MessagesPlainTextOnly || e.HasInput {
 		return false
 	}
-	// The envelope indexes only the first messages field. Repeated or
-	// differently cased histories outside its span still require ownership checks.
-	return !deepseekMayHaveFileID(body[:e.MessagesSpan[0]]) &&
-		!deepseekMayHaveFileID(body[e.MessagesSpan[1]:])
+	// Probe every key, even outside the first indexed messages span.
+	possible, ok := deepseekFileKeyProbe(body)
+	return ok && !possible
 }
 
 func deepseekFileIDs(body []byte, protocol string) []string {
@@ -216,19 +209,19 @@ func lookupDeepseekFileBinding(ctx context.Context, cache GatewayCache, userID i
 	if err != nil {
 		return owner, errDeepseekFileStore.WithCause(err)
 	}
+	mixed := false
 	for _, id := range ids {
 		f := files[id]
 		if f.AccountID <= 0 || f.Origin == "" || (IsOpenAIFileScope(ctx) && f.ExpiresAt != 0 && f.ExpiresAt <= time.Now().Unix()) {
 			return deepseekFileBinding{}, errDeepseekFileNotFound
 		}
-	}
-	for _, id := range ids {
-		f := files[id]
 		binding := deepseekFileBinding{f.AccountID, f.Origin}
-		if owner.accountID != 0 && owner != binding {
-			return deepseekFileBinding{}, invalidFileRequest("Referenced files belong to different upstreams")
-		}
+		mixed = mixed || owner.accountID != 0 && owner != binding
 		owner = binding
+	}
+	// Missing files take precedence over mixed ownership.
+	if mixed {
+		return deepseekFileBinding{}, invalidFileRequest("Referenced files belong to different upstreams")
 	}
 	return owner, nil
 }

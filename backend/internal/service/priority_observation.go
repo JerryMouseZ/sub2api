@@ -68,11 +68,10 @@ func WithObservationRequestEffort(ctx context.Context, body []byte) context.Cont
 	if e := OpenAIRequestEnvelopeFor(ctx, body); e != nil {
 		return WithObservationEffort(ctx, e.canonicalEffort())
 	}
-	value := ""
 	if effort := CanonicalRequestedReasoningEffort(body); effort != nil {
-		value = *effort
+		return WithObservationEffort(ctx, *effort)
 	}
-	return WithObservationEffort(ctx, value)
+	return WithObservationEffort(ctx, "")
 }
 
 // Observation identity is captured before channel routing. It must never drive

@@ -77,6 +77,36 @@ func parseChatRequestForBridge(body []byte, platform string, req *apicompat.Chat
 	return nil
 }
 
+// Keep the inbound envelope on Gin across attempts, even when the caller
+// derives a fresh forwarding context independently of c.Request.
+func chatRequestContext(ctx context.Context, c *gin.Context, body []byte) (context.Context, string) {
+	env := OpenAIRequestEnvelopeFromGin(c, body)
+	attached := OpenAIRequestEnvelopeFor(ctx, body)
+	if env == nil {
+		env = attached
+		if env == nil {
+			env, _ = ParseOpenAIRequestEnvelope(body)
+		}
+		if c != nil && env != nil {
+			c.Set(envelopeGinKey, env)
+		}
+	}
+	if env != nil {
+		if attached != env {
+			ctx = WithOpenAIRequestEnvelope(ctx, env)
+		}
+		if env.ModelValid {
+			return ctx, env.Model
+		}
+	}
+	return ctx, gjson.GetBytes(body, "model").String()
+}
+
+func observedChatRequestContext(ctx context.Context, c *gin.Context, body []byte) (context.Context, string) {
+	ctx, model := chatRequestContext(ctx, c, body)
+	return WithObservationRequestEffort(ctx, body), model
+}
+
 // ForwardAsChatCompletions accepts a Chat Completions request body, converts it
 // to OpenAI Responses API format, forwards to the OpenAI upstream, and converts
 // the response back to Chat Completions format.
@@ -107,13 +137,12 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		account = view
 	}
 
-	reqModel := gjson.GetBytes(body, "model").String()
+	ctx, reqModel := observedChatRequestContext(ctx, c, body)
 	admittedCtx, admissionErr := s.beginPriorityLatencyTurn(ctx, c, account, reqModel)
 	if admissionErr != nil {
 		return nil, admissionErr
 	}
 	ctx = admittedCtx
-	ctx = WithObservationRequestEffort(ctx, body)
 	ctx, errorScope := withPriorityAttemptScope(ctx, reqModel, "/v1/chat/completions")
 	meterCtx, finish, err := s.beginRegionalMeter(ctx, c, account, body)
 	if err != nil {
@@ -141,7 +170,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
 ) (result *OpenAIForwardResult, resultErr error) {
-	return s.forwardChatWithModel(ctx, c, account, body, gjson.GetBytes(body, "model").String(), promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
+	ctx, reqModel := chatRequestContext(ctx, c, body)
+	return s.forwardChatWithModel(ctx, c, account, body, reqModel, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
 }
 
 func (s *OpenAIGatewayService) forwardChatWithModel(
@@ -164,7 +194,7 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	// Alias normalization must follow the payload shape: Responses-shaped
 	// Chat requests may bypass the typed converter and go straight upstream.
 	// Envelope keys are case-sensitive, so an absent "messages" may still be "Messages".
-	env := OpenAIRequestEnvelopeFromGin(c, body)
+	env := OpenAIRequestEnvelopeFor(ctx, body)
 	isResponsesShape := (env == nil || !env.HasMessages || env.HasInput) && chatUsesResponsesShape(body)
 	effortPath := "reasoning_effort"
 	if isResponsesShape {
@@ -186,6 +216,12 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		}
 	}
 	body = filterDeepSeekRequest(body, account)
+	// Qwen and DeepSeek rewrites are attempt-local. Preserve the original
+	// observation and Gin cache for retries with a different account.
+	if env != nil && !env.MatchesBody(body) {
+		rewritten, _ := ParseOpenAIRequestEnvelope(body)
+		ctx = WithOpenAIRequestEnvelope(ctx, rewritten)
+	}
 	rememberOpenCodeInboundBody(c, body)
 	defer beginNativeSearchObservation(ctx, c, account)()
 	ClearActualOpenAIUpstreamEndpoint(c)

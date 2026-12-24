@@ -39,7 +39,6 @@ func ParseOpenAIRequestEnvelope(body []byte) (*OpenAIRequestEnvelope, bool) {
 		return nil, false
 	}
 	e.MessagesPlainTextOnly = e.MessagesPlainTextOnly && !e.HasInput
-	e.ExplicitRequestedEffort = firstNonEmpty(e.ExplicitRequestedEffort, e.ReasoningEffortField, e.FlatReasoningEffort, e.OutputConfigEffort)
 	return &e, true
 }
 
@@ -70,6 +69,16 @@ func ParseOpenAIRequestEnvelopeValidated(body []byte) *OpenAIRequestEnvelope {
 }
 
 var envelopeFields = [...]string{"model", "stream", "service_tier", "prompt_cache_key", "previous_response_id", "input", "messages", "tools", "functions", "metadata", "client_metadata", "reasoning", "reasoning_effort", "output_config", "thinking", "store", "conversation", "response"}
+
+// Usage reads the scalar representation, while policy only accepts strings.
+func (e *OpenAIRequestEnvelope) readEffort(i int, field gjson.Result) string {
+	value := envelopeScalar(strings.TrimSpace(field.String()))
+	e.policyEfforts[i] = ""
+	if field.Type == gjson.String {
+		e.policyEfforts[i] = value
+	}
+	return value
+}
 
 func (e *OpenAIRequestEnvelope) readField(name string, v gjson.Result) {
 	span := [2]int{v.Index, v.Index + len(v.Raw)}
@@ -117,28 +126,16 @@ func (e *OpenAIRequestEnvelope) readField(name string, v gjson.Result) {
 		e.ClientMetadataSessionID = scalar(v.Get("session_id"))
 	case "reasoning":
 		e.HasReasoning = true
-		field := v.Get("effort")
-		e.ReasoningEffortField = scalar(field)
-		if field.Type == gjson.String {
-			e.policyEfforts[0] = e.ReasoningEffortField
-		}
+		e.ReasoningEffortField = e.readEffort(0, v.Get("effort"))
 		p := v.Get("experimental.persistent")
 		e.HasPersistentReasoning = p.Exists()
 		e.persistentObject = p.IsObject()
 	case "reasoning_effort":
 		e.HasReasoningEffort = true
-		field := v
-		e.FlatReasoningEffort = scalar(field)
-		if field.Type == gjson.String {
-			e.policyEfforts[1] = e.FlatReasoningEffort
-		}
+		e.FlatReasoningEffort = e.readEffort(1, v)
 	case "output_config":
 		e.HasOutputConfig = true
-		field := v.Get("effort")
-		e.OutputConfigEffort = scalar(field)
-		if field.Type == gjson.String {
-			e.policyEfforts[2] = e.OutputConfigEffort
-		}
+		e.OutputConfigEffort = e.readEffort(2, v.Get("effort"))
 	case "thinking":
 		e.ThinkingType = scalar(v.Get("type"))
 	case "store":
@@ -228,7 +225,7 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 		return false
 	}
 	var seen uint32
-	var content, escaped bool
+	var content, escaped, duplicateEffort bool
 	if e != nil && end == '}' {
 		e.object = true
 	}
@@ -257,7 +254,10 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 		}
 		child := plain
 		if e != nil && e.object {
-			escaped = escaped || strings.Contains(key, `\u`)
+			escaped = escaped || strings.Contains(key, `\`)
+			if key == "reasoning" && e.HasReasoning || key == "reasoning_effort" && e.HasReasoningEffort || key == "output_config" && e.HasOutputConfig {
+				duplicateEffort = true
+			}
 			if i := slices.Index(envelopeFields[:], key); !escaped && i >= 0 && seen&(1<<i) == 0 {
 				seen |= 1 << i
 				name = key
@@ -307,6 +307,21 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 					sub.value(1, nil, &e.MessagesPlainTextOnly)
 				}
 			}
+		}
+	}
+	if e != nil {
+		if escaped || duplicateEffort {
+			// A missing nested field can be supplied by a later parent.
+			e.ExplicitRequestedEffort = explicitRequestedReasoningEffortFromBody(body)
+			root := parseRawJSONView(body)
+			e.ReasoningEffortField = e.readEffort(0, root.Get("reasoning.effort"))
+			e.FlatReasoningEffort = e.readEffort(1, root.Get("reasoning_effort"))
+			e.OutputConfigEffort = e.readEffort(2, root.Get("output_config.effort"))
+			persistent := root.Get("reasoning.experimental.persistent")
+			e.HasPersistentReasoning = persistent.Exists()
+			e.persistentObject = persistent.IsObject()
+		} else {
+			e.ExplicitRequestedEffort = firstNonEmpty(e.ExplicitRequestedEffort, e.ReasoningEffortField, e.FlatReasoningEffort, e.OutputConfigEffort)
 		}
 	}
 	return true

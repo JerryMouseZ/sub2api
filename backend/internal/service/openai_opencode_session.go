@@ -118,11 +118,7 @@ func applyOpenCodeSessionHeader(c *gin.Context, account *Account, targetURL stri
 	if sessionID == "" {
 		return
 	}
-	for key := range headers {
-		if strings.EqualFold(key, openCodeSessionHeader) {
-			delete(headers, key)
-		}
-	}
+	deleteOpenAIHeaderEqualFold(headers, openCodeSessionHeader)
 	headers.Set(openCodeSessionHeader, sessionID)
 }
 
@@ -137,13 +133,14 @@ func shouldGenerateOpenCodeSession(account *Account, targetURL string) bool {
 	if account != nil && account.IsOpenCodeGoPlan() {
 		return true
 	}
+	if !isOfficialOpenCodeHost(targetURL) {
+		return false
+	}
 	parsed, err := url.Parse(targetURL)
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(parsed.Scheme, "https") &&
-		strings.EqualFold(parsed.Hostname(), "opencode.ai") &&
-		strings.Contains(parsed.Path, "/zen/go")
+	return strings.Contains(parsed.Path, "/zen/go")
 }
 
 func isOfficialOpenCodeHost(targetURL string) bool {
@@ -186,11 +183,7 @@ func applyOpenCodeUpstreamUserAgent(account *Account, targetURL string, headers 
 	}
 
 	// 先删任意大小写变体再写入：透传链路与覆写直写 map 可能残留非 canonical 键。
-	for key := range headers {
-		if strings.EqualFold(key, "User-Agent") {
-			delete(headers, key)
-		}
-	}
+	deleteOpenAIHeaderEqualFold(headers, "User-Agent")
 	headers.Set("User-Agent", userAgent)
 }
 
@@ -227,6 +220,37 @@ func resolveOpenCodeSessionID(c *gin.Context, headers http.Header, generate bool
 func openCodeSessionIDFromPayload(body []byte) string {
 	if len(body) == 0 {
 		return ""
+	}
+	var event, response, prompt, user []byte
+	read := func(m jsonMetaMember) {
+		switch m.key {
+		case "type":
+			if event == nil {
+				event = m.raw
+			}
+		case "response":
+			if response == nil {
+				response = m.raw
+			}
+		case "prompt_cache_key":
+			if prompt == nil {
+				prompt = m.raw
+			}
+		case "metadata":
+			if user == nil {
+				user = jsonMetaField(m.raw, "user_id")
+			}
+		}
+	}
+	if walkJSONMeta(body, read) {
+		if len(response) > 0 && response[0] == '{' && strings.HasPrefix(strings.ToLower(strings.TrimSpace(parseRawJSONView(event).String())), "response.") {
+			prompt, user = nil, nil
+			walkJSONMeta(response, read)
+		}
+		if id := strings.TrimSpace(parseRawJSONView(prompt).String()); id != "" {
+			return id
+		}
+		return openCodeSessionIDFromMetadataUserID(parseRawJSONView(user).String())
 	}
 	view := openAIRequestPayloadView(body)
 	if sessionID := strings.TrimSpace(view.Get("prompt_cache_key").String()); sessionID != "" {
