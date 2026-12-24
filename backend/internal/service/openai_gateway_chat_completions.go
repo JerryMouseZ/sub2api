@@ -129,15 +129,19 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	ctx, reqModel := observedChatRequestContext(ctx, c, body)
 	if account.gatewayProtocolsPending() {
-		view, err := s.chatGatewaySelectionView(ctx, account, gatewayProtocolBodyModel(body))
+		selectionModel := reqModel
+		if env := OpenAIRequestEnvelopeFor(ctx, body); env == nil || !env.ModelValid || env.gatewayModelNeedsFallback {
+			selectionModel = gatewayProtocolBodyModel(body)
+		}
+		view, err := s.chatGatewaySelectionView(ctx, account, selectionModel)
 		if err != nil {
 			return nil, err
 		}
 		account = view
 	}
 
-	ctx, reqModel := observedChatRequestContext(ctx, c, body)
 	admittedCtx, admissionErr := s.beginPriorityLatencyTurn(ctx, c, account, reqModel)
 	if admissionErr != nil {
 		return nil, admissionErr
@@ -1274,26 +1278,26 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 
 	processDataLine := func(payload string) bool {
-		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
+		payloadBytes := restoreCodexToolNamesFromContext(c, []byte(payload))
 		if countSearch {
-			searchCount += countGrokNativeSearchCallsInSSEDataDedup([]byte(payload), streamSearchSeen)
-			searchCount = grokSearchCountWithTerminalUsage(searchCount, []byte(payload))
+			searchCount += countGrokNativeSearchCallsInSSEDataDedup(payloadBytes, streamSearchSeen)
+			searchCount = grokSearchCountWithTerminalUsage(searchCount, payloadBytes)
 		}
 
 		var event apicompat.ResponsesStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+		if err := json.Unmarshal(payloadBytes, &event); err != nil {
 			logger.L().Warn("openai chat_completions stream: failed to parse event",
 				zap.Error(err),
 				zap.String("request_id", requestID),
 			)
 			return false
 		}
-		observer.ObserveOpenAI([]byte(payload), event.Type)
+		observer.ObserveOpenAI(payloadBytes, event.Type)
 		if c.Request != nil {
-			regionalMeterObserveUsage(c.Request.Context(), []byte(payload), event.Type)
+			regionalMeterObserveUsage(c.Request.Context(), payloadBytes, event.Type)
 		}
-		refusalDetector.ObservePayload([]byte(payload))
-		s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+		refusalDetector.ObservePayload(payloadBytes)
+		s.parseSSEUsageBytesWithType(payloadBytes, event.Type, &usage)
 
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
@@ -1306,10 +1310,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 		}
 		if strings.TrimSpace(event.Type) == "response.incomplete" {
-			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), resp.Header.Get("x-request-id"))
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, resp.Header.Get("x-request-id"))
 		}
 		if strings.TrimSpace(event.Type) == "response.failed" || strings.TrimSpace(event.Type) == "error" {
-			payloadBytes := []byte(payload)
 			message := extractOpenAISSEErrorMessage(payloadBytes)
 			if hit, code, msg := detectOpenAICyberPolicy(payloadBytes); hit {
 				// cyber_policy 致命且不可重试：不 failover。下发标准 error chunk +

@@ -40,15 +40,21 @@ import (
 type gatewayChatOfflineUpstream struct {
 	calls     atomic.Int32
 	wantToken string
+	lastPath  string
+	lastAuth  string
+	lastErr   error
 }
 
 func (u *gatewayChatOfflineUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.calls.Add(1)
+	u.lastPath, u.lastAuth = req.URL.Path, req.Header.Get("Authorization")
 	if u.wantToken != "" && req.Header.Get("Authorization") != "Bearer "+u.wantToken {
-		return nil, fmt.Errorf("unexpected upstream credential")
+		u.lastErr = fmt.Errorf("unexpected upstream credential")
+		return nil, u.lastErr
 	}
-	if req.URL.Path != "/v1/responses" {
-		return nil, fmt.Errorf("unexpected upstream path %q", req.URL.Path)
+	if req.URL.Path != "/v1/responses" && req.URL.Path != "/backend-api/codex/responses" {
+		u.lastErr = fmt.Errorf("unexpected upstream path %q", req.URL.Path)
+		return nil, u.lastErr
 	}
 	const frames = "data: " + `{"type":"response.output_text.delta","delta":"ok"}` + "\n\n" +
 		"data: " + `{"type":"response.completed","response":{"id":"resp_synthetic","status":"completed","output":[],"usage":{"input_tokens":4,"output_tokens":1}}}` + "\n\n"
@@ -114,7 +120,11 @@ func (a authBudgetAccounts) GetAccount(ctx context.Context, id int64) (*service.
 }
 func (authBudgetAccounts) GetProxy(context.Context, int64) (*service.Proxy, error) { return nil, nil }
 
-func testOpenAIAuthConnectionSQLBudget(t *testing.T, integrationDSN string) {
+func testOpenAIAuthConnectionSQLBudget(t *testing.T, integrationDSN string, fixedIsolation ...sql.IsolationLevel) {
+	isolation := sql.LevelDefault
+	if len(fixedIsolation) > 0 {
+		isolation = fixedIsolation[0]
+	}
 	for _, tc := range []struct {
 		name               string
 		managed, responses bool
@@ -141,6 +151,9 @@ func testOpenAIAuthConnectionSQLBudget(t *testing.T, integrationDSN string) {
 		{"F3 delete during chat", true, false, "delete"},
 		{"F3 cooldown during chat", true, false, "cooldown"},
 	} {
+		if isolation != sql.LevelDefault && (tc.responses || tc.edit == "session") {
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			connector, err := pq.NewConnector(integrationDSN)
@@ -210,6 +223,15 @@ func testOpenAIAuthConnectionSQLBudget(t *testing.T, integrationDSN string) {
 				testOpenAIAuthSessionBudget(t, db, svc, selected, transport, id, selectConnection)
 				return
 			}
+			admissionClient := client
+			if isolation != sql.LevelDefault {
+				db.SetMaxOpenConns(4)
+				tx, err := client.BeginTx(ctx, &sql.TxOptions{Isolation: isolation, ReadOnly: true})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = tx.Rollback() })
+				ctx = dbent.NewTxContext(ctx, tx)
+				admissionClient = tx.Client()
+			}
 			if tc.edit != "" {
 				edit := func() {
 					var res sql.Result
@@ -239,7 +261,9 @@ func testOpenAIAuthConnectionSQLBudget(t *testing.T, integrationDSN string) {
 					require.NoError(t, err)
 					require.EqualValues(t, 1, n)
 				}
-				if tc.responses && tc.edit != "pause" {
+				if isolation != sql.LevelDefault {
+					ctx = atAuthEgress(ctx, admissionClient, 1, edit)
+				} else if tc.responses && tc.edit != "pause" {
 					ctx = atAuthEgress(ctx, client, 2, edit)
 				} else {
 					afterFirstAdmission(t, client, edit)
@@ -257,18 +281,23 @@ func testOpenAIAuthConnectionSQLBudget(t *testing.T, integrationDSN string) {
 				result, err = svc.ForwardAsChatCompletions(requestCtx, c, selected, []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":true}`), "", "")
 			}
 			timing := timer.HeaderValue(time.Now(), "")
+			wantQueries := `desc="queries=2"`
+			if isolation != sql.LevelDefault {
+				wantQueries = `desc="queries=4"`
+			} else if tc.responses {
+				wantQueries = `desc="queries=3"`
+			}
 			switch tc.edit {
 			case "pause", "monitor", "unschedule", "deactivate":
 				var denied *service.OpenAITurnAdmissionError
 				require.ErrorAs(t, err, &denied)
 				require.Equal(t, "account_ineligible", denied.Reason)
-				require.Contains(t, timing, `desc="queries=2"`)
+				if isolation == sql.LevelDefault {
+					wantQueries = `desc="queries=2"`
+				}
+				require.Contains(t, timing, wantQueries)
 				require.Zero(t, transport.calls.Load())
 				return
-			}
-			wantQueries := `desc="queries=2"`
-			if tc.responses {
-				wantQueries = `desc="queries=3"`
 			}
 			require.Contains(t, timing, wantQueries, "forward error: %v", err)
 			if tc.edit != "" {
@@ -291,6 +320,135 @@ func testOpenAIAuthConnectionSQLBudget(t *testing.T, integrationDSN string) {
 				require.Equal(t, id, result.AuthConnectionID)
 			}
 		})
+	}
+	if isolation != sql.LevelDefault {
+		t.Run("shadow parent egress", func(t *testing.T) {
+			testOpenAIShadowParentFixedSnapshotEgress(t, integrationDSN, isolation)
+		})
+	}
+}
+
+func testOpenAIShadowParentFixedSnapshotEgress(t *testing.T, dsn string, isolation sql.IsolationLevel) {
+	t.Helper()
+	for _, withAuth := range []bool{false, true} {
+		for _, tc := range []struct {
+			name  string
+			allow bool
+		}{
+			{name: "unchanged", allow: true},
+			{name: "disabled"},
+			{name: "deleted"},
+			{name: "expired"},
+			{name: "credential cooldown"},
+			{name: "managed policy"},
+			{name: "manual scheduling pause", allow: true},
+			{name: "global rate limit", allow: true},
+			{name: "global overload", allow: true},
+			{name: "expired without auto pause", allow: true},
+		} {
+			t.Run(fmt.Sprintf("auth=%t/%s", withAuth, tc.name), func(t *testing.T) {
+				ctx := t.Context()
+				connector, err := pq.NewConnector(dsn)
+				require.NoError(t, err)
+				db := sql.OpenDB(newServerTimingConnector(connector))
+				db.SetMaxOpenConns(4)
+				client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+				t.Cleanup(func() { _ = client.Close() })
+				repo := newAccountRepositoryWithSQL(client, db, nil)
+				parent, err := client.Account.Create().SetName("synthetic fixed snapshot parent").
+					SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeOAuth).
+					SetStatus(service.StatusActive).SetSchedulable(true).
+					SetCredentials(map[string]any{"access_token": "synthetic-parent", "chatgpt_account_id": "synthetic-parent-owner"}).Save(ctx)
+				require.NoError(t, err)
+				child, err := client.Account.Create().SetName("synthetic fixed snapshot shadow").
+					SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeOAuth).
+					SetStatus(service.StatusActive).SetSchedulable(true).
+					SetParentAccountID(parent.ID).SetQuotaDimension("spark").
+					SetCredentials(map[string]any{}).Save(ctx)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					_, _ = db.Exec("DELETE FROM accounts WHERE id=$1", child.ID)
+					_, _ = db.Exec("DELETE FROM accounts WHERE id=$1", parent.ID)
+				})
+				authRepo := &openAIOAuthReauthRepository{db: db}
+				connectionID := uuid.NewString()
+				if tc.name == "managed policy" {
+					require.NoError(t, authRepo.CreateAuthConnection(ctx, &service.OpenAIAuthConnection{
+						ID: connectionID, AccountID: parent.ID, Kind: "codex", Label: "synthetic", Status: "active",
+						Scopes: []string{}, Capabilities: []string{"responses", "chat_completions"}, CredentialsCiphertext: "synthetic-only",
+					}))
+				}
+				selected, err := repo.SchedulingAccount(ctx, child.ID)
+				require.NoError(t, err)
+				tx, err := client.BeginTx(ctx, &sql.TxOptions{Isolation: isolation, ReadOnly: true})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = tx.Rollback() })
+				txCtx := dbent.NewTxContext(ctx, tx)
+				changed := false
+				txCtx = atAuthEgress(txCtx, tx.Client(), 1, func() {
+					var query string
+					switch tc.name {
+					case "disabled":
+						query = "UPDATE accounts SET status='disabled' WHERE id=$1"
+					case "deleted":
+						query = "UPDATE accounts SET deleted_at=clock_timestamp() WHERE id=$1"
+					case "expired":
+						query = "UPDATE accounts SET expires_at=clock_timestamp()-interval '1 hour',auto_pause_on_expired=true WHERE id=$1"
+					case "credential cooldown":
+						query = "UPDATE accounts SET temp_unschedulable_until=clock_timestamp()+interval '1 hour' WHERE id=$1"
+					case "managed policy":
+						selected, err := authRepo.SelectAuthConnection(ctx, parent.ID, connectionID, 1)
+						require.NoError(t, err)
+						require.True(t, selected)
+					case "manual scheduling pause":
+						query = "UPDATE accounts SET schedulable=false WHERE id=$1"
+					case "global rate limit":
+						query = "UPDATE accounts SET rate_limit_reset_at=clock_timestamp()+interval '1 hour' WHERE id=$1"
+					case "global overload":
+						query = "UPDATE accounts SET overload_until=clock_timestamp()+interval '1 hour' WHERE id=$1"
+					case "expired without auto pause":
+						query = "UPDATE accounts SET expires_at=clock_timestamp()-interval '1 hour',auto_pause_on_expired=false WHERE id=$1"
+					}
+					if query != "" {
+						result, err := db.ExecContext(ctx, query, parent.ID)
+						require.NoError(t, err)
+						count, err := result.RowsAffected()
+						require.NoError(t, err)
+						require.EqualValues(t, 1, count)
+					}
+					changed = true
+				})
+				var auth *service.OpenAIOAuthReauthService
+				if withAuth {
+					auth = service.NewOpenAIOAuthReauthService(authRepo, authBudgetAccounts{repo}, nil, nil, nil, false, nil, nil)
+				}
+				transport := &gatewayChatOfflineUpstream{wantToken: "synthetic-parent"}
+				svc := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, &config.Config{}, nil, nil, nil, nil, nil, transport, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, service.WithOpenAIAuthConnections(auth))
+				t.Cleanup(svc.StopOpenAICodexTicketHarvester)
+				timer := servertiming.New(time.Now())
+				requestCtx := servertiming.WithCollector(txCtx, timer)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/v1/chat/completions", nil)
+				result, err := svc.ForwardAsChatCompletions(requestCtx, c, selected, []byte(`{"model":"gpt-5.3-codex-spark","messages":[{"role":"user","content":"hello"}],"stream":true}`), "", "")
+				timing := timer.HeaderValue(time.Now(), "")
+				require.True(t, changed, "the parent edit runs after admission at the physical send boundary")
+				require.Contains(t, timing, `desc="queries=4"`, "forward error: %v", err)
+				if tc.allow {
+					require.NoErrorf(t, err, "path=%s auth=%s inner=%v calls=%d", transport.lastPath, transport.lastAuth, transport.lastErr, transport.calls.Load())
+					require.NotNil(t, result)
+					require.EqualValues(t, 1, transport.calls.Load())
+					return
+				}
+				require.Zero(t, transport.calls.Load())
+				if tc.name == "managed policy" {
+					require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(err))
+				} else {
+					var denied *service.OpenAITurnAdmissionError
+					require.ErrorAs(t, err, &denied)
+					require.Equal(t, "account_ineligible", denied.Reason)
+				}
+			})
+		}
 	}
 }
 

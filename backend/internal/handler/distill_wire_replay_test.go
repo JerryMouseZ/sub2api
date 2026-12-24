@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -649,12 +648,6 @@ func TestDistillWireReplay(t *testing.T) {
 	require.Contains(t, []string{"W1", "W2"}, c.regime)
 	require.Contains(t, []string{"oauth", "apikey"}, c.account)
 	distillRun(t, c)
-}
-
-func distillCPUSeconds(t *testing.T) float64 {
-	var usage syscall.Rusage
-	require.NoError(t, syscall.Getrusage(syscall.RUSAGE_SELF, &usage))
-	return float64(usage.Utime.Nano()+usage.Stime.Nano()) / 1e9
 }
 
 func distillRun(t *testing.T, c distillConfig) {

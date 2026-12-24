@@ -21,12 +21,59 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
 func TestOpenAIAuthConnectionSQLBudgetIntegration(t *testing.T) {
 	testOpenAIAuthConnectionSQLBudget(t, integrationDSN)
+}
+
+func TestOpenAIAuthConnectionFixedSnapshotEgressIntegration(t *testing.T) {
+	for _, isolation := range []sql.IsolationLevel{sql.LevelRepeatableRead, sql.LevelSerializable} {
+		t.Run(isolation.String(), func(t *testing.T) {
+			testOpenAIAuthConnectionSQLBudget(t, integrationDSN, isolation)
+		})
+	}
+}
+
+func TestOpenAIAuthConnectionEgressHonorsExpirationSetting(t *testing.T) {
+	ctx := t.Context()
+	a, err := integrationEntClient.Account.Create().SetName("synthetic egress expiration").
+		SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeAPIKey).
+		SetStatus(service.StatusActive).SetSchedulable(true).SetExpiresAt(time.Now().Add(-time.Hour)).
+		SetAutoPauseOnExpired(false).SetCredentials(map[string]any{"api_key": "synthetic"}).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = integrationDB.Exec("DELETE FROM accounts WHERE id=$1", a.ID) })
+	auth := &openAIOAuthReauthRepository{db: integrationDB}
+	id := uuid.NewString()
+	require.NoError(t, auth.CreateAuthConnection(ctx, &service.OpenAIAuthConnection{
+		ID: id, AccountID: a.ID, Kind: "api_key", Label: "synthetic", Status: "active",
+		Scopes: []string{}, Capabilities: []string{"responses"}, CredentialsCiphertext: "synthetic",
+	}))
+	for _, managed := range []bool{false, true} {
+		if managed {
+			_, err = integrationDB.ExecContext(ctx, "INSERT INTO openai_auth_connection_policies(account_id,enabled) VALUES($1,true)", a.ID)
+			require.NoError(t, err)
+		}
+		for _, autoPause := range []bool{false, true} {
+			_, err = integrationEntClient.Account.UpdateOneID(a.ID).SetAutoPauseOnExpired(autoPause).Save(ctx)
+			require.NoError(t, err)
+			connectionID, revision := "", int64(0)
+			if managed {
+				connectionID, revision = id, 1
+			}
+			err = checkAuthConnectionEgress(ctx, integrationDB, a.ID, connectionID, revision)
+			if autoPause {
+				var denied *service.OpenAITurnAdmissionError
+				require.ErrorAs(t, err, &denied)
+				require.Equal(t, "account_ineligible", denied.Reason)
+			} else {
+				require.NoError(t, err)
+			}
+		}
+	}
 }
 
 func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
@@ -339,5 +386,89 @@ func TestGatewayChatCommittedPause(t *testing.T) {
 				require.Equal(t, "account_ineligible", denied.Reason)
 			}
 		})
+	}
+}
+
+func TestGatewayChatFixedSnapshotAuthorizationEgress(t *testing.T) {
+	for _, isolation := range []sql.IsolationLevel{sql.LevelRepeatableRead, sql.LevelSerializable} {
+		for _, tc := range []struct {
+			name                  string
+			auth, local, activate bool
+		}{
+			{name: "relay remains unmanaged"},
+			{name: "relay committed activation", activate: true},
+			{name: "relay transaction activation", local: true, activate: true},
+			{name: "auth relay remains unmanaged", auth: true},
+			{name: "auth relay committed activation", auth: true, activate: true},
+			{name: "auth relay transaction activation", auth: true, local: true, activate: true},
+		} {
+			t.Run(isolation.String()+"/"+tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				connector, err := pq.NewConnector(integrationDSN)
+				require.NoError(t, err)
+				db := sql.OpenDB(connector)
+				db.SetMaxOpenConns(4)
+				client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+				t.Cleanup(func() { _ = client.Close() })
+				repo := newAccountRepositoryWithSQL(client, db, nil)
+				group, err := client.Group.Create().SetName("fixed snapshot relay authorization").
+					SetPlatform(service.PlatformOpenAI).SetStatus(service.StatusActive).Save(ctx)
+				require.NoError(t, err)
+				account, err := client.Account.Create().SetName("synthetic fixed snapshot relay").
+					SetPlatform(service.PlatformGateway).SetType(service.AccountTypeGateway).
+					SetStatus(service.StatusActive).SetSchedulable(true).
+					SetCredentials(map[string]any{"upstream_kind": "sub2api", "base_url": "https://gateway.invalid", "api_key": "synthetic-only"}).Save(ctx)
+				require.NoError(t, err)
+				_, err = client.AccountGroup.Create().SetAccountID(account.ID).SetGroupID(group.ID).Save(ctx)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					_, _ = db.Exec("DELETE FROM account_groups WHERE account_id=$1", account.ID)
+					_, _ = db.Exec("DELETE FROM accounts WHERE id=$1", account.ID)
+					_, _ = db.Exec("DELETE FROM groups WHERE id=$1", group.ID)
+				})
+				tx, err := client.BeginTx(ctx, &sql.TxOptions{Isolation: isolation, ReadOnly: !tc.local})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = tx.Rollback() })
+				txCtx := dbent.NewTxContext(ctx, tx)
+				selected, policy, err := repo.GatewayRequestAccount(txCtx, account.ID, group.ID)
+				require.NoError(t, err)
+				txCtx = service.WithGatewayOpenAISelection(context.WithValue(txCtx, ctxkey.Group, policy), "gpt-5.4", "gpt-5.4")
+				activated := false
+				if tc.activate {
+					txCtx = atAuthEgress(txCtx, tx.Client(), 2, func() {
+						const query = "INSERT INTO openai_auth_connection_policies(account_id,enabled) VALUES ($1,true)"
+						if tc.local {
+							_, err = tx.ExecContext(ctx, query, account.ID)
+						} else {
+							_, err = db.ExecContext(ctx, query, account.ID)
+						}
+						require.NoError(t, err)
+						activated = true
+					})
+				}
+				var auth *service.OpenAIOAuthReauthService
+				if tc.auth {
+					auth = service.NewOpenAIOAuthReauthService(NewOpenAIOAuthReauthRepository(db), nil, nil, nil, nil, false, nil, nil)
+				}
+				transport := &gatewayChatOfflineUpstream{}
+				svc := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, &config.Config{}, nil, nil, nil, nil, nil, transport, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, service.WithOpenAIAuthConnections(auth))
+				t.Cleanup(svc.StopOpenAICodexTicketHarvester)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Set("api_key", &service.APIKey{GroupID: &group.ID})
+				c.Request = httptest.NewRequestWithContext(txCtx, http.MethodPost, "/v1/chat/completions", nil)
+				_, err = svc.ForwardAsChatCompletions(txCtx, c, selected, []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":true}`), "", "")
+				require.Equal(t, tc.activate, activated)
+				if tc.activate {
+					require.Error(t, err)
+					require.Zero(t, transport.calls.Load())
+					if !tc.local {
+						require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(err))
+					}
+					return
+				}
+				require.NoError(t, err)
+				require.EqualValues(t, 1, transport.calls.Load())
+			})
+		}
 	}
 }

@@ -556,6 +556,8 @@ func structuredInputRetryTestAccount() *Account {
 		Name:        "raw-openai-apikey",
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
 		Concurrency: 1,
 		Credentials: map[string]any{"api_key": "sk-test", "base_url": "http://upstream.example"},
 		Extra:       map[string]any{openai_compat.ExtraKeyResponsesSupported: true},

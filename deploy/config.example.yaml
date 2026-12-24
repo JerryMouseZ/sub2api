@@ -845,8 +845,8 @@ gateway:
     db_fallback_timeout_seconds: 0
     # 受控回源限流（实例级 QPS），0 表示不限制
     db_fallback_max_qps: 0
-    # OpenAI 发送前账户快照的进程内缓存 TTL（秒）；0 表示关闭。
-    # 启用后账户停用、换组或代理变更最坏可延迟该时长生效。
+    # 旧嵌入调用方的 OpenAI 准入缓存 TTL（秒），0 表示关闭。
+    # 正式网关、Gateway 账号、区域读取和事务内准入始终重新读取有效状态。
     openai_turn_admission_cache_ttl_seconds: 0
     # outbox 轮询周期（秒）
     outbox_poll_interval_seconds: 1

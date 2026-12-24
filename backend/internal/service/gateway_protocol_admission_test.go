@@ -95,6 +95,39 @@ func TestGatewayProtocolAdmissionAllFamiliesKeepOneIdentity(t *testing.T) {
 	}
 }
 
+type countingRegionalGatewayAdmissionReader struct {
+	account *Account
+	group   *Group
+	calls   int
+}
+
+func (*countingRegionalGatewayAdmissionReader) GetLocalSnapshot(context.Context, SchedulerBucket) ([]*Account, bool, error) {
+	return nil, false, nil
+}
+
+func (r *countingRegionalGatewayAdmissionReader) GatewayRequestAccount(_ context.Context, accountID, groupID int64) (*Account, *Group, error) {
+	r.calls++
+	if accountID != r.account.ID || groupID != r.group.ID {
+		return nil, nil, ErrGatewayAccountGroup
+	}
+	return r.account, r.group, nil
+}
+
+func TestRegionalGatewayFinalAdmissionReusesFreshGroupSnapshot(t *testing.T) {
+	repo, ctx := gatewayProtocolFixture(PlatformOpenAI)
+	ctx = WithGatewayOpenAISelection(ctx, "gpt-5.4", "gpt-5.4")
+	selected, err := gatewayProtocolAccountFromSnapshot(ctx, repo.account, repo.account, repo.group, "openai", "gpt-5.4")
+	require.NoError(t, err)
+	reader := &countingRegionalGatewayAdmissionReader{account: repo.account, group: repo.group}
+	snapshot := &SchedulerSnapshotService{localSnapshotReader: reader}
+	svc := &OpenAIGatewayService{schedulerSnapshot: snapshot}
+
+	_, err = svc.latestOpenAITurnAccountForGroup(ctx, selected, repo.group.ID, true)
+
+	require.NoError(t, err)
+	require.Equal(t, 1, reader.calls, "one regional account/group snapshot serves both current authorization checks")
+}
+
 func TestGatewayProtocolAdmissionRejectsUnboundWrongTargetAndOAuth(t *testing.T) {
 	for _, scenario := range []string{"no-context", "unbound", "wrong-target", "oauth-only", "disabled-group", "disabled-account", "unschedulable", "unresolved-composite", "invalid-url", "model-group", "model-account", "wrong-protocol", "legacy-replacement"} {
 		t.Run(scenario, func(t *testing.T) {

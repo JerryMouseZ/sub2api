@@ -140,13 +140,9 @@ func (s *APIKeyService) captureAgentBillingTerms(ctx context.Context, userID, gr
 	key := agentBillingKey{userID, groupID}
 	terms, err := s.agentBilling.get(ctx, key, func(fetchCtx context.Context) (*AgentBillingSnapshot, bool, error) {
 		terms, err := reader.GetAgentBillingTerms(fetchCtx, userID, groupID)
-		if err != nil {
-			return nil, false, err
-		}
-		// Only ordinary billing may outlive the flight. Agent and subsite
-		// rates must reflect edits and revocations on other replicas.
-		cacheable := terms == nil
-		return terms, cacheable, nil
+		// A nil result can become agent pricing on another replica before the
+		// next request. Share only overlapping reads, including ordinary billing.
+		return terms, false, err
 	})
 	return cloneAgentBillingTerms(terms), err
 }

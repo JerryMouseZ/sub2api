@@ -2037,8 +2037,9 @@ type GatewaySchedulingConfig struct {
 	DbFallbackTimeoutSeconds int `mapstructure:"db_fallback_timeout_seconds"`
 	// 受控回源限流（实例级 QPS），0 表示不限制
 	DbFallbackMaxQPS int `mapstructure:"db_fallback_max_qps"`
-	// OpenAI 请求发送前账户快照的进程内缓存 TTL（秒），0 表示关闭。
-	// 启用后账户停用、换组或代理变更最坏可延迟该时长生效。
+	// 兼容旧调用方的 OpenAI 准入缓存 TTL（秒），0 表示关闭。
+	// 正式网关构造器、Gateway 账号、区域读取和事务内准入均使用最新快照。
+	// 仅未要求强制最新准入的旧嵌入调用方使用此缓存，其账号变更可延迟该时长生效。
 	OpenAITurnAdmissionCacheTTLSeconds int `mapstructure:"openai_turn_admission_cache_ttl_seconds"`
 
 	// Outbox 轮询与滞后阈值配置

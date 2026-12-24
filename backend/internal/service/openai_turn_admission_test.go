@@ -40,7 +40,7 @@ type snapshotTurnAdmissionRepo struct {
 
 func (r *snapshotTurnAdmissionRepo) GetOpenAITurnAdmissionSnapshot(context.Context, int64, int64) (*OpenAITurnAdmissionSnapshot, error) {
 	r.snapshotReads++
-	return &OpenAITurnAdmissionSnapshot{Account: r.account, Parent: r.parent, RequiresIndependentPauseCheck: r.fixed}, r.err
+	return &OpenAITurnAdmissionSnapshot{Account: r.account, Parent: r.parent, RequiresIndependentPauseCheck: r.fixed, AuthPolicyProjected: true}, r.err
 }
 
 func (r *snapshotTurnAdmissionRepo) AIOpsRuntime(_ context.Context, ids []int64) (map[int64]AIOpsRuntime, error) {
@@ -164,7 +164,7 @@ func TestOpenAITurnAdmissionLocalCache(t *testing.T) {
 	require.Equal(t, 2, repo.reads)
 }
 
-func TestOpenAITurnAdmissionSnapshotPreservesConfiguredCacheTTL(t *testing.T) {
+func TestOpenAITurnAdmissionSnapshotPreservesLegacyCacheTTL(t *testing.T) {
 	for _, ttl := range []int{0, 300} {
 		t.Run(fmt.Sprintf("ttl_%d", ttl), func(t *testing.T) {
 			selected := ticketTestAccount(981 + int64(ttl))
@@ -197,6 +197,21 @@ func TestOpenAITurnAdmissionSnapshotPreservesConfiguredCacheTTL(t *testing.T) {
 			require.Equal(t, 2, repo.pauseReads)
 		})
 	}
+}
+
+func TestOpenAITurnAdmissionProductionReadsFreshWithConfiguredTTL(t *testing.T) {
+	selected := ticketTestAccount(984)
+	selected.GroupIDs = []int64{9}
+	repo := &snapshotTurnAdmissionRepo{turnAdmissionRepo: &turnAdmissionRepo{account: selected}}
+	cfg := &config.Config{}
+	cfg.Gateway.Scheduling.OpenAITurnAdmissionCacheTTLSeconds = 300
+	svc := &OpenAIGatewayService{accountRepo: repo, cfg: cfg, requireLatestTurnAdmission: true}
+	for i := 0; i < 2; i++ {
+		_, err := svc.latestOpenAITurnAccountForGroup(t.Context(), selected, 9, true)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 2, repo.snapshotReads)
+	require.Zero(t, repo.reads)
 }
 
 func TestOpenAITurnAdmissionExplicitGroupRejectsRemovedMembership(t *testing.T) {
@@ -585,6 +600,16 @@ func TestOpenAITurnAdmissionFreshSnapshot(t *testing.T) {
 
 func (r *snapshotTurnAdmissionRepo) CommittedAccountPaused(context.Context, int64) (bool, error) {
 	return r.committedPause, r.committedErr
+}
+
+func (r *snapshotTurnAdmissionRepo) CheckCommittedAuthConnectionEgress(context.Context, int64, string, int64) error {
+	if r.committedErr != nil {
+		return r.committedErr
+	}
+	if r.committedPause {
+		return denyOpenAITurn("account_ineligible")
+	}
+	return nil
 }
 
 func TestOpenAITurnAdmissionFixedSnapshotBypassesTTL(t *testing.T) {

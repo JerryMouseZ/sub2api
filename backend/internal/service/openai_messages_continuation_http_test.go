@@ -436,14 +436,15 @@ func TestForwardAsAnthropicHTTP_DefaultReplayGuardStillTrims(t *testing.T) {
 
 type continuationHTTPAdmissionRepo struct {
 	AccountRepository
-	account *Account
-	reads   atomic.Int32
-	entered chan struct{}
-	release chan struct{}
+	account         *Account
+	blocked         atomic.Bool
+	recoveryPending func() bool
+	entered         chan struct{}
+	release         chan struct{}
 }
 
 func (r *continuationHTTPAdmissionRepo) GetOpenAITurnAdmission(ctx context.Context, _ int64) (*Account, *Account, error) {
-	if r.reads.Add(1) == 2 {
+	if r.recoveryPending() && r.blocked.CompareAndSwap(false, true) {
 		close(r.entered)
 		select {
 		case <-r.release:
@@ -465,6 +466,9 @@ func TestForwardAsAnthropicHTTP_RecoveryOnceDespiteConcurrentRebinding(t *testin
 		_, _ = io.WriteString(w, `{"error":{"message":"The previous response is unavailable for continuation. Resend the complete conversation context."}}`)
 	})
 	repo := &continuationHTTPAdmissionRepo{account: f.account, entered: make(chan struct{}), release: make(chan struct{})}
+	repo.recoveryPending = func() bool {
+		return len(f.captured()) > 0 && f.svc.getOpenAICompatSessionResponseID(context.Background(), nil, f.account, continuationHTTPKey) == ""
+	}
 	f.svc.accountRepo = repo
 	var once sync.Once
 	release := func() { once.Do(func() { close(repo.release) }) }

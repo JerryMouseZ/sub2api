@@ -46,6 +46,30 @@ type legacyAuthConnectionEgressChecker interface {
 	CheckLegacyAuthConnectionEgress(context.Context, int64) error
 }
 
+type committedAuthConnectionEgressChecker interface {
+	CheckCommittedAuthConnectionEgress(context.Context, int64, string, int64) error
+}
+
+func (s *OpenAIGatewayService) checkCommittedAuthConnectionEgress(ctx context.Context, account *Account) error {
+	if !account.requiresCommittedPauseCheck {
+		return nil
+	}
+	var source any = s.accountRepo
+	if s.excelOAuthReauth != nil {
+		source = s.excelOAuthReauth.repo
+		if primary, ok := s.accountRepo.(interface {
+			GatewayAdmissionChecksAuthPolicy(OpenAIOAuthReauthRepository) bool
+		}); ok && primary.GatewayAdmissionChecksAuthPolicy(s.excelOAuthReauth.repo) {
+			source = s.accountRepo
+		}
+	}
+	checker, ok := source.(committedAuthConnectionEgressChecker)
+	if !ok {
+		return denyOpenAITurn("latest_state_unavailable")
+	}
+	return authConnectionFenceError(ctx, checker.CheckCommittedAuthConnectionEgress(ctx, account.ID, account.AuthConnectionID, account.AuthConnectionRevision))
+}
+
 func legacySelectionChanged() error {
 	return infraerrors.Conflict("OPENAI_CONNECTION_SELECTION_CHANGED", "Account authorization selection changed; retry with the current connection")
 }
@@ -55,6 +79,16 @@ func legacySelectionChanged() error {
 func (s *OpenAIGatewayService) checkAccountEgressEligibilityFallback(ctx context.Context, a *Account) error {
 	local := s.schedulerSnapshot != nil && s.schedulerSnapshot.localSnapshotReader != nil
 	reader, combined := s.accountRepo.(OpenAITurnAdmissionSnapshotReader)
+	_, legacyReader := s.accountRepo.(OpenAITurnAdmissionReader)
+	if !local && !combined && !legacyReader && !s.requireLatestTurnAdmission &&
+		(a == nil || a.gatewayProtocolSource == nil) {
+		// Lightweight direct-call clients without an authoritative repository
+		// use the same supplied-account check as admission and test fixtures.
+		if a == nil || !a.IsSchedulable() || a.PerformancePaused {
+			return denyOpenAITurn("account_ineligible")
+		}
+		return nil
+	}
 	if !local {
 		if checker, ok := s.accountRepo.(legacyAuthConnectionEgressChecker); ok && (s.excelOAuthReauth == nil || !combined) {
 			return checker.CheckLegacyAuthConnectionEgress(ctx, a.ID)
@@ -185,13 +219,11 @@ func (s *OpenAIGatewayService) fenceAuthConnectionEgress(ctx context.Context, re
 	if a == nil || (a.AuthConnectionID == "" && !a.IsOpenAI()) {
 		return nil
 	}
-	// Proxy selection or a priority wait can outlive the final admission.
-	// Unmanaged relays need the same pause veto before every send.
-	if err := s.checkCommittedPause(ctx, a); err != nil {
-		return err
+	if a.requiresCommittedPauseCheck && a.PerformancePaused {
+		return denyOpenAITurn("account_ineligible")
 	}
 	auth := s.excelOAuthReauth
-	if auth == nil && a.AuthConnectionID == "" && a.gatewayProtocolSource != nil && consumePreSendGatewayAdmission(ctx, a.ID) {
+	if !a.requiresCommittedPauseCheck && auth == nil && a.AuthConnectionID == "" && a.gatewayProtocolSource != nil && consumePreSendGatewayAdmission(ctx, a.ID) {
 		return nil
 	}
 	ctx = openAIAuthReadContext(ctx, s.accountRepo)
@@ -200,13 +232,19 @@ func (s *OpenAIGatewayService) fenceAuthConnectionEgress(ctx context.Context, re
 	if a.AuthConnectionID == "" {
 		if auth != nil {
 			if checker, ok := auth.repo.(legacyAuthConnectionEgressChecker); ok {
-				return authConnectionFenceError(ctx, checker.CheckLegacyAuthConnectionEgress(readCtx, a.ID))
+				if err := checker.CheckLegacyAuthConnectionEgress(readCtx, a.ID); err != nil {
+					return authConnectionFenceError(ctx, err)
+				}
+				return s.checkCommittedAuthConnectionEgress(ctx, a)
 			}
 			if err := auth.validateAuthConnectionPolicy(readCtx, a); err != nil {
 				return authConnectionFenceError(ctx, err)
 			}
 		}
-		return authConnectionFenceError(ctx, s.checkAccountEgressEligibilityFallback(readCtx, a))
+		if err := s.checkAccountEgressEligibilityFallback(readCtx, a); err != nil {
+			return authConnectionFenceError(ctx, err)
+		}
+		return s.checkCommittedAuthConnectionEgress(ctx, a)
 	}
 	if auth == nil {
 		return errors.New("authorization connection fence unavailable")
@@ -228,6 +266,9 @@ func (s *OpenAIGatewayService) fenceAuthConnectionEgress(ctx context.Context, re
 		if err := s.checkAccountEgressEligibilityFallback(readCtx, a); err != nil {
 			return authConnectionFenceError(ctx, err)
 		}
+	}
+	if err := s.checkCommittedAuthConnectionEgress(ctx, a); err != nil {
+		return err
 	}
 	if req != nil {
 		req.Header.Del("Cookie")

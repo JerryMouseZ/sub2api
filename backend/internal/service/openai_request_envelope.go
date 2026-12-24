@@ -23,9 +23,11 @@ type OpenAIRequestEnvelope struct {
 	OutputConfigEffort, ThinkingType, ExplicitRequestedEffort                          string
 	ServiceTierErr                                                                     error
 	ModelValid, Stream, StreamValid, StoreIsFalse, MessagesPlainTextOnly               bool
+	gatewayModelNeedsFallback                                                          bool
 	HasInput, HasMessages, HasTools, HasFunctions, HasReasoning, HasReasoningEffort    bool
 	HasOutputConfig, HasServiceTier, HasPromptCacheKey, HasPreviousResponseID          bool
 	HasConversation, HasMetadata, HasClientMetadata, HasPersistentReasoning            bool
+	reasoningPolicyAmbiguous                                                           bool
 	policyEfforts                                                                      [3]string
 	hasToolEntries, hasResponse, persistentObject, object                              bool
 	chat                                                                               chatValidatedIndex
@@ -94,6 +96,7 @@ func (e *OpenAIRequestEnvelope) readField(name string, v gjson.Result) {
 	case "model":
 		e.Model = envelopeScalar(v.Str)
 		e.ModelValid = v.Type == gjson.String && e.Model != ""
+		e.gatewayModelNeedsFallback = e.gatewayModelNeedsFallback || strings.ContainsRune(v.Raw, '\\') || !utf8.ValidString(v.Str)
 		e.TrimmedModel = strings.TrimSpace(e.Model)
 	case "stream":
 		e.Stream = v.Type == gjson.True
@@ -111,7 +114,8 @@ func (e *OpenAIRequestEnvelope) readField(name string, v gjson.Result) {
 	case "input":
 		e.HasInput = true
 		e.InputSpan = span
-		_, latest := latestInputArrayEffort(v, nil)
+		_, latest, ambiguous := latestInputArrayEffortAndAmbiguity(v, nil)
+		e.reasoningPolicyAmbiguous = e.reasoningPolicyAmbiguous || ambiguous
 		e.ExplicitRequestedEffort = envelopeScalar(latest)
 	case "messages":
 		e.HasMessages = true
@@ -134,6 +138,10 @@ func (e *OpenAIRequestEnvelope) readField(name string, v gjson.Result) {
 	case "reasoning":
 		e.HasReasoning = true
 		e.ReasoningEffortField = e.readEffort(0, v.Get("effort"))
+		if v.IsObject() {
+			_, ambiguous := reasoningPolicyObjectEffort(jsonMetaBytes(v.Raw))
+			e.reasoningPolicyAmbiguous = e.reasoningPolicyAmbiguous || ambiguous
+		}
 		p := v.Get("experimental.persistent")
 		e.HasPersistentReasoning = p.Exists()
 		e.persistentObject = p.IsObject()
@@ -143,6 +151,9 @@ func (e *OpenAIRequestEnvelope) readField(name string, v gjson.Result) {
 	case "output_config":
 		e.HasOutputConfig = true
 		e.OutputConfigEffort = e.readEffort(2, v.Get("effort"))
+		if v.IsObject() && jsonMetaHasDuplicateField(jsonMetaBytes(v.Raw), "effort") {
+			e.reasoningPolicyAmbiguous = true
+		}
 	case "thinking":
 		e.ThinkingType = scalar(v.Get("type"))
 	case "store":
@@ -275,6 +286,9 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 		child := plain
 		if e != nil && e.object {
 			escaped = escaped || strings.Contains(key, `\`)
+			if strings.EqualFold(key, "model") && (key != "model" || seen&1 != 0) {
+				e.gatewayModelNeedsFallback = true
+			}
 			if key == "input" && e.HasInput ||
 				key == "reasoning" && e.HasReasoning ||
 				key == "reasoning_effort" && e.HasReasoningEffort ||
@@ -341,6 +355,7 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 	}
 	if escaped {
 		*e = OpenAIRequestEnvelope{bodyPtr: e.bodyPtr, bodyLen: e.bodyLen, StreamValid: true, object: true}
+		e.gatewayModelNeedsFallback = true
 		root := parseRawJSONView(body)
 		for _, name := range envelopeFields {
 			if v := root.Get(name); v.Exists() {
@@ -364,6 +379,7 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 			persistent := root.Get("reasoning.experimental.persistent")
 			e.HasPersistentReasoning = persistent.Exists()
 			e.persistentObject = persistent.IsObject()
+			e.reasoningPolicyAmbiguous = hasAmbiguousReasoningPolicyFields(body)
 		} else {
 			e.ExplicitRequestedEffort = firstNonEmpty(e.ExplicitRequestedEffort, e.ReasoningEffortField, e.FlatReasoningEffort, e.OutputConfigEffort)
 		}

@@ -149,6 +149,7 @@ func TestOpenAIJSONMetaDuplicateEffortPolicy(t *testing.T) {
 
 func TestOpenAIJSONMetaRejectsAmbiguousEffortFields(t *testing.T) {
 	for _, raw := range []string{
+		"{\"model\":\"gpt-5\",\"input\":[{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}}],\"input\":[{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"high\"}}]}",
 		"{\"model\":\"gpt-5\",\"reasoning\":{},\"reasoning\":{\"effort\":\"high\"},\"input\":\"ok\"}",
 		"{\"model\":\"gpt-5\",\"reasoning\":{\"effort\":\"low\",\"effort\":\"high\"}}",
 		"{\"model\":\"gpt-5\",\"reasoning_effort\":\"low\",\"reasoning_effort\":\"high\"}",
@@ -159,6 +160,7 @@ func TestOpenAIJSONMetaRejectsAmbiguousEffortFields(t *testing.T) {
 		body := []byte(raw)
 		env, ok := ParseOpenAIRequestEnvelope(body)
 		require.True(t, ok, raw)
+		require.True(t, env.reasoningPolicyAmbiguous, raw)
 		ctx := WithOpenAIRequestEnvelope(t.Context(), env)
 		out, changed, err := ApplyOpenAIReasoningEffortPolicyWithContext(ctx, body, "medium", nil, ReasoningEffortOverLimitDowngrade, "")
 		require.ErrorAs(t, err, new(*ReasoningEffortPolicyAmbiguousError), raw)
@@ -170,6 +172,55 @@ func TestOpenAIJSONMetaRejectsAmbiguousEffortFields(t *testing.T) {
 	body := []byte("{\"model\":\"gpt-5\",\"reasoning\":{},\"reasoning\":{\"effort\":\"high\"}}")
 	_, _, err := ApplyOpenAIReasoningEffortPolicyWithContext(t.Context(), body, "", nil, ReasoningEffortOverLimitDowngrade, "")
 	require.NoError(t, err)
+
+	body = []byte(`{"model":"gpt-5","input":[{"type":"message","reasoning":{"effort":"low","effort":"high"}}]}`)
+	env, ok := ParseOpenAIRequestEnvelope(body)
+	require.True(t, ok)
+	require.False(t, env.reasoningPolicyAmbiguous, "duplicate effort in a non-configuration input item is unrelated to the policy")
+	ctx := WithOpenAIRequestEnvelope(t.Context(), env)
+	_, _, err = ApplyOpenAIReasoningEffortPolicyWithContext(ctx, body, "medium", nil, ReasoningEffortOverLimitDowngrade, "")
+	require.NoError(t, err)
+}
+
+func TestChatRequestContextModelUsesParsedEnvelope(t *testing.T) {
+	body := []byte("{\"model\":\"gpt-5.4\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
+	ctx, model := chatRequestContext(t.Context(), nil, body)
+	require.Equal(t, "gpt-5.4", model)
+	require.NotNil(t, OpenAIRequestEnvelopeFor(ctx, body))
+
+	duplicate := []byte("{\"model\":\"gpt-5.4\",\"model\":\"o3\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
+	env, valid := ParseOpenAIRequestEnvelope(duplicate)
+	require.True(t, valid)
+	require.True(t, env.gatewayModelNeedsFallback)
+	_, model = chatRequestContext(WithOpenAIRequestEnvelope(t.Context(), env), nil, duplicate)
+	require.Equal(t, "gpt-5.4", model, "observation keeps the envelope's first-match model")
+	require.Equal(t, "o3", gatewayProtocolBodyModel(duplicate), "gateway selection retains its decoder semantics")
+
+	escapedDuplicate := []byte("{\"model\":\"gpt-5.4\",\"mo\\u0064el\":\"o3\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}")
+	env, valid = ParseOpenAIRequestEnvelope(escapedDuplicate)
+	require.True(t, valid)
+	require.True(t, env.gatewayModelNeedsFallback)
+	_, model = chatRequestContext(WithOpenAIRequestEnvelope(t.Context(), env), nil, escapedDuplicate)
+	require.Equal(t, "gpt-5.4", model)
+	require.Equal(t, "o3", gatewayProtocolBodyModel(escapedDuplicate))
+
+	caseVariant := bytes.Replace(duplicate, []byte("model"), []byte("MODEL"), 1)
+	env, valid = ParseOpenAIRequestEnvelope(caseVariant)
+	require.True(t, valid)
+	require.True(t, env.gatewayModelNeedsFallback)
+	require.Equal(t, "o3", gatewayProtocolBodyModel(caseVariant))
+
+	invalidUTF8 := bytes.Replace(body, []byte("gpt-5.4"), []byte{'g', 'p', 't', '-', 0xff}, 1)
+	env, valid = ParseOpenAIRequestEnvelope(invalidUTF8)
+	require.True(t, valid)
+	require.True(t, env.gatewayModelNeedsFallback)
+	require.Equal(t, "gpt-\ufffd", gatewayProtocolBodyModel(invalidUTF8))
+
+	unpairedSurrogate := bytes.Replace(body, []byte("gpt-5.4"), []byte("gpt-\\ud800\\u0041"), 1)
+	env, valid = ParseOpenAIRequestEnvelope(unpairedSurrogate)
+	require.True(t, valid)
+	require.True(t, env.gatewayModelNeedsFallback)
+	require.Equal(t, "gpt-\ufffdA", gatewayProtocolBodyModel(unpairedSurrogate))
 }
 
 func TestOpenAIJSONMetaDuplicateToolsKeepPositions(t *testing.T) {

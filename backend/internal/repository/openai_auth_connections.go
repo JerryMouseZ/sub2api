@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -70,19 +71,30 @@ func (r *openAIOAuthReauthRepository) GetAuthConnection(ctx context.Context, acc
 	return scanAuthConnection(rows)
 }
 
-// Check the scheduled row (including a shadow child or gateway relay), not
-// its credential parent. Both sends use the caller's primary transaction when shared.
+// Check the scheduled row and a shadow parent's credential usability. The
+// parent's global limits and scheduling switch remain independent of the child.
 const authEgressEligible = `a.id=$1 AND a.deleted_at IS NULL AND a.status='active' AND a.schedulable
-	AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
+	AND (NOT a.auto_pause_on_expired OR a.expires_at IS NULL OR a.expires_at > clock_timestamp())
 	AND (a.overload_until IS NULL OR a.overload_until <= clock_timestamp())
 	AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= clock_timestamp())
 	AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
 	AND NOT EXISTS (SELECT 1 FROM account_performance_monitors m WHERE m.account_id=a.id AND m.paused)
-	AND NOT EXISTS (SELECT 1 FROM ai_ops_controls o WHERE o.account_id=a.id AND o.ai_paused)`
+	AND NOT EXISTS (SELECT 1 FROM ai_ops_controls o WHERE o.account_id=a.id AND o.ai_paused)
+	AND (a.parent_account_id IS NULL OR EXISTS (
+		SELECT 1 FROM accounts parent WHERE parent.id=a.parent_account_id
+		AND parent.deleted_at IS NULL AND parent.parent_account_id IS NULL
+		AND parent.platform='openai' AND parent.type='oauth' AND parent.status='active'
+		AND (NOT parent.auto_pause_on_expired OR parent.expires_at IS NULL OR parent.expires_at>clock_timestamp())
+		AND (parent.temp_unschedulable_until IS NULL OR parent.temp_unschedulable_until<=clock_timestamp())
+	))`
 
 func (r *openAIOAuthReauthRepository) CheckLegacyAuthConnectionEgress(ctx context.Context, accountID int64) error {
+	return checkLegacyAuthConnectionEgress(ctx, r.authReader(ctx), accountID)
+}
+
+func checkLegacyAuthConnectionEgress(ctx context.Context, reader sqlQueryer, accountID int64) error {
 	var managed bool
-	err := scanSingleRow(ctx, r.authReader(ctx), `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id=a.id AND p.enabled)
+	err := scanSingleRow(ctx, reader, `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id IN (a.id,a.parent_account_id) AND p.enabled)
 		FROM accounts a WHERE `+authEgressEligible, []any{accountID}, &managed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &service.OpenAITurnAdmissionError{Reason: "account_ineligible"}
@@ -97,8 +109,12 @@ func (r *openAIOAuthReauthRepository) CheckLegacyAuthConnectionEgress(ctx contex
 }
 
 func (r *openAIOAuthReauthRepository) ValidateManagedAuthConnectionSend(ctx context.Context, accountID int64, id string, revision int64) error {
+	return validateManagedAuthConnectionSend(ctx, r.authReader(ctx), accountID, id, revision)
+}
+
+func validateManagedAuthConnectionSend(ctx context.Context, reader sqlQueryer, accountID int64, id string, revision int64) error {
 	var managed, parentValid, found, valid bool
-	err := scanSingleRow(ctx, r.authReader(ctx), `SELECT
+	err := scanSingleRow(ctx, reader, `SELECT
 		EXISTS (SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id=$1 AND p.enabled),
 		a.platform='openai' AND a.parent_account_id IS NULL AND a.type IN ('oauth','apikey'),
 		c.id IS NOT NULL,
@@ -123,6 +139,24 @@ func (r *openAIOAuthReauthRepository) ValidateManagedAuthConnectionSend(ctx cont
 	default:
 		return nil
 	}
+}
+
+// A fixed transaction snapshot cannot see a later policy edit or registration
+// revocation. The committed veto always reads this repository's primary pool.
+func (r *openAIOAuthReauthRepository) CheckCommittedAuthConnectionEgress(ctx context.Context, accountID int64, id string, revision int64) error {
+	if r.db == nil || (r.authReader(ctx) != r.db && r.db.Stats().MaxOpenConnections == 1) {
+		return errors.New("independent authorization read unavailable")
+	}
+	read, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return checkAuthConnectionEgress(read, r.db, accountID, id, revision)
+}
+
+func checkAuthConnectionEgress(ctx context.Context, reader sqlQueryer, accountID int64, id string, revision int64) error {
+	if id == "" {
+		return checkLegacyAuthConnectionEgress(ctx, reader, accountID)
+	}
+	return validateManagedAuthConnectionSend(ctx, reader, accountID, id, revision)
 }
 
 func (r *openAIOAuthReauthRepository) ListAuthConnections(ctx context.Context, id int64) ([]*service.OpenAIAuthConnection, error) {

@@ -4,6 +4,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -153,4 +154,32 @@ func TestJSONMetaScanChatObservation(t *testing.T) {
 	effort, ok := observationEffort(ctx)
 	require.True(t, ok)
 	require.Equal(t, "high", effort)
+}
+
+func BenchmarkGatewayChatRequestModelSelection1370KB(b *testing.B) {
+	body := distillBenchmarkBody(b)
+	env, ok := ParseOpenAIRequestEnvelope(body)
+	if !ok || !env.ModelValid {
+		b.Fatal("expected a valid benchmark request")
+	}
+	ctx := WithOpenAIRequestEnvelope(context.Background(), env)
+	b.Run("json_unmarshal", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(body)))
+		for b.Loop() {
+			if gatewayProtocolBodyModel(body) != "gpt-5.4" {
+				b.Fatal("model changed")
+			}
+		}
+	})
+	b.Run("cached_envelope", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(body)))
+		for b.Loop() {
+			_, model := chatRequestContext(ctx, nil, body)
+			if model != "gpt-5.4" {
+				b.Fatal("model changed")
+			}
+		}
+	})
 }

@@ -65,13 +65,16 @@ func (r *blockingIngressRepo) GetAgentBillingTerms(ctx context.Context, _, group
 }
 
 func TestAgentBillingAndTeamsCallerCancellation(t *testing.T) {
-	for _, name := range []string{"CaptureAgentBillingTerms", "IsTeamsEnabled"} {
+	for _, name := range []string{"CaptureAgentBillingTerms", "OrdinaryBillingTerms", "IsTeamsEnabled"} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				repo := &blockingIngressRepo{release: make(chan struct{})}
+				repo := &blockingIngressRepo{release: make(chan struct{}), ordinary: name == "OrdinaryBillingTerms"}
 				keys := service.NewAPIKeyService(nil, nil, nil, nil, repo, nil, nil)
 				lookup := func(ctx context.Context) (bool, error) {
 					terms, err := keys.CaptureAgentBillingTerms(ctx, 7, 11)
+					if repo.ordinary {
+						return terms == nil, err
+					}
 					return terms != nil && terms.GroupID == 11 && terms.SellMultiplier == 1.25, err
 				}
 				if name == "IsTeamsEnabled" {
@@ -108,7 +111,7 @@ func TestAgentBillingAndTeamsCallerCancellation(t *testing.T) {
 				if name == "IsTeamsEnabled" {
 					require.EqualValues(t, 3, repo.reads.Load(), "each live caller reads the setting")
 				} else {
-					require.EqualValues(t, 2, repo.reads.Load(), "active terms are shared only during the flight")
+					require.EqualValues(t, 2, repo.reads.Load(), "overlapping billing reads share one flight and later completed reads are fresh")
 				}
 			})
 		})
@@ -153,24 +156,29 @@ func TestIngressCacheFreshness(t *testing.T) {
 				require.NoError(t, lookup())
 				require.EqualValues(t, 2, repo.reads.Load(), "a slow read cannot start a new TTL on completion")
 				require.NoError(t, lookup())
-				require.EqualValues(t, 2, repo.reads.Load(), "the fast replacement is cached")
+				if name == "AgentBilling" {
+					require.EqualValues(t, 3, repo.reads.Load(), "ordinary billing is rechecked after each completed flight")
+				} else {
+					require.EqualValues(t, 2, repo.reads.Load(), "the fast replacement is cached")
+				}
 				time.Sleep(time.Second)
+				reads := repo.reads.Load()
 				repo.release = make(chan struct{})
 				go func() { err = lookup() }()
 				synctest.Wait()
-				require.EqualValues(t, 3, repo.reads.Load())
+				require.EqualValues(t, reads+1, repo.reads.Load())
 				require.NoError(t, settings.Set(ctx, service.SettingKeyAgentResellerEnabled, "true"))
 				first := repo.release
 				repo.release = make(chan struct{})
 				close(first)
 				synctest.Wait()
-				require.EqualValues(t, 4, repo.reads.Load(), "the old waiter must retry after invalidation")
+				require.EqualValues(t, reads+2, repo.reads.Load(), "the old waiter must retry after invalidation")
 				time.Sleep(1100 * time.Millisecond)
 				close(repo.release)
 				synctest.Wait()
 				require.NoError(t, err, "the slow retry still serves its caller")
 				require.NoError(t, lookup())
-				require.EqualValues(t, 5, repo.reads.Load(), "the slow retry must not be cached")
+				require.EqualValues(t, reads+3, repo.reads.Load(), "the slow retry must not be cached")
 			})
 		})
 	}
@@ -370,9 +378,9 @@ func TestIngressMiddlewareSQLBudget(t *testing.T) {
 			})
 		}
 		require.NoError(t, sites.SaveCollaborationSettings(ctx, service.CollaborationSettings{SubsitesEnabled: true}))
-		checkCustomer := func(count int, sale float64) {
+		checkCustomer := func(sale float64) {
 			t.Helper()
-			checkIngressSQL(t, count, func(ctx context.Context) {
+			checkIngressSQL(t, 1, func(ctx context.Context) {
 				got, err := keys.CaptureAgentBillingTerms(ctx, customer.ID, group.ID)
 				require.NoError(t, err)
 				if sale == 0 {
@@ -382,26 +390,99 @@ func TestIngressMiddlewareSQLBudget(t *testing.T) {
 				require.Equal(t, &service.AgentBillingSnapshot{AgentUserID: agent.ID, GroupID: group.ID, PurchaseMultiplier: .6, SellMultiplier: sale, CustomerRateMultiplier: .8}, got)
 			})
 		}
-		checkCustomer(1, 0)
-		checkCustomer(0, 0)
+		checkCustomer(0)
 		require.NoError(t, affiliates.BindInviterByCode(ctx, customer.ID, "AGENT"))
-		checkCustomer(1, .9)
+		checkCustomer(.9)
 		require.NoError(t, affiliates.AdminSetAgentGroupEnabled(ctx, agent.ID, group.ID, false))
-		checkCustomer(1, 0)
-		checkCustomer(0, 0)
+		checkCustomer(0)
 		require.NoError(t, affiliates.AdminSetAgentGroupEnabled(ctx, agent.ID, group.ID, true))
-		checkCustomer(1, .9)
+		checkCustomer(.9)
 
 		// Server startup installs this callback after collaboration is wired.
 		var updates int
 		settings.SetOnUpdateCallback(func() { updates++ })
 		defer settings.SetOnUpdateCallback(nil)
 		require.NoError(t, settings.Set(ctx, service.SettingKeyAgentResellerEnabled, "false"))
-		checkCustomer(1, 0)
-		checkCustomer(0, 0)
+		checkCustomer(0)
 		require.NoError(t, settings.UpdateSettings(ctx, &service.SystemSettings{AgentResellerEnabled: true}))
 		require.Equal(t, 2, updates)
-		checkCustomer(1, .9)
+		checkCustomer(.9)
+
+		// A second service instance has its own cache and therefore does not
+		// receive local invalidation. A prior ordinary-rate result must not
+		// mask an agent relationship or active sell multiplier written there.
+		remoteKeys := service.NewAPIKeyService(nil, nil, nil, nil, NewUserGroupRateRepository(db), nil, nil)
+		remoteAffiliates := service.NewAffiliateService(NewAffiliateRepository(client, fixture), settings, remoteKeys, nil)
+		remoteAgent := mustCreateUser(t, client, &service.User{})
+		lowCustomer := mustCreateUser(t, client, &service.User{})
+		highCustomer := mustCreateUser(t, client, &service.User{})
+		highGroup := mustCreateGroup(t, client, &service.Group{Name: fmt.Sprintf("agent-high-%d", time.Now().UnixNano()), RateMultiplier: 1.25})
+		require.NoError(t, remoteAffiliates.AdminUpdateUserAffCode(ctx, remoteAgent.ID, "REMOTE"))
+		scenarios := []struct {
+			customer int64
+			groupID  int64
+			purchase float64
+			sell     float64
+			rate     float64
+		}{
+			{lowCustomer.ID, group.ID, .5, .8, group.RateMultiplier},
+			{highCustomer.ID, highGroup.ID, .6, 1.2, highGroup.RateMultiplier},
+		}
+		for _, scenario := range scenarios {
+			checkIngressSQL(t, 1, func(ctx context.Context) {
+				terms, err := keys.CaptureAgentBillingTerms(ctx, scenario.customer, scenario.groupID)
+				require.NoError(t, err)
+				require.Nil(t, terms)
+			})
+		}
+		require.NoError(t, remoteAffiliates.AdminSetAgentEnabled(ctx, remoteAgent.ID, true))
+		require.NoError(t, remoteAffiliates.AdminSetAgentPurchaseMultiplier(ctx, remoteAgent.ID, group.ID, .5))
+		require.NoError(t, remoteAffiliates.SetMyAgentSellMultiplier(ctx, remoteAgent.ID, group.ID, .8))
+		require.NoError(t, remoteAffiliates.AdminSetAgentPurchaseMultiplier(ctx, remoteAgent.ID, highGroup.ID, .6))
+		require.NoError(t, remoteAffiliates.SetMyAgentSellMultiplier(ctx, remoteAgent.ID, highGroup.ID, 1.2))
+		for _, scenario := range scenarios {
+			require.NoError(t, remoteAffiliates.BindInviterByCode(ctx, scenario.customer, "REMOTE"))
+			checkIngressSQL(t, 1, func(ctx context.Context) {
+				terms, err := keys.CaptureAgentBillingTerms(ctx, scenario.customer, scenario.groupID)
+				require.NoError(t, err)
+				require.Equal(t, &service.AgentBillingSnapshot{
+					AgentUserID: remoteAgent.ID, GroupID: scenario.groupID,
+					PurchaseMultiplier: scenario.purchase, SellMultiplier: scenario.sell,
+					CustomerRateMultiplier: scenario.rate,
+				}, terms)
+			})
+		}
+
+		// The same APIKeyService first observes an inactive agent, then an
+		// administrator reactivates that user inside the original cache window.
+		// The request must capture the active sale multiplier immediately.
+		inactiveAgent := mustCreateUser(t, client, &service.User{})
+		inactiveCustomer := mustCreateUser(t, client, &service.User{})
+		localAffiliates := service.NewAffiliateService(NewAffiliateRepository(client, fixture), settings, keys, nil)
+		require.NoError(t, localAffiliates.AdminSetAgentEnabled(ctx, inactiveAgent.ID, true))
+		require.NoError(t, localAffiliates.AdminUpdateUserAffCode(ctx, inactiveAgent.ID, "LOCALAGENT"))
+		require.NoError(t, localAffiliates.AdminSetAgentPurchaseMultiplier(ctx, inactiveAgent.ID, group.ID, .4))
+		require.NoError(t, localAffiliates.SetMyAgentSellMultiplier(ctx, inactiveAgent.ID, group.ID, 1.3))
+		require.NoError(t, localAffiliates.BindInviterByCode(ctx, inactiveCustomer.ID, "LOCALAGENT"))
+		admin := service.NewAdminService(&config.Config{}, NewUserRepository(client, db), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, client, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		_, err = admin.UpdateUser(ctx, inactiveAgent.ID, &service.UpdateUserInput{Status: service.StatusDisabled})
+		require.NoError(t, err)
+		checkIngressSQL(t, 1, func(ctx context.Context) {
+			terms, err := keys.CaptureAgentBillingTerms(ctx, inactiveCustomer.ID, group.ID)
+			require.NoError(t, err)
+			require.Nil(t, terms)
+		})
+		_, err = admin.UpdateUser(ctx, inactiveAgent.ID, &service.UpdateUserInput{Status: service.StatusActive})
+		require.NoError(t, err)
+		checkIngressSQL(t, 1, func(ctx context.Context) {
+			terms, err := keys.CaptureAgentBillingTerms(ctx, inactiveCustomer.ID, group.ID)
+			require.NoError(t, err)
+			require.Equal(t, &service.AgentBillingSnapshot{
+				AgentUserID: inactiveAgent.ID, GroupID: group.ID, PurchaseMultiplier: .4,
+				SellMultiplier: 1.3, CustomerRateMultiplier: group.RateMultiplier,
+			}, terms)
+		})
+
 		for _, tc := range []struct {
 			id   int64
 			want *service.AgentBillingSnapshot
@@ -410,12 +491,8 @@ func TestIngressMiddlewareSQLBudget(t *testing.T) {
 			{customer.ID, &service.AgentBillingSnapshot{AgentUserID: agent.ID, GroupID: group.ID, PurchaseMultiplier: .6, SellMultiplier: .9, CustomerRateMultiplier: .8}},
 			{tenant.ID, &service.AgentBillingSnapshot{AgentUserID: user.ID, GroupID: group.ID, SubsiteID: &siteID, PurchaseMultiplier: .7, SellMultiplier: 1.1, CustomerRateMultiplier: 1.25}},
 		} {
-			counts := []int{1, 0, 0}
-			if tc.want != nil {
-				counts = []int{1, 1, 1}
-			}
-			for _, count := range counts {
-				checkIngressSQL(t, count, func(ctx context.Context) {
+			for range 2 {
+				checkIngressSQL(t, 1, func(ctx context.Context) {
 					got, err := keys.CaptureAgentBillingTerms(ctx, tc.id, group.ID)
 					require.NoError(t, err)
 					require.Equal(t, tc.want, got)
@@ -455,12 +532,11 @@ func TestIngressMiddlewareSQLBudget(t *testing.T) {
 
 		// Simulate another replica changing an active rate and disabling the agent.
 		exec("UPDATE agent_group_rates SET sell_multiplier=1.2 WHERE agent_user_id=$1", agent.ID)
-		checkCustomer(1, 1.2)
+		checkCustomer(1.2)
 		exec("UPDATE user_affiliates SET is_agent=false WHERE user_id=$1", agent.ID)
-		checkCustomer(1, 0)
-		checkCustomer(0, 0)
+		checkCustomer(0)
 		require.NoError(t, affiliates.AdminSetAgentEnabled(ctx, agent.ID, true))
-		checkCustomer(1, 1.2)
+		checkCustomer(1.2)
 	})
 
 	t.Run("Subsite host invalidation", func(t *testing.T) {
@@ -526,8 +602,8 @@ func TestIngressMiddlewareSQLBudget(t *testing.T) {
 		for _, enabled := range []bool{false, true} {
 			require.NoError(t, sites.SaveCollaborationSettings(ctx, service.CollaborationSettings{TeamsEnabled: enabled}))
 			checkIngressSQL(t, 2, run) // unknown host and ordinary terms
-			checkIngressSQL(t, 0, run)
-			checkIngressSQL(t, 1, func(ctx context.Context) {
+			checkIngressSQL(t, 1, run) // ordinary billing terms are not cached across requests
+			checkIngressSQL(t, 2, func(ctx context.Context) {
 				run(ctx)
 				req, done, err := keys.BeginTeamRequest(ctx, key)
 				defer done()

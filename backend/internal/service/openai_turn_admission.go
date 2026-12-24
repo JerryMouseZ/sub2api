@@ -377,6 +377,9 @@ func (s *OpenAIGatewayService) readOpenAITurnAccount(
 	latest := selected
 	var parent *Account
 	var snapshot *OpenAITurnAdmissionSnapshot
+	var regionalGatewayGroup *Group
+	var regionalGatewayGroupID int64
+	regionalGatewayRead := false
 	authoritativeRead := false
 	if s.schedulerSnapshot != nil && s.schedulerSnapshot.localSnapshotReader != nil {
 		// A regional reader is authoritative for every pre-send recheck. Its TTL
@@ -389,7 +392,9 @@ func (s *OpenAIGatewayService) readOpenAITurnAccount(
 			if reader == nil {
 				return nil, denyOpenAITurn("latest_state_unavailable")
 			}
-			latest, _, err = reader.GatewayRequestAccount(ctx, selected.ID, scope.groupID)
+			latest, regionalGatewayGroup, err = reader.GatewayRequestAccount(ctx, selected.ID, scope.groupID)
+			regionalGatewayGroupID = scope.groupID
+			regionalGatewayRead = err == nil
 		} else {
 			latest, err = s.schedulerSnapshot.GetAccount(ctx, selected.ID)
 		}
@@ -506,22 +511,26 @@ func (s *OpenAIGatewayService) readOpenAITurnAccount(
 			liveGroup = snapshot.LiveGroup
 		} else {
 			// Legacy and regional readers still need the separate policy read.
-			reader := gatewayAccountReader(s.accountRepo, s.schedulerSnapshot)
-			if reader == nil || !authoritativeRead {
-				return nil, denyOpenAITurn("latest_state_unavailable")
-			}
 			group, _ := ctx.Value(ctxkey.Group).(*Group)
 			if group == nil || (enforceGroup && group.ID != groupID) {
 				return nil, denyOpenAITurn("group_membership_changed")
 			}
-			var current *Account
-			var err error
-			current, liveGroup, err = reader.GatewayRequestAccount(ctx, selected.ID, group.ID)
-			if err != nil {
-				return nil, &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
-			}
-			if _, err := gatewayProtocolAccountFromSnapshot(ctx, selected, current, liveGroup, "openai", gatewayModel); err != nil {
-				return nil, &OpenAITurnAdmissionError{Reason: "account_ineligible", cause: err}
+			if regionalGatewayRead && regionalGatewayGroupID == group.ID {
+				liveGroup = regionalGatewayGroup
+			} else {
+				reader := gatewayAccountReader(s.accountRepo, s.schedulerSnapshot)
+				if reader == nil || !authoritativeRead {
+					return nil, denyOpenAITurn("latest_state_unavailable")
+				}
+				var current *Account
+				var err error
+				current, liveGroup, err = reader.GatewayRequestAccount(ctx, selected.ID, group.ID)
+				if err != nil {
+					return nil, &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
+				}
+				if _, err := gatewayProtocolAccountFromSnapshot(ctx, selected, current, liveGroup, "openai", gatewayModel); err != nil {
+					return nil, &OpenAITurnAdmissionError{Reason: "account_ineligible", cause: err}
+				}
 			}
 		}
 		view, err := gatewayProtocolAccountFromSnapshot(ctx, selected, latest, liveGroup, "openai", gatewayModel)

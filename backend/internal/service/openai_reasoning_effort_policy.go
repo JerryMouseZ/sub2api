@@ -580,7 +580,16 @@ func applyReasoningEffortPolicy(env *OpenAIRequestEnvelope, body []byte, modelOv
 	if len(body) == 0 || (!hasMax && (gpt63PersistentOnly || len(mappings) == 0)) {
 		return body, false, nil
 	}
-	if hasAmbiguousReasoningPolicyFields(jsonMetaBytes(openAIRequestPayloadView(body).Raw)) {
+	checkAmbiguity := env == nil || env.hasResponse || env.HasReasoning || env.HasReasoningEffort || env.HasOutputConfig || env.HasInput
+	ambiguousPolicyFields := false
+	if checkAmbiguity {
+		if env != nil && env.MatchesBody(body) {
+			ambiguousPolicyFields = env.reasoningPolicyAmbiguous
+		} else {
+			ambiguousPolicyFields = hasAmbiguousReasoningPolicyFields(jsonMetaBytes(openAIRequestPayloadView(body).Raw))
+		}
+	}
+	if ambiguousPolicyFields {
 		return body, false, &ReasoningEffortPolicyAmbiguousError{}
 	}
 	requestModel := strings.TrimSpace(modelOverride)

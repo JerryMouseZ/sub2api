@@ -239,83 +239,132 @@ func jsonMetaBytes(raw string) []byte {
 }
 
 func hasAmbiguousReasoningObject(raw []byte) bool {
-	if jsonMetaHasDuplicateField(raw, "effort") || jsonMetaHasDuplicateField(raw, "experimental") {
-		return true
+	_, ambiguous := reasoningPolicyObjectEffort(raw)
+	return ambiguous
+}
+
+func reasoningPolicyObjectEffort(raw []byte) (string, bool) {
+	effortCount := 0
+	experimentalCount := 0
+	var effort string
+	var experimental []byte
+	valid := walkJSONMeta(raw, func(member jsonMetaMember) {
+		switch member.key {
+		case "effort":
+			effortCount++
+			if effortCount == 1 {
+				effort = strings.TrimSpace(parseRawJSONView(member.raw).Str)
+			}
+		case "experimental":
+			experimentalCount++
+			if experimentalCount == 1 {
+				experimental = member.raw
+			}
+		}
+	})
+	ambiguous := len(raw) > 0 && raw[0] == '{' && (!valid || effortCount > 1 || experimentalCount > 1)
+	if len(experimental) > 0 && jsonMetaHasDuplicateField(experimental, "persistent") {
+		ambiguous = true
 	}
-	experimental := jsonMetaField(raw, "experimental")
-	return len(experimental) > 0 && jsonMetaHasDuplicateField(experimental, "persistent")
+	return effort, ambiguous
 }
 
 func hasAmbiguousResponsesInputEffort(raw []byte) bool {
+	_, _, ambiguous := latestInputArrayEffortRaw(raw, nil)
+	return ambiguous
+}
+
+func latestInputArrayEffortAndAmbiguity(input gjson.Result, accept func(string) bool) (int, string, bool) {
+	if !input.IsArray() {
+		return -1, "", false
+	}
+	return latestInputArrayEffortRaw(jsonMetaBytes(input.Raw), accept)
+}
+
+func latestInputArrayEffortRaw(raw []byte, accept func(string) bool) (int, string, bool) {
+	if len(raw) == 0 || (raw[0] != '[' && raw[0] != '{') {
+		return -1, "", false
+	}
+	last, effort := -1, ""
 	ambiguous := false
-	valid := walkJSONMeta(raw, func(item jsonMetaMember) {
-		if ambiguous || len(item.raw) == 0 || item.raw[0] != '{' {
-			return
+	scanItem := func(item jsonMetaMember, selectEffort bool) bool {
+		if len(item.raw) == 0 || item.raw[0] != '{' {
+			return true
 		}
 		typeCount, reasoningCount := 0, 0
 		configurationUpdate := false
-		var reasoningObjects [][]byte
+		itemEffort := ""
+		nestedAmbiguous := false
 		validItem := walkJSONMeta(item.raw, func(member jsonMetaMember) {
 			switch member.key {
 			case "type":
 				typeCount++
-				configurationUpdate = configurationUpdate || parseRawJSONView(member.raw).Str == responsesConfigurationUpdate
+				value := parseRawJSONView(member.raw).Str
+				configurationUpdate = configurationUpdate || value == responsesConfigurationUpdate
 			case "reasoning":
 				reasoningCount++
-				reasoningObjects = append(reasoningObjects, member.raw)
+				value, objectAmbiguous := reasoningPolicyObjectEffort(member.raw)
+				if reasoningCount == 1 {
+					itemEffort = value
+				}
+				nestedAmbiguous = nestedAmbiguous || objectAmbiguous
 			}
 		})
-		if !validItem || !configurationUpdate {
-			return
+		if !validItem {
+			return false
 		}
-		ambiguous = typeCount > 1 || reasoningCount > 1
-		for _, reasoning := range reasoningObjects {
-			ambiguous = ambiguous || hasAmbiguousReasoningObject(reasoning)
+		if !configurationUpdate {
+			return true
+		}
+		if typeCount > 1 || reasoningCount > 1 {
+			ambiguous = true
+		}
+		if nestedAmbiguous {
+			ambiguous = true
+		}
+		if selectEffort && itemEffort != "" && (accept == nil || accept(itemEffort)) {
+			last, effort = item.index, itemEffort
+		}
+		return true
+	}
+	if raw[0] == '{' {
+		if !scanItem(jsonMetaMember{index: 0, raw: raw}, false) {
+			return -1, "", false
+		}
+		return -1, "", ambiguous
+	}
+	itemsValid := true
+	valid := walkJSONMeta(raw, func(item jsonMetaMember) {
+		if itemsValid && !scanItem(item, true) {
+			itemsValid = false
 		}
 	})
-	return valid && ambiguous
+	return last, effort, valid && itemsValid && ambiguous
 }
 
 func hasAmbiguousReasoningPolicyFields(body []byte) bool {
-	counts := map[string]int{"input": 0, "reasoning": 0, "reasoning_effort": 0, "output_config": 0}
-	var reasoningObjects, outputConfigs, inputs [][]byte
+	var seen uint8
+	ambiguous := false
 	valid := walkJSONMeta(body, func(member jsonMetaMember) {
-		if _, tracked := counts[member.key]; tracked {
-			counts[member.key]++
+		if ambiguous {
+			return
 		}
+		var bit uint8
 		switch member.key {
 		case "reasoning":
-			reasoningObjects = append(reasoningObjects, member.raw)
+			bit = 1
+			ambiguous = hasAmbiguousReasoningObject(member.raw)
+		case "reasoning_effort":
+			bit = 2
 		case "output_config":
-			outputConfigs = append(outputConfigs, member.raw)
+			bit = 4
+			ambiguous = jsonMetaHasDuplicateField(member.raw, "effort")
 		case "input":
-			inputs = append(inputs, member.raw)
+			bit = 8
+			ambiguous = hasAmbiguousResponsesInputEffort(member.raw)
 		}
+		ambiguous = ambiguous || bit != 0 && seen&bit != 0
+		seen |= bit
 	})
-	if !valid {
-		return false
-	}
-	for key, count := range counts {
-		if key != "input" && count > 1 {
-			return true
-		}
-	}
-	for _, reasoning := range reasoningObjects {
-		if hasAmbiguousReasoningObject(reasoning) {
-			return true
-		}
-	}
-	for _, outputConfig := range outputConfigs {
-		if jsonMetaHasDuplicateField(outputConfig, "effort") {
-			return true
-		}
-	}
-	inputEffortIsAmbiguous := false
-	for _, input := range inputs {
-		if hasAmbiguousResponsesInputEffort(input) {
-			inputEffortIsAmbiguous = true
-			break
-		}
-	}
-	return counts["input"] > 1 && inputEffortIsAmbiguous || inputEffortIsAmbiguous
+	return valid && ambiguous
 }

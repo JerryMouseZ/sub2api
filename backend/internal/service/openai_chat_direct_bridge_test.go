@@ -16,6 +16,36 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestDirectChatValidatedEnvelopeMatchesIndependentParser(t *testing.T) {
+	for _, content := range []string{
+		"\"plain ASCII\"",
+		"\"中文\\n引号\\\"和反斜杠\\\\\"",
+		"\"escaped \\u0041 and \\ud83d\\ude00\"",
+		"\"literal \\\\u0041\"",
+		"[{\"type\":\"text\",\"text\":\"content array\"}]",
+	} {
+		body := []byte("{\"model\":\"gpt-5.4\",\"messages\":[{\"role\":\"user\",\"content\":" + content + "}]}")
+		env, valid := ParseOpenAIRequestEnvelope(body)
+		require.True(t, valid, content)
+		want, err := directChatRequest(nil, body, "standard")
+		require.NoError(t, err, content)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		SetOpenAIRequestEnvelope(c, env)
+		got, err := directChatRequest(c, body, "standard")
+		require.NoError(t, err, content)
+		require.Equal(t, want.request, got.request, content)
+		header, err := apicompat.ChatCompletionsToResponsesWithoutInput(&got.request, 0)
+		require.NoError(t, err)
+		encoded, err := json.Marshal(directChatHeader{ResponsesRequest: header})
+		require.NoError(t, err)
+		actualWire, err := marshalDirectChatMessages(encoded, got.request.Messages, false, got.plainStringsValidated)
+		require.NoError(t, err)
+		expectedWire, err := marshalDirectChatMessages(encoded, want.request.Messages, false, want.plainStringsValidated)
+		require.NoError(t, err)
+		require.JSONEq(t, string(expectedWire), string(actualWire), content)
+	}
+}
+
 func TestDirectChatCacheIsolation(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	body := []byte(`{"model":"public","messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"},{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"python"}}]},{"role":"tool","tool_call_id":"call_1","content":"ok"}]} `)

@@ -126,7 +126,7 @@ func (tc routingMatrixCase) account() *Account {
 	}
 	return &Account{
 		ID: 801, Name: "routing-matrix", Platform: tc.platform, Type: tc.accountType,
-		Concurrency: 1, Credentials: credentials, Extra: extra,
+		Status: StatusActive, Schedulable: true, Concurrency: 1, Credentials: credentials, Extra: extra,
 	}
 }
 

@@ -123,6 +123,16 @@ func normalizeOpenAIRequestLocaleTimezone(ctx context.Context, account *Account,
 	}
 	before := make([]*string, 0)
 	after := make([]*string, 0)
+	webSearchBefore := make([]*string, 0)
+	webSearchAfter := make([]*string, 0)
+	type timezoneJSONRewrite struct {
+		target   gjson.Result
+		path     string
+		value    string
+		logIndex int
+		web      bool
+	}
+	rewrites := make([]timezoneJSONRewrite, 0)
 	matched := 0
 	replaced := 0
 	invalidEnvironment := false
@@ -146,13 +156,7 @@ func normalizeOpenAIRequestLocaleTimezone(ctx context.Context, account *Account,
 			}
 			prior, current = &loggedPrevious, &loggedPrevious
 			if reason == "replaced" {
-				if updated, err := sjson.SetBytes(body, path, next); err == nil {
-					body = updated
-					current = &timezone
-					replaced++
-				} else {
-					invalidEnvironment = true
-				}
+				rewrites = append(rewrites, timezoneJSONRewrite{target: text, path: path, value: next, logIndex: len(before)})
 			}
 		}
 		before = append(before, prior)
@@ -177,8 +181,6 @@ func normalizeOpenAIRequestLocaleTimezone(ctx context.Context, account *Account,
 			}
 		}
 	}
-	webSearchBefore := make([]*string, 0)
-	webSearchAfter := make([]*string, 0)
 	tools := gjson.GetBytes(body, "tools")
 	if tools.IsArray() {
 		for index, tool := range tools.Array() {
@@ -195,14 +197,61 @@ func normalizeOpenAIRequestLocaleTimezone(ctx context.Context, account *Account,
 				}
 				current := loggedPrevious
 				if previous != timezone {
-					if updated, err := sjson.SetBytes(body, "tools."+strconv.Itoa(index)+".user_location.timezone", timezone); err == nil {
-						body = updated
-						current = timezone
-						replaced++
-					}
+					rewrites = append(rewrites, timezoneJSONRewrite{
+						target: value, path: "tools." + strconv.Itoa(index) + ".user_location.timezone",
+						value: timezone, logIndex: len(webSearchBefore), web: true,
+					})
 				}
 				webSearchBefore = append(webSearchBefore, &loggedPrevious)
 				webSearchAfter = append(webSearchAfter, &current)
+			}
+		}
+	}
+	if len(rewrites) > 0 {
+		edits := make([]jsonSpanEdit, 0, len(rewrites))
+		spansValid := true
+		for _, rewrite := range rewrites {
+			encoded, err := sjson.SetBytes(nil, "value", rewrite.value)
+			if err != nil {
+				spansValid = false
+				break
+			}
+			raw := parseRawJSONView(encoded).Get("value").Raw
+			edit, ok := newJSONSpanEdit(rewrite.target, raw)
+			if !ok {
+				spansValid = false
+				break
+			}
+			edits = append(edits, edit)
+		}
+		if spansValid {
+			if updated, ok := applyJSONSpanEdits(body, edits); ok {
+				body = updated
+				for _, rewrite := range rewrites {
+					if rewrite.web {
+						webSearchAfter[rewrite.logIndex] = &timezone
+					} else {
+						after[rewrite.logIndex] = &timezone
+					}
+					replaced++
+				}
+			}
+		}
+		if replaced != len(rewrites) {
+			replaced = 0
+			for _, rewrite := range rewrites {
+				updated, err := sjson.SetBytes(body, rewrite.path, rewrite.value)
+				if err != nil {
+					invalidEnvironment = true
+					continue
+				}
+				body = updated
+				if rewrite.web {
+					webSearchAfter[rewrite.logIndex] = &timezone
+				} else {
+					after[rewrite.logIndex] = &timezone
+				}
+				replaced++
 			}
 		}
 	}

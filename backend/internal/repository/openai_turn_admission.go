@@ -63,6 +63,26 @@ func (r *accountRepository) CommittedAccountPaused(ctx context.Context, id int64
 	return paused, err
 }
 
+// Preserve transaction-local denials while checking the committed grant on a
+// separate connection. This veto shares the bounded route-read budget.
+func (r *accountRepository) CheckCommittedAuthConnectionEgress(ctx context.Context, accountID int64, id string, revision int64) error {
+	db, ok := r.sql.(*sql.DB)
+	if !ok || db == nil || db.Stats().MaxOpenConnections == 1 {
+		return errors.New("independent authorization read unavailable")
+	}
+	read, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	release, err := r.acquireRouteRead(read)
+	done := service.ObserveRouteRead(started, err)
+	if err != nil {
+		return err
+	}
+	defer release()
+	defer done()
+	return checkAuthConnectionEgress(read, db, accountID, id, revision)
+}
+
 // Both projections use readRouteEntities: one statement captures bindings,
 // proxy and both pause sources under the caller's transaction or route permit.
 // Gateway identities cannot have parents and require a live policy instead.
