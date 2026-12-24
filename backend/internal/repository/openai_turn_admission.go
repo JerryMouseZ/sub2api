@@ -32,7 +32,7 @@ func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, 
 		}
 		// Only native OpenAI parents can own managed connections. A gateway
 		// with a conflicting policy must never fall back to its relay key.
-		snapshot.Account, snapshot.LiveGroup, err = r.readSchedulingAccountWhere(ctx, accountID, gatewayGroupID, func(s *entsql.Selector) {
+		snapshot.Account, snapshot.LiveGroup, snapshot.RequiresIndependentPauseCheck, err = r.readSchedulingAccountWhere(ctx, accountID, gatewayGroupID, func(s *entsql.Selector) {
 			dbaccount.IDEQ(accountID)(s)
 			policy := entsql.Dialect(s.Dialect()).Table("openai_auth_connection_policies").As("policy")
 			enabled := entsql.Dialect(s.Dialect()).Select(policy.C("account_id")).From(policy).
@@ -40,7 +40,7 @@ func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, 
 			s.Where(entsql.NotExists(enabled))
 		})
 	} else {
-		snapshot.Account, snapshot.Parent, err = r.GetOpenAITurnAdmission(ctx, accountID)
+		snapshot.Account, snapshot.Parent, snapshot.RequiresIndependentPauseCheck, err = r.readOpenAITurnAdmissionSnapshot(ctx, accountID)
 	}
 	if err != nil {
 		return nil, err
@@ -52,6 +52,11 @@ func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, 
 // The outer Ent query applies the observer and live-account predicates to BOTH.
 // Turn admission needs membership/model restrictions, not group pricing.
 func (r *accountRepository) GetOpenAITurnAdmission(ctx context.Context, id int64) (*service.Account, *service.Account, error) {
+	selected, parent, _, err := r.readOpenAITurnAdmissionSnapshot(ctx, id)
+	return selected, parent, err
+}
+
+func (r *accountRepository) readOpenAITurnAdmissionSnapshot(ctx context.Context, id int64) (*service.Account, *service.Account, bool, error) {
 	entities, err := r.readRouteEntities(ctx, func(s *entsql.Selector) {
 		dialect := entsql.Dialect(s.Dialect())
 		target := dialect.Table(dbaccount.Table).As("target")
@@ -60,41 +65,48 @@ func (r *accountRepository) GetOpenAITurnAdmission(ctx context.Context, id int64
 		s.Where(entsql.In(s.C(dbaccount.FieldID), ids))
 	}, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
+	}
+	if len(entities) == 0 {
+		return nil, nil, false, service.ErrAccountNotFound
+	}
+	needsPauseCheck, err := routeNeedsIndependentPauseCheck(entities[0], r.routeReadUsesTransaction(ctx))
+	if err != nil {
+		return nil, nil, false, err
 	}
 	var selected, parent *dbent.Account
 	for _, m := range entities {
 		if m.ID == id {
 			if selected != nil {
-				return nil, nil, service.ErrAccountNotFound
+				return nil, nil, false, service.ErrAccountNotFound
 			}
 			selected = m
 		} else {
 			if parent != nil {
-				return nil, nil, service.ErrAccountNotFound
+				return nil, nil, false, service.ErrAccountNotFound
 			}
 			parent = m
 		}
 	}
 	if selected == nil {
-		return nil, nil, service.ErrAccountNotFound
+		return nil, nil, false, service.ErrAccountNotFound
 	}
 	a, err := hydrateRouteAccount(selected)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if !a.IsShadow() {
 		if parent != nil {
-			return nil, nil, service.ErrAccountNotFound
+			return nil, nil, false, service.ErrAccountNotFound
 		}
-		return a, nil, nil
+		return a, nil, needsPauseCheck, nil
 	}
 	if parent == nil || parent.ID != *a.ParentAccountID {
-		return nil, nil, service.ErrAccountNotFound
+		return nil, nil, false, service.ErrAccountNotFound
 	}
 	owner, err := hydrateRouteAccount(parent)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return a, owner, nil
+	return a, owner, needsPauseCheck, nil
 }

@@ -977,6 +977,14 @@ func (r *accountRepository) AIOpsRuntime(ctx context.Context, ids []int64) (map[
 	if len(ids) == 0 {
 		return out, nil
 	}
+	started := time.Now()
+	release, err := r.acquireRouteRead(ctx)
+	done := service.ObserveRouteRead(started, err)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	defer done()
 	rows, err := r.sql.QueryContext(ctx, `SELECT a.id,a.concurrency,a.load_factor,a.ai_ops_revision,COALESCE(c.ai_paused,false) FROM accounts a LEFT JOIN ai_ops_controls c ON c.account_id=a.id WHERE a.id=ANY($1) AND a.deleted_at IS NULL`, pq.Array(ids))
 	if err != nil {
 		return nil, err

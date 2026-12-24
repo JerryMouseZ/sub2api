@@ -29,8 +29,9 @@ type OpenAITurnAdmissionSnapshotReader interface {
 }
 
 type OpenAITurnAdmissionSnapshot struct {
-	Account, Parent *Account
-	LiveGroup       *Group
+	Account, Parent               *Account
+	LiveGroup                     *Group
+	RequiresIndependentPauseCheck bool
 }
 
 // OpenAITurnAdmissionError is a local, PRE-SEND rejection, not an upstream
@@ -318,7 +319,8 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 			return nil, denyOpenAITurn("latest_state_unavailable")
 		}
 		authoritativeRead = true
-	} else if reader, ok := s.accountRepo.(OpenAITurnAdmissionSnapshotReader); ok {
+	} else if reader, ok := s.accountRepo.(OpenAITurnAdmissionSnapshotReader); ok &&
+		(gatewayView || s.openAITurnAdmissionCacheTTL() == 0) {
 		var policyID int64
 		if gatewayView {
 			group, _ := ctx.Value(ctxkey.Group).(*Group)
@@ -379,7 +381,8 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 	// Independent AI pauses must be checked at the final send boundary as well
 	// as slot acquisition. The normal account admission cache cannot grant
 	// permission after an AI control transaction paused the selected account.
-	if snapshot == nil && s != nil && s.accountRepo != nil && (s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
+	if (snapshot == nil || snapshot.RequiresIndependentPauseCheck) && s != nil && s.accountRepo != nil &&
+		(s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
 		if guard, ok := s.accountRepo.(interface {
 			AIOpsRuntime(context.Context, []int64) (map[int64]AIOpsRuntime, error)
 		}); ok {

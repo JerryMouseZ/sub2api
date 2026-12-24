@@ -47,6 +47,69 @@ func (u *gatewayChatOfflineUpstream) DoWithTLS(req *http.Request, proxy string, 
 func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
 	t.Run("outer transaction", func(t *testing.T) { testGatewayChatAdmission(t, false) })
 	t.Run("live authorization policy", func(t *testing.T) { testGatewayChatAdmission(t, true) })
+	t.Run("repeatable read observes a committed pause", testRepeatableReadGatewayChatAdmission)
+}
+
+func testRepeatableReadGatewayChatAdmission(t *testing.T) {
+	ctx := t.Context()
+	connector, err := pq.NewConnector(integrationDSN)
+	require.NoError(t, err)
+	db := sql.OpenDB(newServerTimingConnector(connector))
+	db.SetMaxOpenConns(4)
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+	g, err := client.Group.Create().SetName("chat-admission-repeatable-read").SetPlatform(service.PlatformOpenAI).SetStatus(service.StatusActive).Save(ctx)
+	require.NoError(t, err)
+	a, err := client.Account.Create().SetName("synthetic repeatable-read relay").SetPlatform(service.PlatformGateway).
+		SetType(service.AccountTypeGateway).SetStatus(service.StatusActive).SetSchedulable(true).
+		SetCredentials(map[string]any{"upstream_kind": "sub2api", "base_url": "https://gateway.invalid", "api_key": "synthetic-only"}).Save(ctx)
+	require.NoError(t, err)
+	_, err = client.AccountGroup.Create().SetAccountID(a.ID).SetGroupID(g.ID).Save(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.Exec("DELETE FROM ai_ops_controls WHERE account_id=$1", a.ID)
+		_, _ = db.Exec("DELETE FROM account_groups WHERE account_id=$1", a.ID)
+		_, _ = db.Exec("DELETE FROM accounts WHERE id=$1", a.ID)
+		_, _ = db.Exec("DELETE FROM groups WHERE id=$1", g.ID)
+	})
+	tx, err := client.Tx(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	_, err = tx.ExecContext(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+	require.NoError(t, err)
+	txCtx := dbent.NewTxContext(ctx, tx)
+	selected, group, err := repo.GatewayRequestAccount(txCtx, a.ID, g.ID)
+	require.NoError(t, err)
+	txCtx = context.WithValue(txCtx, ctxkey.Group, group)
+	txCtx = service.WithGatewayOpenAISelection(txCtx, "gpt-5.4", "gpt-5.4")
+
+	transport := &gatewayChatOfflineUpstream{}
+	svc := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, &config.Config{}, nil, nil, nil, nil, nil, transport, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+	t.Cleanup(svc.StopOpenAICodexTicketHarvester)
+	reads := 0
+	tx.Client().Account.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+		return ent.QuerierFunc(func(queryCtx context.Context, query ent.Query) (ent.Value, error) {
+			value, queryErr := next.Query(queryCtx, query)
+			reads++
+			if reads == 1 && queryErr == nil {
+				_, pauseErr := db.ExecContext(ctx, "INSERT INTO ai_ops_controls(account_id,ai_paused) VALUES ($1,true)", a.ID)
+				require.NoError(t, pauseErr)
+			}
+			return value, queryErr
+		})
+	}))
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("api_key", &service.APIKey{GroupID: &g.ID})
+	c.Request = httptest.NewRequestWithContext(txCtx, http.MethodPost, "/v1/chat/completions", nil)
+	body := []byte("{\"model\":\"gpt-5.4\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":true}")
+	_, err = svc.ForwardAsChatCompletions(txCtx, c, selected, body, "", "")
+	var denied *service.OpenAITurnAdmissionError
+	require.ErrorAs(t, err, &denied)
+	require.Equal(t, "account_ineligible", denied.Reason)
+	require.Equal(t, 1, reads, "the independent pause query rejects before a second snapshot read")
+	require.Zero(t, transport.calls.Load())
 }
 
 func testGatewayChatAdmission(t *testing.T, withAuth bool) {

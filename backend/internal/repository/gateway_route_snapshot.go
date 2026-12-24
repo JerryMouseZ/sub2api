@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
@@ -18,11 +19,12 @@ import (
 // related projections, never serialize the account (especially credentials)
 // into a second JSON document. A single PostgreSQL statement sees one snapshot.
 const (
-	routePause    = "route_paused"
-	routeLinks    = "route_links"
-	routeProxy    = "route_proxy"
-	routeOrigin   = "route_origin"
-	routePolicies = "route_policies"
+	routePause     = "route_paused"
+	routeLinks     = "route_links"
+	routeProxy     = "route_proxy"
+	routeOrigin    = "route_origin"
+	routePolicies  = "route_policies"
+	routeIsolation = "route_isolation"
 )
 
 // A nil policy ID is used for turn admission (bindings only) and batch reads
@@ -62,7 +64,7 @@ func routeProjection(policyID *int64) predicate.Account {
 // already holding a transaction reuses its connection without a second permit.
 func (r *accountRepository) readRouteEntities(ctx context.Context, filter predicate.Account, policyID *int64) ([]*dbent.Account, error) {
 	reader := r.accountTransactionScope(ctx)
-	_, inTx := reader.sql.(*dbent.Tx)
+	inTx := r.routeReadUsesTransaction(ctx)
 	if dbent.TxFromContext(ctx) == nil && !inTx {
 		started := time.Now()
 		release, err := r.acquireRouteRead(ctx)
@@ -75,8 +77,37 @@ func (r *accountRepository) readRouteEntities(ctx context.Context, filter predic
 	}
 	read, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return observerAccountQuery(read, reader.client.Account.Query()).
-		Where(filter, dbaccount.DeletedAtIsNil(), routeProjection(policyID)).All(read)
+	query := observerAccountQuery(read, reader.client.Account.Query()).
+		Where(filter, dbaccount.DeletedAtIsNil(), routeProjection(policyID))
+	if inTx {
+		query = query.Where(func(s *entsql.Selector) {
+			s.AppendSelectExprAs(entsql.ExprFunc(func(b *entsql.Builder) {
+				b.WriteString("current_setting('transaction_isolation')")
+			}), routeIsolation)
+		})
+	}
+	return query.All(read)
+}
+
+func (r *accountRepository) routeReadUsesTransaction(ctx context.Context) bool {
+	_, inTx := r.accountTransactionScope(ctx).sql.(*dbent.Tx)
+	return inTx || dbent.TxFromContext(ctx) != nil
+}
+
+func routeNeedsIndependentPauseCheck(entity *dbent.Account, inTx bool) (bool, error) {
+	if !inTx {
+		return false, nil
+	}
+	isolation, err := entity.Value(routeIsolation)
+	if err != nil || isolation == nil {
+		return false, err
+	}
+	value, ok := isolation.(string)
+	if !ok {
+		return false, fmt.Errorf("invalid transaction isolation value type %T", isolation)
+	}
+	value = strings.ToLower(strings.TrimSpace(value))
+	return value == "repeatable read" || value == "serializable", nil
 }
 
 func routeJSON(m *dbent.Account, column string, dest any) error {

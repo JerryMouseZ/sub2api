@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,26 @@ type turnAdmissionRepo struct {
 func (r *turnAdmissionRepo) GetOpenAITurnAdmission(context.Context, int64) (*Account, *Account, error) {
 	r.reads++
 	return r.account, r.parent, r.err
+}
+
+type snapshotTurnAdmissionRepo struct {
+	*turnAdmissionRepo
+	snapshotReads int
+	pauseReads    int
+}
+
+func (r *snapshotTurnAdmissionRepo) GetOpenAITurnAdmissionSnapshot(context.Context, int64, int64) (*OpenAITurnAdmissionSnapshot, error) {
+	r.snapshotReads++
+	return &OpenAITurnAdmissionSnapshot{Account: r.account, Parent: r.parent}, r.err
+}
+
+func (r *snapshotTurnAdmissionRepo) AIOpsRuntime(_ context.Context, ids []int64) (map[int64]AIOpsRuntime, error) {
+	r.pauseReads++
+	result := make(map[int64]AIOpsRuntime, len(ids))
+	for _, id := range ids {
+		result[id] = AIOpsRuntime{}
+	}
+	return result, nil
 }
 
 func TestOpenAITurnAdmissionLatestState(t *testing.T) {
@@ -129,6 +150,41 @@ func TestOpenAITurnAdmissionLocalCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, repo.reads, "cache hit must avoid another authoritative read")
 	require.NotEqual(t, "https://mutated.example.invalid", second.Credentials["base_url"])
+}
+
+func TestOpenAITurnAdmissionSnapshotPreservesConfiguredCacheTTL(t *testing.T) {
+	for _, ttl := range []int{0, 300} {
+		t.Run(fmt.Sprintf("ttl_%d", ttl), func(t *testing.T) {
+			selected := ticketTestAccount(981 + int64(ttl))
+			selected.GroupIDs = []int64{9}
+			latest := *selected
+			latest.Credentials = maps.Clone(selected.Credentials)
+			latest.Extra = maps.Clone(selected.Extra)
+			baseRepo := &turnAdmissionRepo{account: &latest}
+			repo := &snapshotTurnAdmissionRepo{turnAdmissionRepo: baseRepo}
+			cfg := &config.Config{}
+			cfg.Gateway.Scheduling.OpenAITurnAdmissionCacheTTLSeconds = ttl
+			svc := &OpenAIGatewayService{accountRepo: repo, cfg: cfg}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			group := int64(9)
+			c.Set("api_key", &APIKey{GroupID: &group})
+
+			_, err := svc.admitOpenAITurn(context.Background(), c, selected, "gpt-6-astra")
+			require.NoError(t, err)
+			_, err = svc.admitOpenAITurn(context.Background(), c, selected, "gpt-6-astra")
+			require.NoError(t, err)
+
+			if ttl == 0 {
+				require.Equal(t, 2, repo.snapshotReads)
+				require.Zero(t, repo.reads)
+				require.Zero(t, repo.pauseReads)
+				return
+			}
+			require.Zero(t, repo.snapshotReads)
+			require.Equal(t, 1, repo.reads)
+			require.Equal(t, 2, repo.pauseReads)
+		})
+	}
 }
 
 func TestOpenAITurnAdmissionExplicitGroupRejectsRemovedMembership(t *testing.T) {
@@ -492,7 +548,6 @@ func TestOpenAITurnAdmissionFreshSnapshot(t *testing.T) {
 	repo := &freshTurnRepo{}
 	repo.errAI = errors.New("unexpected second runtime query")
 	cfg := &config.Config{}
-	cfg.Gateway.Scheduling.OpenAITurnAdmissionCacheTTLSeconds = 300
 	svc := &OpenAIGatewayService{accountRepo: repo, cfg: cfg}
 	for _, step := range []string{"active", "paused", "revoked", "failure"} {
 		next := latest

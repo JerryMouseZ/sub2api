@@ -28,40 +28,45 @@ func (r *accountRepository) SchedulingAccount(ctx context.Context, accountID int
 }
 
 func (r *accountRepository) readSchedulingAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
-	return r.readSchedulingAccountWhere(ctx, accountID, groupID, dbaccount.IDEQ(accountID))
+	a, group, _, err := r.readSchedulingAccountWhere(ctx, accountID, groupID, dbaccount.IDEQ(accountID))
+	return a, group, err
 }
 
-func (r *accountRepository) readSchedulingAccountWhere(ctx context.Context, accountID, groupID int64, filter predicate.Account) (*service.Account, *service.Group, error) {
+func (r *accountRepository) readSchedulingAccountWhere(ctx context.Context, accountID, groupID int64, filter predicate.Account) (*service.Account, *service.Group, bool, error) {
 	entities, err := r.readRouteEntities(ctx, filter, &groupID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if len(entities) != 1 || entities[0].ID != accountID {
-		return nil, nil, service.ErrAccountNotFound
+		return nil, nil, false, service.ErrAccountNotFound
 	}
 	m := entities[0]
+	needsPauseCheck, err := routeNeedsIndependentPauseCheck(m, r.routeReadUsesTransaction(ctx))
+	if err != nil {
+		return nil, nil, false, err
+	}
 	a, err := hydrateRouteAccount(m)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	var policies []dbent.Group
 	if err := routeJSON(m, routePolicies, &policies); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	groups := make(map[int64]*service.Group, len(policies))
 	for i := range policies {
 		g := &policies[i]
 		if g.ID <= 0 || g.DeletedAt != nil || groups[g.ID] != nil {
-			return nil, nil, service.ErrGroupNotFound
+			return nil, nil, false, service.ErrGroupNotFound
 		}
 		groups[g.ID] = groupEntityToService(g)
 	}
 	live := groups[groupID]
 	if groupID > 0 && live == nil {
-		return nil, nil, service.ErrGroupNotFound
+		return nil, nil, false, service.ErrGroupNotFound
 	}
 	attachRouteGroups(a, groups)
-	return a, live, nil
+	return a, live, needsPauseCheck, nil
 }
 
 // Reuse the caller's transaction when present. Otherwise keep the account,
