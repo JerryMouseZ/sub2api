@@ -79,8 +79,8 @@ func TestOpenAIWSHTTPBridgeCompactsAdditionalToolsIDsForOAuth(t *testing.T) {
 		name    string
 		account *Account
 	}{
-		{"oauth", &Account{ID: 101, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1, Credentials: map[string]any{"access_token": "test-token", "chatgpt_account_id": "acct-test"}}},
-		{"apikey", &Account{ID: 102, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1}},
+		{"oauth", &Account{Status: StatusActive, Schedulable: true, ID: 101, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1, Credentials: map[string]any{"access_token": "test-token", "chatgpt_account_id": "acct-test"}}},
+		{"apikey", &Account{Status: StatusActive, Schedulable: true, ID: 102, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sse := strings.Join([]string{

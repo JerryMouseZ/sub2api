@@ -210,7 +210,7 @@ func TestRequestTimezoneBindsAtSelectedHTTPTestEgress(t *testing.T) {
 	upstream := &requestTimezoneCaptureUpstream{}
 	gateway := timezoneAutoService(true, true, probe)
 	gateway.httpUpstream = upstream
-	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
 	original := localeTestBody([]string{"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>"}, nil)
 	ctx := gateway.withRequestTimezoneEgress(context.Background(), account)
 	for _, proxy := range []string{"proxy-a", "proxy-b"} {

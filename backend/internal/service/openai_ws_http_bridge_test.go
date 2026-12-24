@@ -60,7 +60,7 @@ func TestProxyOpenAIWSHTTPBridgeSilentDisconnectBoundsDrain(t *testing.T) {
 			var err error
 			go func() {
 				defer close(done)
-				result, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, "sk-test", payload, len(payload), "gpt-5", "", "", "", "", 2, func([]byte) error { return io.EOF })
+				result, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, &Account{Status: StatusActive, Schedulable: true, ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, "sk-test", payload, len(payload), "gpt-5", "", "", "", "", 2, func([]byte) error { return io.EOF })
 			}()
 			close(disconnected)
 			if usageArrives {
@@ -292,7 +292,7 @@ func TestOpenAIWSHTTPBridgeTracksExplicitToolDeclarations(t *testing.T) {
 					Body:       io.NopCloser(strings.NewReader(completed)),
 				}},
 			}
-			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1}
+			account := &Account{Status: StatusActive, Schedulable: true, ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1}
 			body := []byte(`{"type":"response.create","model":"gpt-5","input":"fixture"` + tc.fields + "}")
 			_, err := svc.proxyOpenAIWSHTTPBridgeTurn(t.Context(), c, account, "fixture", body, len(body),
 				"gpt-5", "", "", "", "", 1, func([]byte) error { return nil })
@@ -1554,7 +1554,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnKeepaliveWriteFailure(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(body)),
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-			account := &Account{ID: 14, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
+			account := &Account{Status: StatusActive, Schedulable: true, ID: 14, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
@@ -1622,7 +1622,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnDisconnectedBeforeOutputDoesNotFailOver(t *t
 				Body:       io.NopCloser(reader),
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-			account := &Account{ID: 15, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
+			account := &Account{Status: StatusActive, Schedulable: true, ID: 15, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
@@ -2636,7 +2636,7 @@ func BenchmarkOpenAIWSHTTPBridgeLongTurn(b *testing.B) {
 				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-			account := &Account{ID: 1, Platform: tc.platform, Type: tc.accountType, Concurrency: 1}
+			account := &Account{Status: StatusActive, Schedulable: true, ID: 1, Platform: tc.platform, Type: tc.accountType, Concurrency: 1}
 			const completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"usage\":{\"input_tokens\":11,\"output_tokens\":3}}}\n\n"
 			b.SetBytes(int64(len(payload)))
 			b.ReportAllocs()
@@ -2660,6 +2660,7 @@ func BenchmarkOpenAIWSHTTPBridgeLongTurn(b *testing.B) {
 func TestProxyOpenAIWSHTTPBridgeTurn_StagesCodexFingerprint(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	run := func(account *Account) *http.Request {
+		account.Status, account.Schedulable = StatusActive, true
 		sse := `data: {"type":"response.completed","response":{"id":"resp_fp","model":"gpt-5.5","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"
 		upstream := &httpUpstreamRecorder{resp: &http.Response{
 			StatusCode: http.StatusOK,

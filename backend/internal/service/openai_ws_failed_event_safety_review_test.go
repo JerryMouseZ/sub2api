@@ -167,7 +167,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnStripsSafetyReviewDetailsForClient(t *testin
 				Body: io.NopCloser(strings.NewReader("data: " + tt.frame + "\n\n")),
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-			account := &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
+			account := &Account{Status: StatusActive, Schedulable: true, ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
