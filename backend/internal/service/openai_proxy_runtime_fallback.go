@@ -168,6 +168,10 @@ func (s *OpenAIGatewayService) doOpenAIProxyAttempt(req *http.Request, account *
 			err = &runtimeProxyEgressError{error: err, target: target}
 		}
 	}()
+	req, err = BindOpenAIRequestTimezone(req, target.url)
+	if err != nil {
+		return nil, err
+	}
 	if s.pluginManager.ShouldRouteOpenAIOAuth(account) && !account.OpenAIRequestProxyEnabled() && account.AuthConnectionID == "" && !s.codexTicketRequestBound(req, account) {
 		// Plugins consume the uncompressed request and can send it themselves.
 		if err = s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
