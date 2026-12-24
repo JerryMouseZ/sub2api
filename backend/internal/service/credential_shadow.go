@@ -7,14 +7,17 @@ import (
 
 // resolveCredentialAccount 解析影子账号到其母账号，用于凭据/Token 透传。
 // - 普通账号（非影子）：直接返回自身。
-// - 影子账号：通过 repo 取母账号，校验母账号存在且为 OpenAI OAuth 类型，否则返回错误。
+// - 影子账号：优先复用本次准入的母账号，否则从主库读取并校验。
 // 设计为包级函数（非任何 service 的方法），以便 OpenAIGatewayService / OpenAIQuotaService /
 // AccountUsageService 等不同接收者共享同一实现。
 func resolveCredentialAccount(ctx context.Context, repo AccountRepository, account *Account) (*Account, error) {
 	if account == nil || !account.IsShadow() {
 		return account, nil
 	}
-	parent, err := repo.GetByID(ctx, *account.ParentAccountID)
+	if parent := account.AdmittedCredentialParent(); parent != nil {
+		return parent, nil
+	}
+	parent, err := readSchedulingAccount(ctx, repo, *account.ParentAccountID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve spark shadow parent %d: %w", *account.ParentAccountID, err)
 	}

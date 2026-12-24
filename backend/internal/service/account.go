@@ -83,6 +83,9 @@ type Account struct {
 	ParentAccountID *int64 // non-nil → 影子账号（不持凭据，透传母账号凭据）
 	QuotaDimension  string // 用量维度："" / "global" / "spark"
 
+	// Only set on the selected attempt's account, never on a shared snapshot.
+	admittedCredentialParent *Account
+
 	Proxy         *Proxy
 	AccountGroups []AccountGroup
 	GroupIDs      []int64
@@ -4140,6 +4143,30 @@ func parseExtraInt(value any) int {
 
 // IsShadow 报告账号是否为影子账号（parent_account_id 非空；当前唯一预设是 spark 维度）。
 func (a *Account) IsShadow() bool { return a != nil && a.ParentAccountID != nil }
+
+func (a *Account) validCredentialParent(parent *Account) bool {
+	return a.IsShadow() && parent != nil && parent.ID == *a.ParentAccountID &&
+		!parent.IsShadow() && parent.IsOpenAIOAuth()
+}
+
+// SetAdmittedCredentialParent binds a resolved credential owner to this attempt.
+func (a *Account) SetAdmittedCredentialParent(parent *Account) {
+	if a == nil {
+		return
+	}
+	if !a.validCredentialParent(parent) {
+		parent = nil
+	}
+	a.admittedCredentialParent = parent
+}
+
+// AdmittedCredentialParent rechecks the binding in case either account changed.
+func (a *Account) AdmittedCredentialParent() *Account {
+	if a == nil || !a.validCredentialParent(a.admittedCredentialParent) {
+		return nil
+	}
+	return a.admittedCredentialParent
+}
 
 // RPMAccountID returns the counter owner for per-minute limits. Credential
 // shadows intentionally share their parent account's upstream quota.
