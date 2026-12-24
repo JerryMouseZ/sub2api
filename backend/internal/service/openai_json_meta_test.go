@@ -137,7 +137,7 @@ func TestOpenAIJSONMetaDuplicateEffortPolicy(t *testing.T) {
 				ctx = WithOpenAIRequestEnvelope(ctx, env)
 			}
 			out, changed, err := ApplyOpenAIReasoningEffortPolicyWithContext(ctx, body, "medium", nil, ReasoningEffortOverLimitDeny, "")
-			require.Equal(t, &ReasoningEffortOverLimitError{Requested: "high", Max: "medium"}, err, "cached=%v body=%s", cached, raw)
+			require.ErrorAs(t, err, new(*ReasoningEffortPolicyAmbiguousError), "cached=%v body=%s", cached, raw)
 			require.False(t, changed)
 			require.Equal(t, body, out)
 		}
@@ -145,6 +145,31 @@ func TestOpenAIJSONMetaDuplicateEffortPolicy(t *testing.T) {
 			require.Equal(t, "high", env.ReasoningEffortField)
 		}
 	}
+}
+
+func TestOpenAIJSONMetaRejectsAmbiguousEffortFields(t *testing.T) {
+	for _, raw := range []string{
+		"{\"model\":\"gpt-5\",\"reasoning\":{},\"reasoning\":{\"effort\":\"high\"},\"input\":\"ok\"}",
+		"{\"model\":\"gpt-5\",\"reasoning\":{\"effort\":\"low\",\"effort\":\"high\"}}",
+		"{\"model\":\"gpt-5\",\"reasoning_effort\":\"low\",\"reasoning_effort\":\"high\"}",
+		"{\"model\":\"gpt-5\",\"output_config\":{\"effort\":\"low\",\"effort\":\"high\"}}",
+		"{\"model\":\"gpt-5\",\"input\":[{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\",\"effort\":\"high\"}}]}",
+		"{\"model\":\"gpt-5\",\"input\":[{\"type\":\"configuration_update\",\"reasoning\":{},\"reasoning\":{\"effort\":\"high\"}}]}",
+	} {
+		body := []byte(raw)
+		env, ok := ParseOpenAIRequestEnvelope(body)
+		require.True(t, ok, raw)
+		ctx := WithOpenAIRequestEnvelope(t.Context(), env)
+		out, changed, err := ApplyOpenAIReasoningEffortPolicyWithContext(ctx, body, "medium", nil, ReasoningEffortOverLimitDowngrade, "")
+		require.ErrorAs(t, err, new(*ReasoningEffortPolicyAmbiguousError), raw)
+		require.True(t, IsReasoningEffortPolicyDenied(err), raw)
+		require.False(t, changed, raw)
+		require.Equal(t, body, out, raw)
+	}
+
+	body := []byte("{\"model\":\"gpt-5\",\"reasoning\":{},\"reasoning\":{\"effort\":\"high\"}}")
+	_, _, err := ApplyOpenAIReasoningEffortPolicyWithContext(t.Context(), body, "", nil, ReasoningEffortOverLimitDowngrade, "")
+	require.NoError(t, err)
 }
 
 func TestOpenAIJSONMetaDuplicateToolsKeepPositions(t *testing.T) {

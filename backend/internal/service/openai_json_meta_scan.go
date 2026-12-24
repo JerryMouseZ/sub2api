@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"strings"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 )
@@ -162,4 +163,103 @@ func jsonMetaField(body []byte, path string) []byte {
 		return []byte(v.Raw)
 	}
 	return nil
+}
+
+func jsonMetaHasDuplicateField(body []byte, key string) bool {
+	count := 0
+	valid := walkJSONMeta(body, func(member jsonMetaMember) {
+		if member.key == key {
+			count++
+		}
+	})
+	return valid && count > 1
+}
+
+func jsonMetaBytes(raw string) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(raw), len(raw))
+}
+
+func hasAmbiguousReasoningObject(raw []byte) bool {
+	if jsonMetaHasDuplicateField(raw, "effort") || jsonMetaHasDuplicateField(raw, "experimental") {
+		return true
+	}
+	experimental := jsonMetaField(raw, "experimental")
+	return len(experimental) > 0 && jsonMetaHasDuplicateField(experimental, "persistent")
+}
+
+func hasAmbiguousResponsesInputEffort(raw []byte) bool {
+	ambiguous := false
+	valid := walkJSONMeta(raw, func(item jsonMetaMember) {
+		if ambiguous || len(item.raw) == 0 || item.raw[0] != '{' {
+			return
+		}
+		typeCount, reasoningCount := 0, 0
+		configurationUpdate := false
+		var reasoningObjects [][]byte
+		validItem := walkJSONMeta(item.raw, func(member jsonMetaMember) {
+			switch member.key {
+			case "type":
+				typeCount++
+				configurationUpdate = configurationUpdate || parseRawJSONView(member.raw).Str == responsesConfigurationUpdate
+			case "reasoning":
+				reasoningCount++
+				reasoningObjects = append(reasoningObjects, member.raw)
+			}
+		})
+		if !validItem || !configurationUpdate {
+			return
+		}
+		ambiguous = typeCount > 1 || reasoningCount > 1
+		for _, reasoning := range reasoningObjects {
+			ambiguous = ambiguous || hasAmbiguousReasoningObject(reasoning)
+		}
+	})
+	return valid && ambiguous
+}
+
+func hasAmbiguousReasoningPolicyFields(body []byte) bool {
+	counts := map[string]int{"input": 0, "reasoning": 0, "reasoning_effort": 0, "output_config": 0}
+	var reasoningObjects, outputConfigs, inputs [][]byte
+	valid := walkJSONMeta(body, func(member jsonMetaMember) {
+		if _, tracked := counts[member.key]; tracked {
+			counts[member.key]++
+		}
+		switch member.key {
+		case "reasoning":
+			reasoningObjects = append(reasoningObjects, member.raw)
+		case "output_config":
+			outputConfigs = append(outputConfigs, member.raw)
+		case "input":
+			inputs = append(inputs, member.raw)
+		}
+	})
+	if !valid {
+		return false
+	}
+	for key, count := range counts {
+		if key != "input" && count > 1 {
+			return true
+		}
+	}
+	for _, reasoning := range reasoningObjects {
+		if hasAmbiguousReasoningObject(reasoning) {
+			return true
+		}
+	}
+	for _, outputConfig := range outputConfigs {
+		if jsonMetaHasDuplicateField(outputConfig, "effort") {
+			return true
+		}
+	}
+	inputEffortIsAmbiguous := false
+	for _, input := range inputs {
+		if hasAmbiguousResponsesInputEffort(input) {
+			inputEffortIsAmbiguous = true
+			break
+		}
+	}
+	return counts["input"] > 1 && inputEffortIsAmbiguous || inputEffortIsAmbiguous
 }

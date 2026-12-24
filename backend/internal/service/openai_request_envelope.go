@@ -255,7 +255,10 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 		child := plain
 		if e != nil && e.object {
 			escaped = escaped || strings.Contains(key, `\`)
-			if key == "reasoning" && e.HasReasoning || key == "reasoning_effort" && e.HasReasoningEffort || key == "output_config" && e.HasOutputConfig {
+			if key == "input" && e.HasInput ||
+				key == "reasoning" && e.HasReasoning ||
+				key == "reasoning_effort" && e.HasReasoningEffort ||
+				key == "output_config" && e.HasOutputConfig {
 				duplicateEffort = true
 			}
 			if i := slices.Index(envelopeFields[:], key); !escaped && i >= 0 && seen&(1<<i) == 0 {

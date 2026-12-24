@@ -90,6 +90,14 @@ type ReasoningEffortMappingDeniedError struct {
 	Requested string
 }
 
+// ReasoningEffortPolicyAmbiguousError rejects duplicate policy fields whose
+// first and last values could be interpreted differently by JSON decoders.
+type ReasoningEffortPolicyAmbiguousError struct{}
+
+func (*ReasoningEffortPolicyAmbiguousError) Error() string {
+	return "request contains duplicate reasoning-effort policy fields"
+}
+
 func (e *ReasoningEffortMappingDeniedError) Error() string {
 	if e == nil {
 		return "reasoning effort is denied by this group's mapping policy"
@@ -112,7 +120,11 @@ func IsReasoningEffortPolicyDenied(err error) bool {
 		return true
 	}
 	var mappingDenied *ReasoningEffortMappingDeniedError
-	return errors.As(err, &mappingDenied)
+	if errors.As(err, &mappingDenied) {
+		return true
+	}
+	var ambiguous *ReasoningEffortPolicyAmbiguousError
+	return errors.As(err, &ambiguous)
 }
 
 var reasoningEffortSeparatorRemover = strings.NewReplacer("-", "", "_", "", " ", "")
@@ -567,6 +579,9 @@ func applyReasoningEffortPolicy(env *OpenAIRequestEnvelope, body []byte, modelOv
 	maxRank, hasMax := reasoningEffortRank(maxEffort)
 	if len(body) == 0 || (!hasMax && (gpt63PersistentOnly || len(mappings) == 0)) {
 		return body, false, nil
+	}
+	if hasAmbiguousReasoningPolicyFields(jsonMetaBytes(openAIRequestPayloadView(body).Raw)) {
+		return body, false, &ReasoningEffortPolicyAmbiguousError{}
 	}
 	requestModel := strings.TrimSpace(modelOverride)
 	if requestModel == "" {
