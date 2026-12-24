@@ -2734,7 +2734,7 @@ func (a *Account) IsExcelBPSIgnoreEncryptedContentEnabled() bool {
 }
 
 func (a *Account) IsExcelBPSMihomoEnabled() bool {
-	if a.RequireInitialProxy() {
+	if a.RequiresFixedEgress() {
 		return false
 	}
 	if !a.IsExcelBPSEnabled() {
