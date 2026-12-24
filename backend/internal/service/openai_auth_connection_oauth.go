@@ -26,6 +26,10 @@ func (s *OpenAIOAuthReauthService) validateConnectionMaintenanceProxyMode(ctx co
 	if err != nil {
 		return err
 	}
+	return validateConnectionProxyMode(account)
+}
+
+func validateConnectionProxyMode(account *Account) error {
 	if account.OpenAIRequestProxyEnabled() {
 		return infraerrors.BadRequest("OPENAI_PROXY_CONNECTION_UNSUPPORTED", "Switch to single proxy mode before managing a fixed authorization connection")
 	}
@@ -311,11 +315,23 @@ func connectionCapabilities(kind, scope string) []string {
 	return []string{}
 }
 
+func currentConnectionToken(kind string, creds map[string]any) (string, bool) {
+	if kind == "api_key" {
+		return stringCredential(creds, "api_key"), true
+	}
+	expiry, _ := strconv.ParseInt(stringCredential(creds, "expires_at"), 10, 64)
+	return stringCredential(creds, "access_token"), expiry > time.Now().Add(openAITokenRefreshSkew).Unix()
+}
+
 func (s *OpenAIOAuthReauthService) ConnectionAccessToken(ctx context.Context, accountID int64, id string) (string, error) {
-	if err := s.validateConnectionMaintenanceProxyMode(ctx, accountID); err != nil {
+	parent, err := s.connectionAccount(ctx, accountID)
+	if err != nil {
 		return "", err
 	}
-	c, err := s.authConnection(ctx, accountID, id)
+	if err := validateConnectionProxyMode(parent); err != nil {
+		return "", err
+	}
+	c, err := s.readAuthConnection(ctx, accountID, id, parent)
 	if err != nil {
 		return "", err
 	}
@@ -329,12 +345,8 @@ func (s *OpenAIOAuthReauthService) ConnectionAccessToken(ctx context.Context, ac
 	if err != nil {
 		return "", err
 	}
-	if c.Kind == "api_key" {
-		return stringCredential(creds, "api_key"), nil
-	}
-	expiry, _ := strconv.ParseInt(stringCredential(creds, "expires_at"), 10, 64)
-	if c.RefreshCandidateCiphertext == "" && expiry > time.Now().Add(openAITokenRefreshSkew).Unix() {
-		return stringCredential(creds, "access_token"), nil
+	if token, current := currentConnectionToken(c.Kind, creds); current && (c.Kind == "api_key" || c.RefreshCandidateCiphertext == "") {
+		return token, nil
 	}
 	lease, err := s.lockAuthConnection(ctx, accountID, id)
 	if err != nil {
@@ -368,7 +380,7 @@ func (s *OpenAIOAuthReauthService) ConnectionAccessToken(ctx context.Context, ac
 	if err != nil {
 		return "", err
 	}
-	expiry, _ = strconv.ParseInt(stringCredential(creds, "expires_at"), 10, 64)
+	expiry, _ := strconv.ParseInt(stringCredential(creds, "expires_at"), 10, 64)
 	if expiry > time.Now().Add(openAITokenRefreshSkew).Unix() {
 		return stringCredential(creds, "access_token"), nil
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,13 +20,41 @@ import (
 // related projections, never serialize the account (especially credentials)
 // into a second JSON document. A single PostgreSQL statement sees one snapshot.
 const (
-	routePause     = "route_paused"
-	routeLinks     = "route_links"
-	routeProxy     = "route_proxy"
-	routeOrigin    = "route_origin"
-	routePolicies  = "route_policies"
-	routeIsolation = "route_isolation"
+	routeIsolation       = "route_isolation"
+	routeAuthManaged     = "route_auth_managed"
+	routeAuthConnections = "route_auth_connections"
+	routeAuthAffinity    = "route_auth_affinity"
+	routePause           = "route_paused"
+	routeLinks           = "route_links"
+	routeProxy           = "route_proxy"
+	routeOrigin          = "route_origin"
+	routePolicies        = "route_policies"
 )
+
+// Only native turn snapshots need the encrypted registrations. Do not add
+// them to scheduler batches, gateway policy reads or a shadow's parent.
+func projectTurnAuth(s *entsql.Selector, selectedID, apiKeyID int64, sessionHash string) {
+	id := s.C(dbaccount.FieldID)
+	managed := "EXISTS (SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id=" + id + " AND p.enabled)"
+	s.AppendSelectExprAs(entsql.Expr(managed), routeAuthManaged)
+	s.AppendSelectExprAs(entsql.ExprFunc(func(b *entsql.Builder) {
+		b.WriteString("CASE WHEN ").WriteString(id).WriteString("=").WriteString(strconv.FormatInt(selectedID, 10)).
+			WriteString(" AND ").WriteString(s.C(dbaccount.FieldPlatform)).WriteString("='openai' AND ").
+			WriteString(s.C(dbaccount.FieldParentAccountID)).WriteString(" IS NULL AND ").WriteString(managed).
+			WriteString(" THEN (SELECT json_agg(json_build_array(" + authAdmissionColumns + ") ORDER BY c.created_at,c.id) FROM openai_auth_connections c WHERE c.account_id=").
+			WriteString(id).WriteString(") END")
+	}), routeAuthConnections)
+	if sessionHash != "" {
+		// Renew in the last 45 minutes of the one-hour lease. A warm pin
+		// comes from the same snapshot as policy and registration revisions.
+		s.AppendSelectExprAs(entsql.ExprFunc(func(b *entsql.Builder) {
+			b.WriteString("SELECT f.connection_id::text FROM openai_auth_connection_affinity f WHERE f.account_id=").
+				WriteString(id).WriteString(" AND f.api_key_id=").Arg(apiKeyID).
+				WriteString(" AND f.session_hash=").Arg(sessionHash).
+				WriteString(" AND f.expires_at > NOW() + INTERVAL '45 minutes'")
+		}), routeAuthAffinity)
+	}
+}
 
 // A nil policy ID is used for turn admission (bindings only) and batch reads
 // (distinct policies are fetched once for the entire batch).
@@ -37,7 +66,8 @@ func routeProjection(policyID *int64) predicate.Account {
 				WriteString(" AND m.paused) OR EXISTS (SELECT 1 FROM ai_ops_controls c WHERE c.account_id=").WriteString(id).WriteString(" AND c.ai_paused)")
 		}), routePause)
 		s.AppendSelectExprAs(entsql.ExprFunc(func(b *entsql.Builder) {
-			b.WriteString("SELECT json_agg(l ORDER BY l.priority,l.group_id) FROM account_groups l WHERE l.account_id=").WriteString(id)
+			b.WriteString("SELECT json_agg(l ORDER BY l.priority,l.group_id) FROM account_groups l WHERE l.account_id=").WriteString(id).
+				WriteString(" AND EXISTS (SELECT 1 FROM groups g WHERE g.id=l.group_id AND g.deleted_at IS NULL)")
 		}), routeLinks)
 		s.AppendSelectExprAs(entsql.ExprFunc(func(b *entsql.Builder) {
 			b.WriteString("SELECT row_to_json(p) FROM proxies p WHERE p.deleted_at IS NULL AND p.id=").WriteString(s.C(dbaccount.FieldProxyID))

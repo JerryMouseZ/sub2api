@@ -154,6 +154,14 @@ func TestOpenAITurnAdmissionLocalCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, repo.reads, "cache hit must avoid another authoritative read")
 	require.NotEqual(t, "https://mutated.example.invalid", second.Credentials["base_url"])
+
+	svc.requireLatestTurnAdmission = true
+	latest.PerformancePaused = true
+	_, err = svc.admitOpenAITurn(t.Context(), c, selected, "gpt-6-astra")
+	var denied *OpenAITurnAdmissionError
+	require.ErrorAs(t, err, &denied)
+	require.Equal(t, "account_ineligible", denied.Reason)
+	require.Equal(t, 2, repo.reads)
 }
 
 func TestOpenAITurnAdmissionSnapshotPreservesConfiguredCacheTTL(t *testing.T) {

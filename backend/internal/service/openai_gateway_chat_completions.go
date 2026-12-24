@@ -178,11 +178,13 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	ctx context.Context, c *gin.Context, account *Account, body []byte,
 	reqModel, promptCacheKey, defaultMappedModel string, compatPromptCacheTenantIsolated bool,
 ) (result *OpenAIForwardResult, resultErr error) {
-	latest, admissionErr := s.admitOpenAITurn(
+	var attempt openAIForwardAttempt
+	latest, admissionErr := s.admitOpenAIForwardTurn(
 		context.WithoutCancel(ctx),
 		c,
 		account,
 		reqModel,
+		&attempt,
 	)
 	if admissionErr != nil {
 		if !agentIdentityTaskRecoveryWasTried(ctx) {
@@ -539,14 +541,7 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	}
 
 	// 5. Get access token
-	if account.gatewayProtocolSource != nil {
-		latest, err := s.admitOpenAITurn(ctx, c, account, upstreamModel, responsesBody)
-		if err != nil {
-			return nil, err
-		}
-		account = latest
-	}
-	token, _, err := s.GetAccessToken(ctx, account)
+	token, _, err := s.getForwardingAccessToken(ctx, account, attempt)
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
@@ -580,6 +575,20 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 		}
 	}
 
+	// Recheck the relay identity, binding and pause after request construction.
+	// Each physical send still checks policy after proxy and priority waits.
+	if account.gatewayProtocolSource != nil {
+		var final openAIForwardAttempt
+		latest, err := s.admitOpenAIForwardTurn(ctx, c, account, upstreamModel, &final, responsesBody)
+		if err != nil {
+			return nil, err
+		}
+		account = latest
+		if final.gatewayPolicyChecked {
+			upstreamReq = upstreamReq.WithContext(withPreSendGatewayAdmitted(upstreamReq.Context(), account.ID))
+		}
+	}
+
 	// 7. Send request
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -587,6 +596,9 @@ func (s *OpenAIGatewayService) forwardChatWithModel(
 	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
+		if IsOpenAITurnAdmissionError(err) || isAuthConnectionRejection(err) {
+			return nil, err
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	defer func() {

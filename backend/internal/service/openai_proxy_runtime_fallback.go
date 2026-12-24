@@ -3,14 +3,15 @@ package service
 import (
 	"context"
 	"errors"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
 	"go.uber.org/zap"
 )
 
@@ -128,6 +129,13 @@ func runtimeProxyErrorAttribution(account *Account, err error) (*int64, string) 
 	return &id, name
 }
 
+func (s *OpenAIGatewayService) withPreRequestRetryFence(req *http.Request, account *Account) *http.Request {
+	fence := func(ctx context.Context, retry *http.Request) error {
+		return s.fenceAuthConnectionEgress(ctx, retry, account)
+	}
+	return req.WithContext(context.WithValue(req.Context(), ctxkey.PreRequestRetryFence, fence))
+}
+
 // Keep plugin routing inside each attempt, including a preselected healthy
 // egress. No request is sent to both a plugin and the native transport.
 func (s *OpenAIGatewayService) doOpenAIProxyAttempt(req *http.Request, account *Account, target runtimeProxyEgress) (resp *http.Response, err error) {
@@ -160,10 +168,11 @@ func (s *OpenAIGatewayService) doOpenAIProxyAttempt(req *http.Request, account *
 			err = &runtimeProxyEgressError{error: err, target: target}
 		}
 	}()
-	if err = s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
-		return nil, err
-	}
-	if s.pluginManager != nil && !account.OpenAIRequestProxyEnabled() && account.AuthConnectionID == "" && !s.codexTicketRequestBound(req, account) {
+	if s.pluginManager.ShouldRouteOpenAIOAuth(account) && !account.OpenAIRequestProxyEnabled() && account.AuthConnectionID == "" && !s.codexTicketRequestBound(req, account) {
+		// Plugins consume the uncompressed request and can send it themselves.
+		if err = s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
+			return nil, err
+		}
 		resp, handled, err := s.pluginManager.RoundTripOpenAIOAuth(req.Context(), req, target.url, account)
 		if handled {
 			if options, ok := pelicanTestOptionsFromContext(req.Context()); ok && options.nativeOAuthTransport != nil && !IsAstraSourceAcquisition(req.Context()) {
@@ -175,6 +184,10 @@ func (s *OpenAIGatewayService) doOpenAIProxyAttempt(req *http.Request, account *
 	if err := applyCodexRequestCompression(req, account); err != nil {
 		return nil, err
 	}
+	if err = s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
+		return nil, err
+	}
+	req = s.withPreRequestRetryFence(req, account)
 	resp, err = s.httpUpstream.Do(req, target.url, account.ID, account.Concurrency)
 	if options, ok := pelicanTestOptionsFromContext(req.Context()); ok && options.nativeOAuthTransport != nil && !IsAstraSourceAcquisition(req.Context()) {
 		// Fail-open ticket admission may still send natively. Check the final
@@ -217,6 +230,7 @@ func (s *OpenAIGatewayService) doUpstreamWithProxyFallback(ctx context.Context, 
 	// bytes. This is not a replay and also works for non-rewindable bodies.
 	if account.Platform == PlatformOpenAI && primary.proxyID > 0 &&
 		s.getOpenAIProxyStreamCircuit().isBlocked(openAIProxyStreamCircuitKey{accountID: account.ID, proxyID: primary.proxyID}, time.Now()) {
+		consumePreSendGatewayAdmission(req.Context(), account.ID)
 		if fallback, ok := chain.next(ctx, s, account); ok {
 			target = fallback
 			logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
@@ -232,6 +246,7 @@ func (s *OpenAIGatewayService) doUpstreamWithProxyFallback(ctx context.Context, 
 	for {
 		resp, err, unsent := s.doOpenAIProxyAttemptWithTrace(attemptReq, account, target)
 		if err == nil || resp != nil || !unsent || target.proxyID == 0 ||
+			IsOpenAITurnAdmissionError(err) || isAuthConnectionRejection(err) ||
 			ctx.Err() != nil || req.Context().Err() != nil || req.GetBody == nil ||
 			classifyUpstreamTransportError(err) == upstreamTransportTransient {
 			return resp, err

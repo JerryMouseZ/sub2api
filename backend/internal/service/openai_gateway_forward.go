@@ -1230,17 +1230,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageSizeTier = imageCfg.SizeTier
 		imageInputSize = imageCfg.InputSize
 	}
-	// Get access token. Non-WS attempts re-read the authoritative account and
-	// refresh this token immediately before building the request below.
-	token, _, err := s.GetAccessToken(ctx, account)
-	if err != nil {
-		return nil, err
-	}
 	SetOpsUpstreamModel(c, upstreamModel)
 
 	// Native WS keeps its retry policy. HTTP SSE acceleration may fall back
 	// only after a local pre-send rejection or an eligible handshake failure.
 	if wsDecision.Transport == OpenAIUpstreamTransportResponsesWebsocketV2 {
+		token, _, err := s.GetAccessToken(ctx, account)
+		if err != nil {
+			return nil, err
+		}
 		// WS 分支需要结构化 payload 与重连恢复，命中后再触发 full-map decode。
 		wsReqBody, err := ensureReqBody()
 		if err != nil {
@@ -1602,12 +1600,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return true, nil
 	}
 	for {
-		latest, admissionErr := s.admitOpenAITurn(ctx, c, account, extractOpenAICodexTicketModel(body), body)
+		// Preparation can outlive a pause, group revocation or credential
+		// change. Admit the actual outbound payload anew on every attempt.
+		var attempt openAIForwardAttempt
+		latest, admissionErr := s.admitOpenAIForwardTurn(ctx, c, account, extractOpenAICodexTicketModel(body), &attempt, body)
 		if admissionErr != nil {
 			return nil, admissionErr
 		}
 		account = latest
-		token, _, err = s.GetAccessToken(ctx, account)
+		token, _, err := s.getForwardingAccessToken(ctx, account, attempt)
 		if err != nil {
 			return nil, err
 		}
@@ -1695,6 +1696,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			if headerGuard != nil {
 				headerGuard.close()
+			}
+			if IsOpenAITurnAdmissionError(err) || isAuthConnectionRejection(err) {
+				return nil, err
 			}
 			// A peer reset can arrive after the upstream consumed the POST but
 			// before response headers. Preserve its terminal transport-error path

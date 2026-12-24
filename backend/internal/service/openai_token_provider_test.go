@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -965,4 +966,192 @@ func TestOpenAITokenProvider_NoRefreshTokenExpired_DisablesAccount(t *testing.T)
 	require.Len(t, blocker.accounts, 1)
 	require.Equal(t, account.ID, blocker.accounts[0].ID)
 	require.Equal(t, "missing_refresh_token", blocker.reasons[0])
+}
+
+type legacyPolicySnapshotRepo struct {
+	refreshAPIAccountRepo
+	managed bool
+	partial bool
+	reads   int
+	err     error
+}
+
+func (r *legacyPolicySnapshotRepo) GetOpenAITurnAdmissionSnapshot(_ context.Context, _, _ int64) (*OpenAITurnAdmissionSnapshot, error) {
+	r.reads++
+	return &OpenAITurnAdmissionSnapshot{Account: r.account, AuthPolicyProjected: !r.partial, AuthPolicyManaged: r.managed}, r.err
+}
+
+func TestOpenAITokenProvider_LegacyPolicyFallback(t *testing.T) {
+	a := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+		Credentials: map[string]any{"access_token": "synthetic", "refresh_token": "synthetic", "expires_at": time.Now().Add(-time.Hour).Format(time.RFC3339)}}
+	repo := &legacyPolicySnapshotRepo{}
+	repo.account = a
+	executor := &refreshAPIExecutorStub{needsRefresh: true, canRefresh: func(*Account) bool {
+		repo.managed = true // Activated after the refresh lock and account reread.
+		return true
+	}}
+	provider := NewOpenAITokenProvider(repo, nil, nil)
+	provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, nil), executor)
+
+	// Direct callers must check policy after the locked account reread.
+	token, err := provider.GetAccessToken(t.Context(), a)
+	require.Empty(t, token)
+	require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(err))
+	require.Equal(t, 1, repo.getByIDCalls)
+	require.Equal(t, 1, repo.reads)
+	require.Zero(t, executor.refreshCalls)
+
+	repo.managed, repo.partial = false, true
+	executor.canRefresh = nil
+	_, err = provider.GetAccessToken(t.Context(), a)
+	requireEgressDenial(t, err, "latest_state_unavailable")
+	require.Zero(t, executor.refreshCalls)
+	repo.managed, repo.partial = true, false
+	repo.err = errors.New("policy unavailable")
+	token, err = provider.GetAccessToken(t.Context(), a)
+	require.Empty(t, token)
+	require.ErrorIs(t, err, repo.err)
+	require.True(t, IsOpenAITurnAdmissionError(err))
+	require.Zero(t, executor.refreshCalls)
+
+	// Even without a refresh API, disabling a missing grant requires a check.
+	repo.err = nil
+	delete(a.Credentials, "refresh_token")
+	provider = NewOpenAITokenProvider(repo, nil, nil)
+	_, err = provider.GetAccessToken(t.Context(), a)
+	require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(err))
+}
+
+func TestOpenAITokenProvider_GatewayPolicySources(t *testing.T) {
+	a := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
+		Credentials: map[string]any{"access_token": "synthetic", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339)}}
+	repo := &legacyPolicySnapshotRepo{managed: true}
+	repo.account = a
+	cache := newOpenAITokenCacheStub()
+	provider := NewOpenAITokenProvider(nil, cache, nil)
+	gateway := &OpenAIGatewayService{accountRepo: repo, openAITokenProvider: provider}
+	_, _, err := gateway.GetAccessToken(t.Context(), a)
+	require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(err))
+	_, _, err = gateway.getForwardingAccessToken(t.Context(), a, openAIForwardAttempt{})
+	require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(err))
+	require.Equal(t, 2, repo.reads)
+
+	cache.tokens[OpenAITokenCacheKey(a)] = "cached"
+	token, _, err := gateway.getForwardingAccessToken(t.Context(), a, openAIForwardAttempt{})
+	require.NoError(t, err)
+	require.Equal(t, "cached", token)
+	require.Equal(t, 2, repo.reads, "warm forwarding defers policy to egress")
+
+	auth, grants := connectionTypeService(AccountTypeOAuth)
+	grants.managed = true
+	WithOpenAIAuthConnections(auth)(gateway)
+	delete(cache.tokens, OpenAITokenCacheKey(a))
+	a.Credentials["expires_at"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+	_, err = provider.GetAccessToken(t.Context(), a)
+	require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(err))
+}
+
+func requireEgressDenial(t *testing.T, err error, reason string) {
+	t.Helper()
+	var admission *OpenAITurnAdmissionError
+	require.ErrorAs(t, err, &admission)
+	require.Equal(t, reason, admission.Reason)
+}
+
+func TestOpenAIAuthConnectionEgressFallback(t *testing.T) {
+	a := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
+	latest := *a
+	repo := &legacyPolicySnapshotRepo{}
+	repo.account = &latest
+	gateway := &OpenAIGatewayService{accountRepo: repo}
+	send := func() error { return gateway.fenceAuthConnectionEgress(t.Context(), nil, a) }
+	require.NoError(t, send())
+	latest.PerformancePaused = true
+	requireEgressDenial(t, send(), "account_ineligible")
+	latest.PerformancePaused = false
+	repo.partial = true
+	requireEgressDenial(t, send(), "latest_state_unavailable")
+	repo.partial = false
+	repo.managed = true
+	require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(send()))
+	repo.err = errors.New("read failed")
+	requireEgressDenial(t, send(), "latest_state_unavailable")
+	repo.err = nil
+
+	// A separate policy store decides the grant. The account snapshot still
+	// decides eligibility for both legacy and managed sends.
+	auth, grants := connectionTypeService(AccountTypeOAuth)
+	gateway.excelOAuthReauth = auth
+	require.NoError(t, send())
+	latest.Schedulable = false
+	requireEgressDenial(t, send(), "account_ineligible")
+	grants.managed = true
+	require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(send()))
+	a.AuthConnectionID = "c910c45b-79a0-4367-a1dc-60e12210e199"
+	a.AuthConnectionRevision = 1
+	grants.rows = []*OpenAIAuthConnection{{ID: a.AuthConnectionID, AccountID: a.ID, Kind: "codex", Status: "active", Revision: 1, Capabilities: []string{"responses"}}}
+	requireEgressDenial(t, send(), "account_ineligible")
+	latest.Schedulable = true
+	require.NoError(t, send())
+}
+
+func TestOpenAIAuthConnectionEgressPauseSources(t *testing.T) {
+	a := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
+	latest := *a
+	runtime := &aiOpsAdmissionRepo{turnAdmissionRepo: turnAdmissionRepo{account: &latest}, paused: true}
+	gateway := &OpenAIGatewayService{accountRepo: runtime}
+	send := func() error { return gateway.fenceAuthConnectionEgress(t.Context(), nil, a) }
+	requireEgressDenial(t, send(), "account_ineligible")
+	runtime.errAI = errors.New("runtime unavailable")
+	requireEgressDenial(t, send(), "latest_state_unavailable")
+	gateway.schedulerSnapshot = &SchedulerSnapshotService{localSnapshotReader: performanceLocalReader{account: &latest}}
+	require.NoError(t, send())
+	latest.PerformancePaused = true
+	requireEgressDenial(t, send(), "account_ineligible")
+	require.Equal(t, 2, runtime.reads, "regional reads must stay local")
+	gateway.schedulerSnapshot = nil
+	gateway.accountRepo = &refreshAPIAccountRepo{account: &latest}
+	requireEgressDenial(t, send(), "account_ineligible")
+	gateway.accountRepo = nil
+	gateway.requireLatestTurnAdmission = true
+	requireEgressDenial(t, send(), "latest_state_unavailable")
+	gateway.requireLatestTurnAdmission = false
+	require.NoError(t, send())
+	a.Schedulable = false
+	requireEgressDenial(t, send(), "account_ineligible")
+}
+
+func TestOpenAIAuthConnectionEgressRegionalGateway(t *testing.T) {
+	fixture, ctx := gatewayProtocolFixture(PlatformOpenAI)
+	view, err := prepareGatewayProtocolAccount(ctx, fixture.account, fixture, "openai", "gpt-5")
+	require.NoError(t, err)
+	reader := struct {
+		performanceLocalReader
+		*gatewayProtocolAdmissionRepo
+	}{performanceLocalReader{}, fixture}
+	gateway := &OpenAIGatewayService{schedulerSnapshot: &SchedulerSnapshotService{localSnapshotReader: reader}}
+	require.NoError(t, gateway.fenceAuthConnectionEgress(ctx, nil, view))
+	ctx = withPreSendGatewayAdmitted(ctx, view.ID)
+	before := fixture.calls
+	require.NoError(t, gateway.fenceAuthConnectionEgress(ctx, nil, view))
+	require.Equal(t, before, fixture.calls)
+	fixture.account.PerformancePaused = true
+	requireEgressDenial(t, gateway.fenceAuthConnectionEgress(ctx, nil, view), "account_ineligible")
+}
+
+type legacyPolicyOnlyRepo struct {
+	refreshAPIAccountRepo
+}
+
+func (*legacyPolicyOnlyRepo) AuthConnectionsManaged(context.Context, int64) (bool, error) {
+	return true, nil
+}
+
+func TestOpenAIAuthConnectionEgressPolicyOnly(t *testing.T) {
+	a := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
+	repo := &legacyPolicyOnlyRepo{}
+	repo.account = a
+	gateway := &OpenAIGatewayService{accountRepo: repo}
+	err := gateway.fenceAuthConnectionEgress(t.Context(), nil, a)
+	require.Equal(t, "OPENAI_CONNECTION_SELECTION_CHANGED", infraerrors.Reason(err))
 }

@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const turnReadRE = `SELECT .*account_performance_monitors.*ai_ops_controls.*account_groups.*proxies.*FROM "accounts".*unnest.*parent_account_id.*deleted_at`
+const turnReadRE = `SELECT .*account_performance_monitors.*ai_ops_controls.*account_groups.*EXISTS .*FROM groups g WHERE g.id=l.group_id AND g.deleted_at IS NULL.*proxies.*FROM "accounts".*unnest.*parent_account_id.*deleted_at`
 
 func turnReadFixture(t *testing.T) (*accountRepository, sqlmock.Sqlmock) {
 	t.Helper()

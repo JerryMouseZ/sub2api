@@ -29,10 +29,52 @@ type OpenAITurnAdmissionSnapshotReader interface {
 	GetOpenAITurnAdmissionSnapshot(ctx context.Context, accountID, gatewayGroupID int64) (*OpenAITurnAdmissionSnapshot, error)
 }
 
+type openAITurnAffinityReader interface {
+	GetOpenAITurnAdmissionSnapshotWithAffinity(ctx context.Context, accountID, gatewayGroupID, apiKeyID int64, sessionHash string) (*OpenAITurnAdmissionSnapshot, error)
+}
+
+// Let the account store identify its pool to authorization reads. A repository
+// on another pool must use its own connection even if the context has a Tx.
+func openAIAuthReadContext(ctx context.Context, repo AccountRepository) context.Context {
+	if dbent.TxFromContext(ctx) != nil {
+		if binder, ok := repo.(interface {
+			WithOpenAIAuthTransaction(context.Context) context.Context
+		}); ok {
+			return binder.WithOpenAIAuthTransaction(ctx)
+		}
+	}
+	return ctx
+}
+
+// Only the current admission can supply a policy or session pin for this turn.
+type openAITurnAuth struct {
+	apiKeyID             int64
+	sessionHash          string
+	snapshot             *OpenAITurnAdmissionSnapshot
+	gatewayPolicyChecked bool
+}
+
+func openAITurnAuthFromContext(c *gin.Context) openAITurnAuth {
+	var auth openAITurnAuth
+	if c != nil {
+		auth.sessionHash = c.GetString("openai_auth_connection_session_hash")
+		if auth.sessionHash != "" {
+			auth.apiKeyID = getAPIKeyIDFromContext(c)
+		}
+	}
+	return auth
+}
+
 type OpenAITurnAdmissionSnapshot struct {
+	RequiresIndependentPauseCheck bool
 	Account, Parent               *Account
 	LiveGroup                     *Group
-	RequiresIndependentPauseCheck bool
+	AuthPolicyManaged             bool
+	AuthPolicyProjected           bool // The statement returned policy, including transaction-local state.
+	AuthPolicyAttested            bool // Projected outside a transaction.
+	PinnedAuthConnectionID        string
+	AffinityAttested              bool
+	AuthConnections               []*OpenAIAuthConnection `json:"-"`
 }
 
 // OpenAITurnAdmissionError is a local, PRE-SEND rejection, not an upstream
@@ -303,6 +345,16 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 	groupID int64,
 	enforceGroup bool,
 ) (*Account, error) {
+	return s.readOpenAITurnAccount(ctx, selected, groupID, enforceGroup, nil)
+}
+
+func (s *OpenAIGatewayService) readOpenAITurnAccount(
+	ctx context.Context,
+	selected *Account,
+	groupID int64,
+	enforceGroup bool,
+	auth *openAITurnAuth,
+) (*Account, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -346,7 +398,7 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 		}
 		authoritativeRead = true
 	} else if reader, ok := s.accountRepo.(OpenAITurnAdmissionSnapshotReader); ok &&
-		(gatewayView || s.openAITurnAdmissionCacheTTL() == 0 || dbent.TxFromContext(ctx) != nil) {
+		(s.requireLatestTurnAdmission || gatewayView || s.openAITurnAdmissionCacheTTL() == 0 || dbent.TxFromContext(ctx) != nil) {
 		var policyID int64
 		if gatewayView {
 			group, _ := ctx.Value(ctxkey.Group).(*Group)
@@ -357,14 +409,29 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		var err error
-		snapshot, err = reader.GetOpenAITurnAdmissionSnapshot(readCtx, selected.ID, policyID)
+		policy, ok := reader.(interface {
+			GatewayAdmissionChecksAuthPolicy(OpenAIOAuthReauthRepository) bool
+		})
+		samePrimary := auth != nil && s.excelOAuthReauth != nil && ok && policy.GatewayAdmissionChecksAuthPolicy(s.excelOAuthReauth.repo)
+		if affinity, ok := reader.(openAITurnAffinityReader); ok && samePrimary && policyID == 0 && auth.sessionHash != "" {
+			snapshot, err = affinity.GetOpenAITurnAdmissionSnapshotWithAffinity(readCtx, selected.ID, policyID, auth.apiKeyID, auth.sessionHash)
+		} else {
+			snapshot, err = reader.GetOpenAITurnAdmissionSnapshot(readCtx, selected.ID, policyID)
+		}
 		cancel()
 		if err != nil || snapshot == nil || snapshot.Account == nil || snapshot.Account.ID != selected.ID {
 			return nil, &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
 		}
 		latest, parent, authoritativeRead = snapshot.Account, snapshot.Parent, true
+		// Transaction-local policy is usable only on the same primary within this turn.
+		if samePrimary && (snapshot.AuthPolicyAttested || (snapshot.AuthPolicyProjected && dbent.TxFromContext(ctx) != nil)) {
+			auth.snapshot = snapshot
+		}
+		if gatewayView && auth != nil && s.excelOAuthReauth == nil {
+			auth.gatewayPolicyChecked = snapshot.AuthPolicyProjected && !snapshot.AuthPolicyManaged
+		}
 	} else {
-		if ttl := s.openAITurnAdmissionCacheTTL(); ttl > 0 && !gatewayView {
+		if ttl := s.openAITurnAdmissionCacheTTL(); !s.requireLatestTurnAdmission && ttl > 0 && !gatewayView {
 			if cached, cachedParent, ok := s.openAITurnAdmissionCache.load(selected.ID, ttl); ok {
 				latest, parent, authoritativeRead = cached, cachedParent, true
 			}
@@ -391,7 +458,7 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 				if err != nil || latest == nil || latest.ID != selected.ID {
 					return nil, denyOpenAITurn("latest_state_unavailable")
 				}
-				if s.openAITurnAdmissionCacheTTL() > 0 && !gatewayView {
+				if !s.requireLatestTurnAdmission && s.openAITurnAdmissionCacheTTL() > 0 && !gatewayView {
 					s.openAITurnAdmissionCache.store(latest, parent)
 				}
 			}
@@ -495,6 +562,18 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 // Check every actual send, including retries and skipBeforeTurn paths. This is
 // an admission point, not an atomic transaction spanning SQL and network I/O.
 func (s *OpenAIGatewayService) admitOpenAITurn(ctx context.Context, c *gin.Context, selected *Account, outboundModel string, payload ...[]byte) (*Account, error) {
+	return s.admitOpenAIForwardTurn(ctx, c, selected, outboundModel, nil, payload...)
+}
+
+// Private to one HTTP attempt. Never store an admission or a token on the
+// scheduler account or reuse it across retry attempts.
+type openAIForwardAttempt struct {
+	gatewayPolicyChecked      bool
+	accountID, revision       int64
+	connectionID, kind, token string
+}
+
+func (s *OpenAIGatewayService) admitOpenAIForwardTurn(ctx context.Context, c *gin.Context, selected *Account, outboundModel string, attempt *openAIForwardAttempt, payload ...[]byte) (*Account, error) {
 	if len(payload) > 0 {
 		if err := s.checkAPIKeyLongContextBeforeSend(ctx, c, payload[0], outboundModel); err != nil {
 			return nil, err
@@ -502,7 +581,8 @@ func (s *OpenAIGatewayService) admitOpenAITurn(ctx context.Context, c *gin.Conte
 		ctx = WithOpenAIImageGenerationRequest(ctx, outboundModel, payload[0])
 	}
 	groupID, enforceGroup := openAITurnAdmissionGroupFromContext(c)
-	latest, err := s.admitOpenAITurnWithGroup(ctx, selected, outboundModel, groupID, enforceGroup)
+	auth := openAITurnAuthFromContext(c)
+	latest, err := s.admitOpenAITurnWithGroup(ctx, selected, outboundModel, groupID, enforceGroup, &auth)
 	if err != nil {
 		return nil, err
 	}
@@ -517,23 +597,10 @@ func (s *OpenAIGatewayService) admitOpenAITurn(ctx context.Context, c *gin.Conte
 			return nil, denyOpenAITurn("media_file_unavailable")
 		}
 	}
-	// Only this fresh gateway admission can prove that the primary already
-	// excluded managed policies. Probes, regional readers and other policy
-	// stores still perform their own lookup. Credential and egress checks
-	// remain independent, including on retries.
-	if latest.gatewayProtocolSource != nil && selected.gatewayProtocolSource != nil && s.excelOAuthReauth != nil &&
-		(s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
-		if reader, ok := s.accountRepo.(interface {
-			OpenAITurnAdmissionSnapshotReader
-			GatewayAdmissionChecksAuthPolicy(OpenAIOAuthReauthRepository) bool
-		}); ok && reader.GatewayAdmissionChecksAuthPolicy(s.excelOAuthReauth.repo) {
-			if c != nil {
-				c.Set("openai_auth_connection_id", "")
-			}
-			return latest, nil
-		}
+	if attempt != nil {
+		attempt.gatewayPolicyChecked = auth.gatewayPolicyChecked
 	}
-	return s.prepareAuthConnection(ctx, c, latest, selected, outboundModel)
+	return s.prepareAdmittedAuthConnection(openAIAuthReadContext(ctx, s.accountRepo), c, latest, selected, outboundModel, auth, attempt)
 }
 
 // admitOpenAITurnForGroup is used by connection-pool callbacks, which run
@@ -553,7 +620,7 @@ func (s *OpenAIGatewayService) admitOpenAITurnForGroup(
 	if len(payload) > 0 {
 		ctx = WithOpenAIImageGenerationRequest(ctx, outboundModel, payload[0])
 	}
-	return s.admitOpenAITurnWithGroup(ctx, selected, outboundModel, groupID, enforceGroup)
+	return s.admitOpenAITurnWithGroup(ctx, selected, outboundModel, groupID, enforceGroup, nil)
 }
 
 func (s *OpenAIGatewayService) admitOpenAITurnWithGroup(
@@ -562,8 +629,9 @@ func (s *OpenAIGatewayService) admitOpenAITurnWithGroup(
 	outboundModel string,
 	groupID int64,
 	enforceGroup bool,
+	auth *openAITurnAuth,
 ) (*Account, error) {
-	latest, err := s.latestOpenAITurnAccountForGroup(ctx, selected, groupID, enforceGroup)
+	latest, err := s.readOpenAITurnAccount(ctx, selected, groupID, enforceGroup, auth)
 	if err != nil {
 		return nil, err
 	}
@@ -581,7 +649,7 @@ func (s *OpenAIGatewayService) admitOpenAITurnWithGroup(
 	if !latest.IsOpenAI() {
 		return latest, nil
 	}
-	if openAITurnRouteFingerprint(latest) != openAITurnRouteFingerprint(selected) && (!latest.HasManagedOpenAIConnections() || selected.AuthConnectionID == "") {
+	if latest != selected && openAITurnRouteFingerprint(latest) != openAITurnRouteFingerprint(selected) && (!latest.HasManagedOpenAIConnections() || selected.AuthConnectionID == "") {
 		return nil, denyOpenAITurn("account_binding_changed")
 	}
 	// Preserve the cause of a model-not-found cooldown before the generic

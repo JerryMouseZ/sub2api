@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -26,7 +27,7 @@ type preRequestRoundTripper func(*http.Request) (*http.Response, error)
 func (f preRequestRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestOpenAIPreRequestRetrySafety(t *testing.T) {
-	for _, name := range []string{"transient", "persistent", "no_trace", "got_conn", "header_field", "wrote_headers", "wrote_request", "response_byte", "certificate", "cancelled", "cancel_during_backoff", "direct", "grok", "default", "harvest", "no_getbody", "getbody_error", "429", "502", "503", "redirect_already_sent"} {
+	for _, name := range []string{"transient", "fence_denied", "persistent", "no_trace", "got_conn", "header_field", "wrote_headers", "wrote_request", "response_byte", "certificate", "cancelled", "cancel_during_backoff", "direct", "grok", "default", "harvest", "no_getbody", "getbody_error", "429", "502", "503", "redirect_already_sent"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -34,6 +35,15 @@ func TestOpenAIPreRequestRetrySafety(t *testing.T) {
 			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{TLSHandshakeStart: func() { originalTrace++ }})
 			req, err := http.NewRequestWithContext(ctx, "POST", "https://example.test/first", strings.NewReader("payload"))
 			require.NoError(t, err)
+			denied := &service.OpenAITurnAdmissionError{Reason: "account_ineligible"}
+			if name == "fence_denied" {
+				fence := func(_ context.Context, retry *http.Request) error {
+					require.Equal(t, 1, calls)
+					require.NotSame(t, req, retry)
+					return denied
+				}
+				req = req.WithContext(context.WithValue(ctx, ctxkey.PreRequestRetryFence, fence))
+			}
 			profile, proxy := service.HTTPUpstreamProfileOpenAI, "http://proxy.test"
 			if name == "direct" {
 				proxy = ""
@@ -128,6 +138,10 @@ func TestOpenAIPreRequestRetrySafety(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
+			}
+			if name == "fence_denied" {
+				require.Nil(t, resp)
+				require.ErrorIs(t, err, denied)
 			}
 			want := 1
 			if name == "transient" || name == "persistent" || name == "redirect_already_sent" {

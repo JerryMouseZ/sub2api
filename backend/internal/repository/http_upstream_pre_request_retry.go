@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -72,6 +74,14 @@ func doWithOpenAIPreRequestRetry(client *http.Client, req *http.Request, proxyUR
 			return nil, err
 		}
 		second.Body = body
+	}
+	if fence, ok := second.Context().Value(ctxkey.PreRequestRetryFence).(func(context.Context, *http.Request) error); ok && fence != nil {
+		if err := fence(second.Context(), second); err != nil {
+			if second.Body != nil {
+				_ = second.Body.Close()
+			}
+			return nil, err
+		}
 	}
 	// No URL, proxy credentials, account identity or request body in this marker.
 	slog.Info("openai.upstream_pre_request_retry", "attempt", 2, "reason", "tls_handshake_before_http")

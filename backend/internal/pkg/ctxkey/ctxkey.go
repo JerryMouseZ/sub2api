@@ -5,6 +5,10 @@ package ctxkey
 type Key string
 
 const (
+	// PreRequestRetryFence is a func(context.Context, *http.Request) error
+	// run after TLS backoff, before the second physical send.
+	PreRequestRetryFence Key = "ctx_pre_request_retry_fence"
+
 	// ForcePlatform 强制平台（用于 /antigravity 路由），由 middleware.ForcePlatform 设置
 	ForcePlatform Key = "ctx_force_platform"
 

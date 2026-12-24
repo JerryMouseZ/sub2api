@@ -248,7 +248,10 @@ func (s *OpenAIGatewayService) priorityLatencyBeforeSend(ctx context.Context, ac
 	if turn == nil || account == nil || turn.accountID != account.ID {
 		return nil
 	}
-	turn.mu.Lock()
+	if !turn.mu.TryLock() {
+		consumePreSendGatewayAdmission(ctx, account.ID)
+		turn.mu.Lock()
+	}
 	defer turn.mu.Unlock()
 	if turn.started {
 		return nil

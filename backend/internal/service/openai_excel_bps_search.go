@@ -37,6 +37,9 @@ func (s *OpenAIGatewayService) executeExcelBPSSearch(ctx context.Context, accoun
 	if err != nil {
 		return empty, basispoints.NewSearchFailure("search_http", "request_failed", 0)
 	}
+	if err := s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
+		return empty, err
+	}
 	resp, err := s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -66,6 +69,9 @@ func (s *OpenAIGatewayService) continueExcelBPSSearch(ctx context.Context, accou
 	}
 	resp, err := s.doPriorityObservedHTTP(req, proxy, account)
 	if err != nil {
+		if IsOpenAITurnAdmissionError(err) || isAuthConnectionRejection(err) {
+			return nil, err
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

@@ -87,6 +87,7 @@ type OpenAITokenProvider struct {
 	refreshAPI         *OAuthRefreshAPI
 	executor           OAuthRefreshExecutor
 	refreshPolicy      ProviderRefreshPolicy
+	legacyPolicyCheck  atomic.Pointer[openAILegacyPolicyCheck]
 }
 
 func NewOpenAITokenProvider(
@@ -134,6 +135,108 @@ func (p *OpenAITokenProvider) ensureMetrics() {
 
 // GetAccessToken returns a valid access_token.
 func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Account) (string, error) {
+	return p.getAccessToken(ctx, account, nil)
+}
+
+type openAILegacyPolicyCheck func(context.Context, *Account) error
+
+// SetLegacyPolicyCheck supplies the auth store's policy for direct provider calls.
+func (p *OpenAITokenProvider) SetLegacyPolicyCheck(check openAILegacyPolicyCheck) {
+	if check == nil {
+		p.legacyPolicyCheck.Store(nil)
+		return
+	}
+	p.legacyPolicyCheck.Store(&check)
+}
+
+func (p *OpenAITokenProvider) resolveLegacyPolicyCheck(check openAILegacyPolicyCheck) openAILegacyPolicyCheck {
+	if check != nil {
+		return check
+	}
+	if configured := p.legacyPolicyCheck.Load(); configured != nil {
+		return *configured
+	}
+	return accountLegacyPolicyChecker(p.accountRepo)
+}
+
+type legacyAuthConnectionPolicyChecker interface {
+	AuthConnectionsManaged(context.Context, int64) (bool, error)
+}
+
+func legacySnapshotManaged(ctx context.Context, checker legacyAuthConnectionPolicyChecker, snapshot *OpenAITurnAdmissionSnapshot, id int64) (bool, error) {
+	if snapshot.AuthPolicyManaged || snapshot.AuthPolicyProjected {
+		return snapshot.AuthPolicyManaged, nil
+	}
+	if checker != nil {
+		return checker.AuthConnectionsManaged(ctx, id)
+	}
+	return false, denyOpenAITurn("latest_state_unavailable")
+}
+
+func accountLegacyPolicyChecker(repo AccountRepository) openAILegacyPolicyCheck {
+	checker, hasPolicy := repo.(legacyAuthConnectionPolicyChecker)
+	reader, hasSnapshot := repo.(OpenAITurnAdmissionSnapshotReader)
+	if !hasPolicy && !hasSnapshot {
+		return nil
+	}
+	return func(ctx context.Context, a *Account) error {
+		if a == nil || !a.IsOpenAI() || a.AuthConnectionID != "" {
+			return nil
+		}
+		managed, err := authConnectionRead(ctx, func(readCtx context.Context) (bool, error) {
+			if !hasSnapshot {
+				return checker.AuthConnectionsManaged(readCtx, a.ID)
+			}
+			snapshot, err := reader.GetOpenAITurnAdmissionSnapshot(readCtx, a.ID, 0)
+			if err != nil {
+				return false, err
+			}
+			if snapshot == nil {
+				return false, denyOpenAITurn("latest_state_unavailable")
+			}
+			return legacySnapshotManaged(readCtx, checker, snapshot, a.ID)
+		})
+		if err != nil {
+			return err
+		}
+		if managed {
+			return legacySelectionChanged()
+		}
+		return nil
+	}
+}
+
+var errOpenAIMissingRefreshToken = errors.New("openai access_token expired and refresh_token is missing")
+
+func expiredWithoutRefreshToken(a *Account) bool {
+	expiry := a.GetCredentialAsTime("expires_at")
+	return expiry != nil && !time.Now().Before(*expiry) && !a.IsOpenAIPersonalAccessToken() && strings.TrimSpace(a.GetOpenAIRefreshToken()) == ""
+}
+
+// RefreshIfNeeded invokes this executor under the refresh lock, after
+// rereading the account. Keep the guard local to this provider call.
+type guardedOpenAIRefresh struct {
+	OAuthRefreshExecutor
+	provider *OpenAITokenProvider
+	check    openAILegacyPolicyCheck
+}
+
+func (g guardedOpenAIRefresh) NeedsRefresh(a *Account, window time.Duration) bool {
+	return expiredWithoutRefreshToken(a) || g.OAuthRefreshExecutor.NeedsRefresh(a, window)
+}
+
+func (g guardedOpenAIRefresh) Refresh(ctx context.Context, a *Account) (map[string]any, error) {
+	if err := g.check(ctx, a); err != nil {
+		return nil, authConnectionFenceError(ctx, err)
+	}
+	if expiredWithoutRefreshToken(a) {
+		g.provider.disableAccountMissingRefreshToken(a, errOpenAIMissingRefreshToken.Error())
+		return nil, errOpenAIMissingRefreshToken
+	}
+	return g.OAuthRefreshExecutor.Refresh(ctx, a)
+}
+
+func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Account, check openAILegacyPolicyCheck) (string, error) {
 	p.ensureMetrics()
 	if account == nil {
 		return "", errors.New("account is nil")
@@ -159,15 +262,24 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	// 2) Refresh if needed (pre-expiry skew).
 	expiresAt := account.GetCredentialAsTime("expires_at")
 	needsRefresh := !account.IsOpenAIPersonalAccessToken() && (expiresAt == nil || time.Until(*expiresAt) <= openAITokenRefreshSkew)
+	if needsRefresh {
+		ctx = openAIAuthReadContext(ctx, p.accountRepo)
+		check = p.resolveLegacyPolicyCheck(check)
+	}
+	guarded := check != nil && p.refreshAPI != nil && p.executor != nil
+	missing := false
 	if needsRefresh && strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
-		if expiresAt != nil && !time.Now().Before(*expiresAt) {
-			const reason = "openai access_token expired and refresh_token is missing"
-			// 永久故障：缺失 refresh_token 时账号无法自愈，必须立即从调度池剔除，
-			// 否则会被反复选中、每次都在 token 阶段直接返回错误，对用户呈现持续 502。
-			p.disableAccountMissingRefreshToken(account, reason)
-			return "", errors.New(reason)
+		missing = expiresAt != nil && !time.Now().Before(*expiresAt)
+		if missing && !guarded {
+			if check != nil {
+				if err := check(ctx, account); err != nil {
+					return "", err
+				}
+			}
+			p.disableAccountMissingRefreshToken(account, errOpenAIMissingRefreshToken.Error())
+			return "", errOpenAIMissingRefreshToken
 		}
-		needsRefresh = false
+		needsRefresh = missing
 	}
 	refreshFailed := false
 
@@ -175,8 +287,16 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		p.metrics.refreshRequests.Add(1)
 		p.metrics.touchNow()
 
-		result, err := p.refreshAPI.RefreshIfNeeded(ctx, account, p.executor, openAITokenRefreshSkew)
+		executor := p.executor
+		if guarded {
+			executor = guardedOpenAIRefresh{OAuthRefreshExecutor: executor, provider: p, check: check}
+		}
+		result, err := p.refreshAPI.RefreshIfNeeded(ctx, account, executor, openAITokenRefreshSkew)
 		if err != nil {
+			// A denied legacy grant must never fall back to its old token.
+			if missing || isAuthConnectionRejection(err) || IsOpenAITurnAdmissionError(err) || errors.Is(err, errOpenAIMissingRefreshToken) || ctx.Err() != nil {
+				return "", err
+			}
 			_, hasRequestRoute := openAIRequestProxyFromContext(ctx, account.ID)
 			if hasRequestRoute && (errors.Is(err, errOpenAIRequestProxyUnavailable) || infraerrors.Reason(err) == "OPENAI_PROXY_UNAVAILABLE") {
 				// A rejected request route must not fall back to the old token.
@@ -200,6 +320,9 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 					slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
 					return token, nil
 				}
+			}
+			if missing {
+				return "", errOpenAIMissingRefreshToken
 			}
 		} else if result.Refreshed {
 			p.metrics.refreshSuccess.Add(1)

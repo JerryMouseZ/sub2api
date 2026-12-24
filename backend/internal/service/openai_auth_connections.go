@@ -49,6 +49,16 @@ type OpenAIAuthConnectionLease struct {
 	Epoch int64
 }
 
+// Optional primary-store reads. Legacy registrations still use their own
+// credential stores and repositories without these methods retain list reads.
+type OpenAIAuthConnectionRuntimeReader interface {
+	GetAuthConnection(context.Context, int64, string) (*OpenAIAuthConnection, error)
+}
+
+type OpenAIAuthConnectionSendValidator interface {
+	ValidateManagedAuthConnectionSend(context.Context, int64, string, int64) error
+}
+
 type OpenAIAuthConnectionRepository interface {
 	BeginAuthConnectionRefresh(context.Context, *OpenAIAuthConnection, string) (bool, error)
 	MarkAuthConnectionRefresh(context.Context, *OpenAIAuthConnection, string) (bool, error)
@@ -93,10 +103,17 @@ func (s *OpenAIOAuthReauthService) connectionAccount(ctx context.Context, id int
 	if err != nil || a == nil {
 		return nil, infraerrors.NotFound("OPENAI_CONNECTION_ACCOUNT_NOT_FOUND", "Account not found")
 	}
-	if a.Platform != PlatformOpenAI || a.IsCredentialShadow() || (a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey) {
-		return nil, infraerrors.BadRequest("OPENAI_CONNECTION_ACCOUNT_INVALID", "Connections require an OpenAI parent account")
+	if err := validateConnectionParent(a); err != nil {
+		return nil, err
 	}
 	return a, nil
+}
+
+func validateConnectionParent(a *Account) error {
+	if a.Platform != PlatformOpenAI || a.IsCredentialShadow() || (a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey) {
+		return infraerrors.BadRequest("OPENAI_CONNECTION_ACCOUNT_INVALID", "Connections require an OpenAI parent account")
+	}
+	return nil
 }
 
 // Management accepts only OAuth parents. Keep connectionAccount and the internal
@@ -116,26 +133,31 @@ func (s *OpenAIOAuthReauthService) managementConnectionAccount(ctx context.Conte
 }
 
 func (s *OpenAIOAuthReauthService) ListAuthConnections(ctx context.Context, id int64) ([]*OpenAIAuthConnection, error) {
-	if _, err := s.managementConnectionAccount(ctx, id); err != nil {
+	a, err := s.managementConnectionAccount(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-	return s.listRuntimeAuthConnections(ctx, id)
+	return s.listAuthConnectionsForParent(ctx, a)
 }
 
 // Internal inference read: also accepts historical managed API key parents.
 func (s *OpenAIOAuthReauthService) listRuntimeAuthConnections(ctx context.Context, id int64) ([]*OpenAIAuthConnection, error) {
+	if _, err := s.connectionRepository(); err != nil {
+		return nil, err
+	}
+	a, err := s.connectionAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.listAuthConnectionsForParent(ctx, a)
+}
+
+func (s *OpenAIOAuthReauthService) listAuthConnectionsForParent(ctx context.Context, a *Account) ([]*OpenAIAuthConnection, error) {
 	r, err := s.connectionRepository()
 	if err != nil {
 		return nil, err
 	}
-	if _, err = s.connectionAccount(ctx, id); err != nil {
-		return nil, err
-	}
-	managed, err := r.ListAuthConnections(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	a, err := s.connectionAccount(ctx, id)
+	managed, err := r.ListAuthConnections(ctx, a.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -178,11 +200,36 @@ func (s *OpenAIOAuthReauthService) CreateAuthConnection(ctx context.Context, id 
 	return c, nil
 }
 
+func isLegacyConnectionID(accountID int64, id string) bool {
+	return id == legacyConnectionID(accountID, "primary") || id == legacyConnectionID(accountID, "bps") || id == legacyConnectionID(accountID, "siwc")
+}
+
 func (s *OpenAIOAuthReauthService) authConnection(ctx context.Context, accountID int64, id string) (*OpenAIAuthConnection, error) {
+	return s.readAuthConnection(ctx, accountID, id, nil)
+}
+
+func (s *OpenAIOAuthReauthService) readAuthConnection(ctx context.Context, accountID int64, id string, parent *Account) (*OpenAIAuthConnection, error) {
 	if _, err := uuid.Parse(id); err != nil {
 		return nil, infraerrors.BadRequest("OPENAI_CONNECTION_ID_INVALID", "Invalid connection ID")
 	}
-	connections, err := s.listRuntimeAuthConnections(ctx, accountID)
+	if _, err := s.connectionRepository(); err != nil {
+		return nil, err
+	}
+	if reader, ok := s.repo.(OpenAIAuthConnectionRuntimeReader); ok && !isLegacyConnectionID(accountID, id) {
+		if parent == nil || parent.ID != accountID {
+			if _, err := s.connectionAccount(ctx, accountID); err != nil {
+				return nil, err
+			}
+		}
+		return reader.GetAuthConnection(ctx, accountID, id)
+	}
+	var connections []*OpenAIAuthConnection
+	var err error
+	if parent != nil && parent.ID == accountID {
+		connections, err = s.listAuthConnectionsForParent(ctx, parent)
+	} else {
+		connections, err = s.listRuntimeAuthConnections(ctx, accountID)
+	}
 	if err != nil {
 		return nil, err
 	}

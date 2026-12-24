@@ -270,6 +270,12 @@ func (s *OpenAIGatewayService) doExcelBPSRequestTo(ctx context.Context, c *gin.C
 		if err == nil {
 			return resp, lease, proxy, nil
 		}
+		if IsOpenAITurnAdmissionError(err) || isAuthConnectionRejection(err) {
+			if lease != nil {
+				lease.Release()
+			}
+			return nil, nil, proxy, err
+		}
 		// Even an unusual response+error result makes replay unsafe.
 		retry := !isControlledExperiment(ctx) && managed && attempt == 1 && resp == nil && evidence.unsent() && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 		if resp != nil && resp.Body != nil {

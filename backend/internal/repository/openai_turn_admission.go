@@ -23,6 +23,19 @@ func (r *accountRepository) GatewayAdmissionChecksAuthPolicy(repo service.OpenAI
 	return ok && auth != nil && auth.db != nil && r.sql == auth.db
 }
 
+// Only the account repository can associate the caller's Ent transaction
+// with its primary pool. Never lend it to a separate authorization store.
+type openAIAuthPoolKey struct{ pool *sql.DB }
+
+func (r *accountRepository) WithOpenAIAuthTransaction(ctx context.Context) context.Context {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		if pool, ok := r.sql.(*sql.DB); ok && pool != nil {
+			return context.WithValue(ctx, openAIAuthPoolKey{pool}, tx)
+		}
+	}
+	return ctx
+}
+
 // CommittedAccountPaused is an additional veto for a fixed snapshot. Read
 // only the two pause sources from the primary, never credentials or grants.
 // The outer transaction owns a connection, so a single-slot pool cannot
@@ -54,6 +67,15 @@ func (r *accountRepository) CommittedAccountPaused(ctx context.Context, id int64
 // proxy and both pause sources under the caller's transaction or route permit.
 // Gateway identities cannot have parents and require a live policy instead.
 func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, accountID, gatewayGroupID int64) (*service.OpenAITurnAdmissionSnapshot, error) {
+	return r.GetOpenAITurnAdmissionSnapshotWithAffinity(ctx, accountID, gatewayGroupID, 0, "")
+}
+
+func (r *accountRepository) GetOpenAITurnAdmissionSnapshotWithAffinity(ctx context.Context, accountID, gatewayGroupID, apiKeyID int64, sessionHash string) (*service.OpenAITurnAdmissionSnapshot, error) {
+	_, inTx := r.sql.(*dbent.Tx)
+	committed := !inTx && dbent.TxFromContext(ctx) == nil
+	if !committed {
+		sessionHash = ""
+	}
 	var snapshot service.OpenAITurnAdmissionSnapshot
 	var err error
 	if gatewayGroupID != 0 {
@@ -69,12 +91,15 @@ func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, 
 				Where(entsql.And(entsql.ColumnsEQ(policy.C("account_id"), s.C(dbaccount.FieldID)), entsql.IsTrue(policy.C("enabled"))))
 			s.Where(entsql.NotExists(enabled))
 		})
+		snapshot.AuthPolicyProjected = err == nil
 	} else {
-		snapshot.Account, snapshot.Parent, snapshot.RequiresIndependentPauseCheck, err = r.readOpenAITurnAdmissionSnapshot(ctx, accountID)
+		snapshot.Account, snapshot.Parent, err = r.readOpenAITurnAdmission(ctx, accountID, &snapshot, apiKeyID, sessionHash)
 	}
 	if err != nil {
 		return nil, err
 	}
+	// Transaction-local state cannot attest to committed policy.
+	snapshot.AuthPolicyAttested = snapshot.AuthPolicyProjected && committed
 	return &snapshot, nil
 }
 
@@ -82,12 +107,14 @@ func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, 
 // The outer Ent query applies the observer and live-account predicates to BOTH.
 // Turn admission needs membership/model restrictions, not group pricing.
 func (r *accountRepository) GetOpenAITurnAdmission(ctx context.Context, id int64) (*service.Account, *service.Account, error) {
-	selected, parent, _, err := r.readOpenAITurnAdmissionSnapshot(ctx, id)
-	return selected, parent, err
+	return r.readOpenAITurnAdmission(ctx, id, nil, 0, "")
 }
 
-func (r *accountRepository) readOpenAITurnAdmissionSnapshot(ctx context.Context, id int64) (*service.Account, *service.Account, bool, error) {
+func (r *accountRepository) readOpenAITurnAdmission(ctx context.Context, id int64, snapshot *service.OpenAITurnAdmissionSnapshot, apiKeyID int64, sessionHash string) (*service.Account, *service.Account, error) {
 	entities, err := r.readRouteEntities(ctx, func(s *entsql.Selector) {
+		if snapshot != nil {
+			projectTurnAuth(s, id, apiKeyID, sessionHash)
+		}
 		dialect := entsql.Dialect(s.Dialect())
 		target := dialect.Table(dbaccount.Table).As("target")
 		ids := dialect.SelectExpr(entsql.Raw("unnest(ARRAY[target.id, target.parent_account_id])")).
@@ -95,48 +122,81 @@ func (r *accountRepository) readOpenAITurnAdmissionSnapshot(ctx context.Context,
 		s.Where(entsql.In(s.C(dbaccount.FieldID), ids))
 	}, nil)
 	if err != nil {
-		return nil, nil, false, err
-	}
-	if len(entities) == 0 {
-		return nil, nil, false, service.ErrAccountNotFound
-	}
-	needsPauseCheck, err := routeNeedsIndependentPauseCheck(entities[0], r.routeReadUsesTransaction(ctx))
-	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	var selected, parent *dbent.Account
 	for _, m := range entities {
 		if m.ID == id {
 			if selected != nil {
-				return nil, nil, false, service.ErrAccountNotFound
+				return nil, nil, service.ErrAccountNotFound
 			}
 			selected = m
 		} else {
 			if parent != nil {
-				return nil, nil, false, service.ErrAccountNotFound
+				return nil, nil, service.ErrAccountNotFound
 			}
 			parent = m
 		}
 	}
 	if selected == nil {
-		return nil, nil, false, service.ErrAccountNotFound
+		return nil, nil, service.ErrAccountNotFound
 	}
 	a, err := hydrateRouteAccount(selected)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
+	}
+	if snapshot != nil {
+		snapshot.RequiresIndependentPauseCheck, err = routeNeedsIndependentPauseCheck(selected, r.routeReadUsesTransaction(ctx))
+		if err != nil {
+			return nil, nil, err
+		}
+		// Missing projections cannot attest policy. Older readers must still
+		// perform the independent lookup, including for credential shadows.
+		value, _ := selected.Value(routeAuthManaged)
+		snapshot.AuthPolicyManaged, snapshot.AuthPolicyProjected = value.(bool)
+		if snapshot.AuthPolicyManaged && a.IsOpenAI() && !a.IsShadow() {
+			if sessionHash != "" {
+				pin, err := selected.Value(routeAuthAffinity)
+				if err != nil {
+					return nil, nil, err
+				}
+				switch id := pin.(type) {
+				case string:
+					snapshot.PinnedAuthConnectionID = id
+				case []byte:
+					snapshot.PinnedAuthConnectionID = string(id)
+				}
+				snapshot.AffinityAttested = snapshot.PinnedAuthConnectionID != ""
+			}
+			var tuples []authConnectionTuple
+			if err := routeJSON(selected, routeAuthConnections, &tuples); err != nil {
+				return nil, nil, err
+			}
+			snapshot.AuthConnections = make([]*service.OpenAIAuthConnection, 0, len(tuples))
+			for _, tuple := range tuples {
+				c, err := scanAuthConnection(tuple)
+				if err != nil {
+					return nil, nil, err
+				}
+				if c.AccountID != a.ID {
+					return nil, nil, service.ErrAccountNotFound
+				}
+				snapshot.AuthConnections = append(snapshot.AuthConnections, c)
+			}
+		}
 	}
 	if !a.IsShadow() {
 		if parent != nil {
-			return nil, nil, false, service.ErrAccountNotFound
+			return nil, nil, service.ErrAccountNotFound
 		}
-		return a, nil, needsPauseCheck, nil
+		return a, nil, nil
 	}
 	if parent == nil || parent.ID != *a.ParentAccountID {
-		return nil, nil, false, service.ErrAccountNotFound
+		return nil, nil, service.ErrAccountNotFound
 	}
 	owner, err := hydrateRouteAccount(parent)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
-	return a, owner, needsPauseCheck, nil
+	return a, owner, nil
 }
