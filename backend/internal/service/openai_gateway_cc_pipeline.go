@@ -50,12 +50,16 @@ func (f *flushBeforeUpstreamRead) Read(p []byte) (int, error) {
 
 // newUpstreamSSEScanner 构造读取上游 SSE 流的行扫描器，按配置放大单行上限。
 func (s *OpenAIGatewayService) newUpstreamSSEScanner(r io.Reader) *bufio.Scanner {
+	return s.newUpstreamSSEScannerWithBuffer(r, make([]byte, sseScannerBuf64KSize))
+}
+
+func (s *OpenAIGatewayService) newUpstreamSSEScannerWithBuffer(r io.Reader, initial []byte) *bufio.Scanner {
 	scanner := bufio.NewScanner(r)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner.Buffer(initial, maxLineSize)
 	return scanner
 }
 
@@ -376,7 +380,6 @@ func (s *OpenAIGatewayService) scanCCStream(
 	stagingEvent := false
 	eventBytes := 0
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
 	handleLine := func(line string) bool {
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
 		if eventType, ok := extractOpenAISSEEventLine(line); ok && eventType == "error" {
@@ -474,6 +477,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 	// 与原生 Responses / Chat 流路径共用 gateway.stream_data_interval_timeout。
 	streamInterval := anthropicNativeStreamInterval(s.cfg)
 	if streamInterval <= 0 {
+		buf := getSSEScannerBuf64K()
+		defer putSSEScannerBuf64K(buf)
+		scanner := s.newUpstreamSSEScannerWithBuffer(resp.Body, buf[:])
 		for scanner.Scan() {
 			if handleLine(scanner.Text()) {
 				break
@@ -483,7 +489,8 @@ func (s *OpenAIGatewayService) scanCCStream(
 			st.Err = scanner.Err()
 		}
 	} else {
-		pump := newAnthropicNativeLinePump(scanner, streamInterval)
+		// The pump may still be reading after stop returns. Give it private storage.
+		pump := newAnthropicNativeLinePump(s.newUpstreamSSEScanner(resp.Body), streamInterval)
 		defer pump.stop()
 		for {
 			line, rerr := pump.next()

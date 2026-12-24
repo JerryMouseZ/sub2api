@@ -984,8 +984,6 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		prior.record(event)
 	}
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
-
 	streamInterval := time.Duration(0)
 	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
 		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
@@ -1029,8 +1027,13 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	}
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
+	body := resp.Body
 	go func() {
 		defer close(events)
+		// The caller can return while Read is blocked. Only this goroutine owns the buffer.
+		buf := getSSEScannerBuf64K()
+		defer putSSEScannerBuf64K(buf)
+		scanner := s.newUpstreamSSEScannerWithBuffer(body, buf[:])
 		for scanner.Scan() {
 			select {
 			case events <- scanEvent{line: scanner.Text()}:
@@ -1053,18 +1056,18 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		case ev, ok := <-events:
 			if !ok {
 				if frame, ok := parser.Finish(); ok {
-					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+					raw := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 					if o := upstreamResponseModelObserverFromContext(c); o != nil && o.search != nil {
-						o.search.observeOpenAI([]byte(payload), gjson.Get(payload, "type").Str)
+						o.search.observeOpenAI([]byte(raw), gjson.Get(raw, "type").Str)
 					}
-					payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
-					outputSlots.Observe([]byte(payload))
+					payload := restoreCodexToolNamesFromContext(c, []byte(raw))
+					outputSlots.Observe(payload)
 					var event apicompat.ResponsesStreamEvent
-					if err := json.Unmarshal([]byte(payload), &event); err == nil {
-						s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+					if err := json.Unmarshal(payload, &event); err == nil {
+						s.parseSSEUsageBytesWithType(payload, event.Type, &usage)
 						acc.ProcessEvent(&event)
 						recordPrior(&event)
-						if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
+						if response := openAICompatTerminalResponse(&event, payload); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
 							if event.Usage != nil {
 								usage = copyOpenAIUsageFromResponsesUsage(event.Usage, usage)
 								if response.Usage == nil {
@@ -1075,7 +1078,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 								usage = copyOpenAIUsageFromResponsesUsage(response.Usage, usage)
 							}
 							outputSlots.fillTerminalOutput(event.Type, response)
-							return response, usage, acc, prior, event.Type, []byte(payload), nil
+							return response, usage, acc, prior, event.Type, payload, nil
 						}
 					}
 				}
@@ -1099,27 +1102,27 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			if !ok {
 				continue
 			}
-			payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+			raw := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 			if o := upstreamResponseModelObserverFromContext(c); o != nil && o.search != nil {
-				o.search.observeOpenAI([]byte(payload), gjson.Get(payload, "type").Str)
+				o.search.observeOpenAI([]byte(raw), gjson.Get(raw, "type").Str)
 			}
-			payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
-			outputSlots.Observe([]byte(payload))
+			payload := restoreCodexToolNamesFromContext(c, []byte(raw))
+			outputSlots.Observe(payload)
 
 			var event apicompat.ResponsesStreamEvent
-			if err := json.Unmarshal([]byte(payload), &event); err != nil {
+			if err := json.Unmarshal(payload, &event); err != nil {
 				logger.L().Warn(logPrefix+": failed to parse event",
 					zap.Error(err),
 					zap.String("request_id", requestID),
 				)
 				continue
 			}
-			s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+			s.parseSSEUsageBytesWithType(payload, event.Type, &usage)
 
 			acc.ProcessEvent(&event)
 			recordPrior(&event)
 
-			if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
+			if response := openAICompatTerminalResponse(&event, payload); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
 				if event.Usage != nil {
 					usage = copyOpenAIUsageFromResponsesUsage(event.Usage, usage)
 					if response.Usage == nil {
@@ -1130,7 +1133,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					usage = copyOpenAIUsageFromResponsesUsage(response.Usage, usage)
 				}
 				outputSlots.fillTerminalOutput(event.Type, response)
-				return response, usage, acc, prior, event.Type, []byte(payload), nil
+				return response, usage, acc, prior, event.Type, payload, nil
 			}
 
 		case <-timeoutCh:
@@ -1175,8 +1178,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	searchCount := 0
 	streamSearchSeen := make(map[string]struct{})
 	countSearch := account != nil && account.IsGrok()
-
-	scanner := s.newUpstreamSSEScanner(resp.Body)
 
 	streamInterval := time.Duration(0)
 	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
@@ -1470,6 +1471,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 	// ── No keepalive: fast synchronous path (no goroutine overhead) ──
 	if streamInterval <= 0 && keepaliveInterval <= 0 {
+		buf := getSSEScannerBuf64K()
+		defer putSSEScannerBuf64K(buf)
+		scanner := s.newUpstreamSSEScannerWithBuffer(resp.Body, buf[:])
 		var parser openAICompatSSEFrameParser
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -1523,8 +1527,13 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return false
 		}
 	}
+	body := resp.Body
 	go func() {
 		defer close(events)
+		// The caller can return while Read is blocked. Only this goroutine owns the buffer.
+		buf := getSSEScannerBuf64K()
+		defer putSSEScannerBuf64K(buf)
+		scanner := s.newUpstreamSSEScannerWithBuffer(body, buf[:])
 		for scanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			if !sendEvent(scanEvent{line: scanner.Text()}) {
