@@ -63,6 +63,14 @@ func (s *APIKeyService) applyGroupPolicy(ctx context.Context, key *APIKey) (*API
 	if s.localAuth != nil {
 		return key, nil
 	}
+	// ConfiguredGroupIDs treats an omitted list as the primary alone. Neither
+	// policy can restrict this binding further when both fallbacks are absent.
+	if key != nil && key.GroupID != nil && *key.GroupID > 0 &&
+		key.Group != nil && key.Group.ID == *key.GroupID &&
+		key.Group.FallbackGroupID == nil && key.Group.FallbackGroupIDOnInvalidRequest == nil &&
+		(len(key.GroupIDs) == 0 || len(key.GroupIDs) == 1 && key.GroupIDs[0] == *key.GroupID) {
+		return key, nil
+	}
 	enabled, err := s.multiGroupEnabled(ctx)
 	if err != nil {
 		return nil, err

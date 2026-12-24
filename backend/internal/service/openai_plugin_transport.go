@@ -53,18 +53,8 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 			return nil, errOpenAIRequestProxyUnavailable
 		}
 	}
-	if s.excelOAuthReauth != nil {
-		if err := s.excelOAuthReauth.validateAuthConnectionPolicy(request.Context(), account); err != nil {
-			return nil, err
-		}
-	}
-	if account != nil && account.AuthConnectionID != "" {
-		if s.excelOAuthReauth == nil {
-			return nil, fmt.Errorf("authorization connection service unavailable")
-		}
-		if err := s.excelOAuthReauth.ValidateAuthConnectionSend(request.Context(), account); err != nil {
-			return nil, err
-		}
+	if account.AuthConnectionID != "" && s.excelOAuthReauth == nil {
+		return nil, fmt.Errorf("authorization connection service unavailable")
 	}
 	var phaseGuard *openAIHTTPPhaseGuard
 	request, phaseGuard = s.guardOpenAIHTTPRequest(request, account)
@@ -103,6 +93,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 		if err := s.fenceAuthConnectionEgress(request.Context(), request, account); err != nil {
 			return nil, err
 		}
+		request = s.withPreRequestRetryFence(request, account)
 		observeAttempt := s.observePriorityAttempt(request, account)
 		resp, err := s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 		observeAttempt(resp, err)

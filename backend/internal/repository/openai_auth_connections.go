@@ -4,11 +4,22 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const authConnectionColumns = `id::text,account_id,kind,label,status,issuer,client_id,subject,identity_verified,workspace,resource,audience,scopes,capabilities,host_id,credentials_ciphertext,revision,preferred,cooldown_until,refresh_state,refresh_attempt_id,refresh_candidate_ciphertext,lease_owner,lease_epoch`
+// Keep the tuple order identical for direct reads and admission. Inactive
+// registrations still participate in pinning, but never need either secret.
+const (
+	authConnectionMetadata = `id::text,account_id,kind,label,status,issuer,client_id,subject,identity_verified,workspace,resource,audience,scopes,capabilities,host_id,`
+	authConnectionState    = `,revision,preferred,cooldown_until,refresh_state,refresh_attempt_id,`
+	authConnectionLease    = `,lease_owner,lease_epoch`
+	authConnectionColumns  = authConnectionMetadata + "credentials_ciphertext" + authConnectionState + "refresh_candidate_ciphertext" + authConnectionLease
+	authAdmissionColumns   = authConnectionMetadata + "CASE WHEN c.status='active' THEN c.credentials_ciphertext ELSE '' END" +
+		authConnectionState + "CASE WHEN c.status='active' THEN c.refresh_candidate_ciphertext ELSE '' END" + authConnectionLease
+)
 
 func scanAuthConnection(row interface{ Scan(...any) error }) (*service.OpenAIAuthConnection, error) {
 	c := new(service.OpenAIAuthConnection)
@@ -26,8 +37,96 @@ func scanAuthConnection(row interface{ Scan(...any) error }) (*service.OpenAIAut
 	return c, nil
 }
 
+// Admission and direct reads share both the column list and typed scan
+// destinations. Preserve JSONB arrays as raw bytes for scanAuthConnection.
+type authConnectionTuple []json.RawMessage
+
+func (row authConnectionTuple) Scan(dest ...any) error {
+	if len(row) != len(dest) {
+		return errors.New("invalid authorization connection projection")
+	}
+	for i, v := range row {
+		if raw, ok := dest[i].(*[]byte); ok {
+			*raw = v
+		} else if err := json.Unmarshal(v, dest[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *openAIOAuthReauthRepository) GetAuthConnection(ctx context.Context, accountID int64, id string) (*service.OpenAIAuthConnection, error) {
+	rows, err := r.authReader(ctx).QueryContext(ctx, "SELECT "+authConnectionColumns+" FROM openai_auth_connections WHERE account_id=$1 AND id=$2", accountID, id)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, infraerrors.NotFound("OPENAI_CONNECTION_NOT_FOUND", "Authorization connection not found")
+	}
+	return scanAuthConnection(rows)
+}
+
+// Check the scheduled row (including a shadow child or gateway relay), not
+// its credential parent. Both sends use the caller's primary transaction when shared.
+const authEgressEligible = `a.id=$1 AND a.deleted_at IS NULL AND a.status='active' AND a.schedulable
+	AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
+	AND (a.overload_until IS NULL OR a.overload_until <= clock_timestamp())
+	AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= clock_timestamp())
+	AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= clock_timestamp())
+	AND NOT EXISTS (SELECT 1 FROM account_performance_monitors m WHERE m.account_id=a.id AND m.paused)
+	AND NOT EXISTS (SELECT 1 FROM ai_ops_controls o WHERE o.account_id=a.id AND o.ai_paused)`
+
+func (r *openAIOAuthReauthRepository) CheckLegacyAuthConnectionEgress(ctx context.Context, accountID int64) error {
+	var managed bool
+	err := scanSingleRow(ctx, r.authReader(ctx), `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id=a.id AND p.enabled)
+		FROM accounts a WHERE `+authEgressEligible, []any{accountID}, &managed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &service.OpenAITurnAdmissionError{Reason: "account_ineligible"}
+	}
+	if err != nil {
+		return err
+	}
+	if managed {
+		return infraerrors.Conflict("OPENAI_CONNECTION_SELECTION_CHANGED", "Account authorization selection changed; retry with the current connection")
+	}
+	return nil
+}
+
+func (r *openAIOAuthReauthRepository) ValidateManagedAuthConnectionSend(ctx context.Context, accountID int64, id string, revision int64) error {
+	var managed, parentValid, found, valid bool
+	err := scanSingleRow(ctx, r.authReader(ctx), `SELECT
+		EXISTS (SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id=$1 AND p.enabled),
+		a.platform='openai' AND a.parent_account_id IS NULL AND a.type IN ('oauth','apikey'),
+		c.id IS NOT NULL,
+		COALESCE(c.revision=$3 AND c.status='active' AND c.refresh_state IN ('','idle')
+			AND jsonb_array_length(c.capabilities)>0
+			AND (c.cooldown_until IS NULL OR c.cooldown_until<=clock_timestamp()),false)
+		FROM accounts a LEFT JOIN openai_auth_connections c ON c.account_id=a.id AND c.id=$2
+		WHERE `+authEgressEligible, []any{accountID, id, revision}, &managed, &parentValid, &found, &valid)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return &service.OpenAITurnAdmissionError{Reason: "account_ineligible"}
+	case err != nil:
+		return err
+	case !managed:
+		return infraerrors.Conflict("OPENAI_CONNECTION_SELECTION_CHANGED", "Managed routing was disabled; start a new request")
+	case !parentValid:
+		return infraerrors.BadRequest("OPENAI_CONNECTION_ACCOUNT_INVALID", "Connections require an OpenAI parent account")
+	case !found:
+		return infraerrors.NotFound("OPENAI_CONNECTION_NOT_FOUND", "Authorization connection not found")
+	case !valid:
+		return infraerrors.Conflict("OPENAI_CONNECTION_CHANGED", "Connection changed; reload before retrying")
+	default:
+		return nil
+	}
+}
+
 func (r *openAIOAuthReauthRepository) ListAuthConnections(ctx context.Context, id int64) ([]*service.OpenAIAuthConnection, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+authConnectionColumns+` FROM openai_auth_connections WHERE account_id=$1 ORDER BY created_at,id`, id)
+	rows, err := r.authReader(ctx).QueryContext(ctx, `SELECT `+authConnectionColumns+` FROM openai_auth_connections WHERE account_id=$1 ORDER BY created_at,id`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +278,6 @@ func (r *openAIOAuthReauthRepository) UseLegacyAuthConnections(ctx context.Conte
 
 func (r *openAIOAuthReauthRepository) AuthConnectionsManaged(ctx context.Context, accountID int64) (bool, error) {
 	var managed bool
-	err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies WHERE account_id=$1 AND enabled)`, accountID).Scan(&managed)
+	err := scanSingleRow(ctx, r.authReader(ctx), `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies WHERE account_id=$1 AND enabled)`, []any{accountID}, &managed)
 	return managed, err
 }

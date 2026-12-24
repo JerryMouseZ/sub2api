@@ -7,26 +7,64 @@ import (
 	"github.com/google/uuid"
 )
 
+// Repositories with an atomic setting check need no separate preflight read.
+type personalLeaseSettingGate interface {
+	PersonalLeaseChecksTeamsSetting() bool
+}
+
+type personalTurnScope struct {
+	repo     TeamRuntimeRepository
+	settings *SettingService
+	userID   int64
+	origin   PersonalLeaseOrigin
+}
+
+func (p *personalTurnScope) begin(ctx context.Context, turn int) (*TeamRequest, error) {
+	gate, ok := p.repo.(personalLeaseSettingGate)
+	if p.settings != nil && (!ok || !gate.PersonalLeaseChecksTeamsSetting()) {
+		enabled, err := p.settings.IsTeamsEnabled(ctx)
+		if err != nil || !enabled {
+			return nil, err
+		}
+	}
+	id := uuid.NewString()
+	origin := p.origin
+	origin.Turn = turn
+	ok, err := p.repo.BeginPersonalTransferLease(ctx, p.userID, id, origin)
+	if err != nil || !ok {
+		return nil, err
+	}
+	lease := &TeamRequest{repo: p.repo, id: id, personal: true, userID: p.userID, origin: origin}
+	lease.refs.Store(1)
+	return lease, nil
+}
+
 // PersonalBillingTurns follows the independent settlement lifetime of each
 // Responses WebSocket turn. A handler can start a turn before the previous
 // AfterTurn finishes. Never wait for the database while holding the mutex.
 type PersonalBillingTurns struct {
-	mu      sync.Mutex
-	repo    TeamRuntimeRepository
-	userID  int64
-	origin  PersonalLeaseOrigin
+	mu sync.Mutex
+	*personalTurnScope
 	pending map[int]*TeamRequest
 }
 
 func NewPersonalBillingTurns(ctx context.Context) *PersonalBillingTurns {
-	first := TeamRequestFromContext(ctx)
-	if !first.Personal() {
+	if ctx == nil {
 		return nil
 	}
-	return &PersonalBillingTurns{
-		repo: first.repo, userID: first.userID, origin: first.origin,
-		pending: map[int]*TeamRequest{1: first},
+	first := TeamRequestFromContext(ctx)
+	scope, _ := ctx.Value(personalTurnScopeKey{}).(*personalTurnScope)
+	if first != nil && !first.Personal() {
+		return nil
 	}
+	if scope == nil {
+		if first == nil {
+			return nil
+		}
+		scope = &personalTurnScope{repo: first.repo, userID: first.userID, origin: first.origin}
+	}
+	// A nil entry records an already checked, unleased handshake.
+	return &PersonalBillingTurns{personalTurnScope: scope, pending: map[int]*TeamRequest{1: first}}
 }
 
 func (p *PersonalBillingTurns) Begin(ctx context.Context, turn int) error {
@@ -40,17 +78,9 @@ func (p *PersonalBillingTurns) Begin(ctx context.Context, turn int) error {
 		return nil
 	}
 
-	id := uuid.NewString()
-	origin := p.origin
-	origin.Turn = turn
-	ok, err := p.repo.BeginPersonalTransferLease(ctx, p.userID, id, origin)
+	lease, err := p.begin(ctx, turn)
 	if err != nil {
 		return err
-	}
-	var lease *TeamRequest
-	if ok {
-		lease = &TeamRequest{repo: p.repo, id: id, personal: true, userID: p.userID, origin: origin}
-		lease.refs.Store(1)
 	}
 	p.mu.Lock()
 	_, exists = p.pending[turn]

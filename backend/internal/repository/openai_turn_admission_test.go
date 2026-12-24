@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const turnReadRE = `SELECT .*account_performance_monitors.*ai_ops_controls.*account_groups.*proxies.*FROM "accounts".*unnest.*parent_account_id.*deleted_at`
+const turnReadRE = `SELECT .*account_performance_monitors.*ai_ops_controls.*account_groups.*EXISTS .*FROM groups g WHERE g.id=l.group_id AND g.deleted_at IS NULL.*proxies.*FROM "accounts".*unnest.*parent_account_id.*deleted_at`
 
 func turnReadFixture(t *testing.T) (*accountRepository, sqlmock.Sqlmock) {
 	t.Helper()
@@ -118,4 +118,33 @@ func TestOpenAITurnAdmissionNoVisibleChild(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrAccountNotFound)
 	require.Nil(t, a)
 	require.Nil(t, parent)
+}
+
+func TestOpenAITurnAdmissionTransactionIsolation(t *testing.T) {
+	repo, mock := turnReadFixture(t)
+	mock.ExpectBegin()
+	tx, err := repo.client.Tx(t.Context())
+	require.NoError(t, err)
+	ctx := dbent.NewTxContext(t.Context(), tx)
+	for _, tc := range []struct {
+		isolation string
+		fixed     bool
+	}{
+		{"read committed", false},
+		{"repeatable read", true},
+		{"serializable", true},
+	} {
+		rows := sqlmock.NewRows([]string{"id", "platform", "type", "status", "schedulable", routePause, routeLinks, routeProxy, routeOrigin, routeIsolation})
+		mock.ExpectQuery("SELECT .*current_setting.*transaction_isolation").WithArgs(int64(7)).
+			WillReturnRows(rows.AddRow(7, "openai", "oauth", "active", true, false, nil, nil, nil, tc.isolation))
+		snapshot, err := repo.GetOpenAITurnAdmissionSnapshot(ctx, 7, 0)
+		require.NoError(t, err)
+		require.Equal(t, tc.fixed, snapshot.RequiresIndependentPauseCheck)
+	}
+	// Never assume READ COMMITTED when the projection is absent.
+	mock.ExpectQuery(turnReadRE).WillReturnRows(turnReadRows().AddRow(7, "openai", "oauth", "active", true, nil, false, nil, nil, nil))
+	_, err = repo.GetOpenAITurnAdmissionSnapshot(ctx, 7, 0)
+	require.ErrorContains(t, err, routeIsolation)
+	mock.ExpectRollback()
+	require.NoError(t, tx.Rollback())
 }

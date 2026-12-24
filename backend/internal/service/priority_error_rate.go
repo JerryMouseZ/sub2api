@@ -232,7 +232,7 @@ func (s *OpenAIGatewayService) observePriorityAttempt(req *http.Request, account
 			var phaseErr *openAIHTTPPhaseTimeout
 			include := errors.As(context.Cause(req.Context()), &phaseErr) || !errors.Is(err, context.Canceled) && errors.As(err, &netErr)
 			scope.complete(observation, func(disconnected, forced bool) {
-				if !disconnected && scope.ctx.Err() == nil && (include || forced) {
+				if !IsOpenAITurnAdmissionError(err) && !disconnected && scope.ctx.Err() == nil && (include || forced) {
 					stats.attempts.report(key, false, stats.currentTime())
 					if trackUpstream {
 						stats.upstreamAttempts.report(upstreamKey, false, stats.currentTime())
@@ -285,27 +285,21 @@ func (s *OpenAIGatewayService) doPriorityObservedHTTP(req *http.Request, proxy s
 			route.complete(req.Context(), result, resultErr, nil)
 		}()
 	}
-	if s.excelOAuthReauth != nil {
-		if err := s.excelOAuthReauth.validateAuthConnectionPolicy(req.Context(), account); err != nil {
-			return nil, err
-		}
+	if account.AuthConnectionID != "" && s.excelOAuthReauth == nil {
+		return nil, errors.New("authorization connection service unavailable")
 	}
-	if account != nil && account.AuthConnectionID != "" {
-		if s.excelOAuthReauth == nil {
-			return nil, errors.New("authorization connection service unavailable")
-		}
-		if err := s.excelOAuthReauth.ValidateAuthConnectionSend(req.Context(), account); err != nil {
-			return nil, err
-		}
-	}
-
 	if err := s.priorityLatencyBeforeSend(req.Context(), account); err != nil {
 		return nil, err
 	}
 	observe := s.observePriorityAttempt(req, account)
+	// Adapter sends can follow their own slot waits and must always recheck.
+	if account.gatewayProtocolSource != nil {
+		consumePreSendGatewayAdmission(req.Context(), account.ID)
+	}
 	if err := s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
 		return nil, err
 	}
+	req = s.withPreRequestRetryFence(req, account)
 	resp, err := s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
 	observe(resp, err)
 	return resp, err

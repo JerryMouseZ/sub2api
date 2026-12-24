@@ -20,9 +20,14 @@ func (s *SettingService) collaborationEnabled(ctx context.Context, key string) (
 	}
 	return value == "true", nil
 }
+
 func (s *SettingService) IsTeamsEnabled(ctx context.Context) (bool, error) {
-	return s.collaborationEnabled(ctx, "teams_enabled")
+	if err := ctx.Err(); err != nil {
+		return false, ErrServiceUnavailable.WithCause(err)
+	}
+	return s.collaborationEnabled(ctx, SettingKeyTeamsEnabled)
 }
+
 func (s *SettingService) IsSubsitesEnabled(ctx context.Context) (bool, error) {
 	return s.collaborationEnabled(ctx, "subsites_enabled")
 }

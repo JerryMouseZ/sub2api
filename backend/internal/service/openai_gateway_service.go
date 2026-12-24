@@ -700,7 +700,12 @@ func WithOpenAIRPMCache(cache RPMCache) OpenAIGatewayOption {
 // WithOpenAIAuthConnections supplies the durable grant service to standalone
 // gateway embedders. Application Wire supplies it after resolving the cycle.
 func WithOpenAIAuthConnections(connections *OpenAIOAuthReauthService) OpenAIGatewayOption {
-	return func(s *OpenAIGatewayService) { s.excelOAuthReauth = connections }
+	return func(s *OpenAIGatewayService) {
+		s.excelOAuthReauth = connections
+		if s.openAITokenProvider != nil && connections != nil {
+			s.openAITokenProvider.SetLegacyPolicyCheck(connections.validateAuthConnectionPolicy)
+		}
+	}
 }
 
 // NewOpenAIGatewayService creates a new OpenAIGatewayService
@@ -784,6 +789,9 @@ func NewOpenAIGatewayService(
 	}
 	for _, option := range options {
 		option(svc)
+	}
+	if svc.excelOAuthReauth != nil && openAITokenProvider != nil {
+		openAITokenProvider.SetLegacyPolicyCheck(svc.excelOAuthReauth.validateAuthConnectionPolicy)
 	}
 
 	svc.logOpenAIWSModeBootstrap()
@@ -1467,12 +1475,58 @@ func hashSensitiveValueForLog(raw string) string {
 
 // GetAccessToken gets the access token for an OpenAI account
 func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Account) (string, string, error) {
+	return s.accessToken(ctx, account, nil)
+}
+
+// Only HTTP forwards that fence every physical send may defer the policy
+// read. Standalone callers and WS handshakes keep GetAccessToken semantics.
+func (s *OpenAIGatewayService) getForwardingAccessToken(ctx context.Context, account *Account, attempt openAIForwardAttempt) (string, string, error) {
+	return s.accessToken(ctx, account, &attempt)
+}
+
+func (s *OpenAIGatewayService) legacyPolicyChecker() openAILegacyPolicyCheck {
+	if s.excelOAuthReauth != nil {
+		return s.excelOAuthReauth.validateAuthConnectionPolicy
+	}
+	return accountLegacyPolicyChecker(s.accountRepo)
+}
+
+func (s *OpenAIGatewayService) accessToken(ctx context.Context, account *Account, attempt *openAIForwardAttempt) (string, string, error) {
 	defer requesttiming.Observe(ctx, "upstream_credentials")()
 	if err := validateOpenAIConnectionKind(account); err != nil {
 		return "", "", err
 	}
-	if s.excelOAuthReauth != nil {
-		if err := s.excelOAuthReauth.validateAuthConnectionPolicy(ctx, account); err != nil {
+	ctx = openAIAuthReadContext(ctx, s.accountRepo)
+	checkPolicy := s.legacyPolicyChecker()
+	var resolvedParent *Account
+	if attempt == nil && checkPolicy != nil {
+		if s.excelOAuthReauth == nil && account != nil && account.IsOpenAI() && account.AuthConnectionID == "" && account.IsShadow() {
+			if account.AdmittedCredentialParent() == nil {
+				if reader, ok := s.accountRepo.(OpenAITurnAdmissionSnapshotReader); ok {
+					snapshot, err := reader.GetOpenAITurnAdmissionSnapshot(ctx, account.ID, 0)
+					if err != nil {
+						if errors.Is(err, ErrAccountNotFound) {
+							return "", "", err
+						}
+						return "", "", authConnectionFenceError(ctx, err)
+					}
+					if snapshot == nil {
+						return "", "", denyOpenAITurn("latest_state_unavailable")
+					}
+					checker, _ := s.accountRepo.(legacyAuthConnectionPolicyChecker)
+					managed, err := legacySnapshotManaged(ctx, checker, snapshot, account.ID)
+					if err != nil {
+						return "", "", authConnectionFenceError(ctx, err)
+					}
+					if managed {
+						return "", "", legacySelectionChanged()
+					}
+					resolvedParent = snapshot.Parent
+				} else if err := checkPolicy(ctx, account); err != nil {
+					return "", "", err
+				}
+			}
+		} else if err := checkPolicy(ctx, account); err != nil {
 			return "", "", err
 		}
 	}
@@ -1480,8 +1534,13 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 		if s.excelOAuthReauth == nil {
 			return "", "", errors.New("authorization connection service unavailable")
 		}
-		token, err := s.excelOAuthReauth.ConnectionAccessToken(ctx, account.ID, account.AuthConnectionID)
 		kind := account.GetExtraString("openai_connection_kind")
+		token, current := currentConnectionToken(kind, account.Credentials)
+		var err error
+		if attempt == nil || attempt.accountID != account.ID || attempt.connectionID != account.AuthConnectionID ||
+			attempt.revision != account.AuthConnectionRevision || attempt.kind != kind || !current || token == "" || attempt.token != token {
+			token, err = s.excelOAuthReauth.ConnectionAccessToken(ctx, account.ID, account.AuthConnectionID)
+		}
 		if kind == "siwc" {
 			return token, "siwc", err
 		}
@@ -1495,11 +1554,15 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 	}
 	selectedSIWC := account.IsSIWCEnabled()
 	if account.IsShadow() {
-		credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
-		if err != nil {
-			return "", "", err
+		if resolvedParent != nil {
+			account = resolvedParent
+		} else {
+			credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+			if err != nil {
+				return "", "", err
+			}
+			account = credAccount
 		}
-		account = credAccount
 	}
 	if selectedSIWC {
 		if s.excelOAuthReauth == nil {
@@ -1508,6 +1571,12 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 		var cache OpenAITokenCache
 		if s.openAITokenProvider != nil {
 			cache = s.openAITokenProvider.tokenCache
+		}
+		// SIWC owns a separate grant and may refresh it on a read.
+		if attempt != nil {
+			if err := checkPolicy(ctx, account); err != nil {
+				return "", "", err
+			}
 		}
 		token, err := s.excelOAuthReauth.SIWCAccessToken(ctx, account, cache)
 		return token, "siwc", err
@@ -1533,7 +1602,21 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 		}
 		// 使用 TokenProvider 获取缓存的 token
 		if s.openAITokenProvider != nil {
-			accessToken, err := s.openAITokenProvider.GetAccessToken(ctx, account)
+			if attempt != nil && checkPolicy != nil {
+				// A cache hit is read-only. On a miss the provider may rotate a
+				// legacy grant or disable the account before the HTTP egress fence.
+				cache := s.openAITokenProvider.tokenCache
+				expiry := account.GetCredentialAsTime("expires_at")
+				if cache != nil && (account.IsOpenAIPersonalAccessToken() || expiry != nil && time.Until(*expiry) > openAITokenRefreshSkew) {
+					if token, err := cache.GetAccessToken(ctx, OpenAITokenCacheKey(account)); err == nil && strings.TrimSpace(token) != "" {
+						return token, "oauth", nil
+					}
+				}
+				if err := checkPolicy(ctx, account); err != nil {
+					return "", "", err
+				}
+			}
+			accessToken, err := s.openAITokenProvider.getAccessToken(ctx, account, checkPolicy)
 			if err != nil {
 				return "", "", err
 			}

@@ -272,30 +272,26 @@ func (r *teamRepository) ReserveRequest(ctx context.Context, lease string, amoun
 	return tx.Commit()
 }
 
+func (*teamRepository) PersonalLeaseChecksTeamsSetting() bool { return true }
+
 func (r *teamRepository) BeginPersonalTransferLease(ctx context.Context, user int64, id string, origin service.PersonalLeaseOrigin) (bool, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var balance float64
-	err = tx.QueryRowContext(ctx, `SELECT balance FROM users u WHERE u.id=$1 AND u.deleted_at IS NULL AND u.status='active'
- AND EXISTS(SELECT 1 FROM team_members m WHERE m.user_id=u.id AND m.status='active' AND m.deleted_at IS NULL)
- AND EXISTS(SELECT 1 FROM settings WHERE key='teams_enabled' AND value='true') FOR NO KEY UPDATE`, user).Scan(&balance)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO personal_transfer_leases
+	// Hold the same user lock that serializes deposits until the insert commits.
+	result, err := r.db.ExecContext(ctx, `WITH eligible_user AS (
+		SELECT u.id FROM users u
+		WHERE u.id=$2 AND u.deleted_at IS NULL AND u.status='active'
+		  AND EXISTS (SELECT 1 FROM settings WHERE key='teams_enabled' AND value='true')
+		  AND EXISTS (SELECT 1 FROM team_members m WHERE m.user_id=u.id AND m.status='active' AND m.deleted_at IS NULL)
+		FOR NO KEY UPDATE OF u
+	)
+	INSERT INTO personal_transfer_leases
 		(id,user_id,funding_state,origin_api_key_id,origin_client_request_id,origin_turn)
-		VALUES ($1,$2,'active',NULLIF($3::bigint,0),$4,NULLIF($5::integer,0))`,
+	SELECT $1,id,'active',NULLIF($3::bigint,0),$4,NULLIF($5::integer,0) FROM eligible_user`,
 		id, user, origin.APIKeyID, origin.ClientRequestID, origin.Turn)
 	if err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 func (r *teamRepository) EndPersonalTransferLease(ctx context.Context, id string) error {
 	_, err := r.db.ExecContext(ctx, "DELETE FROM personal_transfer_leases WHERE id=$1", id)

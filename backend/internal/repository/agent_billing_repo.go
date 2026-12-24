@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
 	"github.com/shopspring/decimal"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -13,28 +14,52 @@ import (
 // this immutable snapshot through forwarding and settlement, so later edits do
 // not change an in-flight request.
 func (r *userGroupRateRepository) GetAgentBillingTerms(ctx context.Context, userID, groupID int64) (*service.AgentBillingSnapshot, error) {
-	if terms, owned, err := r.getSubsiteBillingTerms(ctx, userID, groupID); owned || err != nil {
-		return terms, err
-	}
+	// A missing price means ordinary billing only for a main-site user.
+	// Keep the branches exclusive even if a subsite customer has an inviter.
 	var terms service.AgentBillingSnapshot
+	var agentID sql.NullInt64
 	err := r.db.QueryRowContext(ctx, `
-   SELECT a.user_id, agr.group_id, agr.purchase_multiplier::double precision, agr.sell_multiplier::double precision,
-          COALESCE(personal.rate_multiplier,g.rate_multiplier)::double precision
-   FROM settings feature
-   JOIN user_affiliates invitee ON invitee.user_id=$1
-   JOIN user_affiliates a ON a.user_id=invitee.inviter_id AND a.is_agent
-   JOIN users agent ON agent.id=a.user_id AND agent.deleted_at IS NULL AND agent.status='active'
-   JOIN agent_group_rates agr ON agr.agent_user_id=a.user_id AND agr.group_id=$2 AND agr.enabled
-   JOIN groups g ON g.id=agr.group_id AND g.deleted_at IS NULL AND g.subscription_type='standard'
-   LEFT JOIN user_group_rate_multipliers personal ON personal.user_id=$1 AND personal.group_id=g.id AND personal.rate_multiplier IS NOT NULL
-   WHERE feature.key='agent_reseller_enabled' AND feature.value='true' AND invitee.user_id<>a.user_id
- `, userID, groupID).Scan(&terms.AgentUserID, &terms.GroupID, &terms.PurchaseMultiplier, &terms.SellMultiplier, &terms.CustomerRateMultiplier)
+		SELECT u.subsite_id, price.agent_id, COALESCE(price.purchase,0),
+		       COALESCE(price.sale,0), COALESCE(price.customer_rate,0)
+		FROM users u
+		LEFT JOIN LATERAL (
+			SELECT s.owner_user_id, sg.purchase_multiplier, sg.sell_multiplier, g.rate_multiplier
+			FROM subsites s
+			JOIN subsite_groups sg ON sg.subsite_id=s.id AND sg.group_id=$2 AND sg.enabled
+			JOIN groups g ON g.id=sg.group_id AND g.deleted_at IS NULL AND g.status='active'
+			JOIN users owner ON owner.id=s.owner_user_id AND owner.status='active' AND owner.deleted_at IS NULL
+			WHERE s.id=u.subsite_id AND s.status='active'
+			  AND EXISTS (SELECT 1 FROM settings WHERE key='subsites_enabled' AND value='true')
+
+			UNION ALL
+
+			SELECT a.user_id, agr.purchase_multiplier::double precision, agr.sell_multiplier::double precision,
+			       COALESCE(personal.rate_multiplier,g.rate_multiplier)::double precision
+			FROM user_affiliates invitee
+			JOIN user_affiliates a ON a.user_id=invitee.inviter_id AND a.is_agent
+			JOIN users agent ON agent.id=a.user_id AND agent.deleted_at IS NULL AND agent.status='active'
+			JOIN agent_group_rates agr ON agr.agent_user_id=a.user_id AND agr.group_id=$2 AND agr.enabled
+			JOIN groups g ON g.id=agr.group_id AND g.deleted_at IS NULL AND g.subscription_type='standard'
+			LEFT JOIN user_group_rate_multipliers personal ON personal.user_id=u.id AND personal.group_id=g.id AND personal.rate_multiplier IS NOT NULL
+			WHERE u.subsite_id IS NULL AND invitee.user_id=u.id AND invitee.user_id<>a.user_id
+			  AND EXISTS (SELECT 1 FROM settings WHERE key='agent_reseller_enabled' AND value='true')
+		) AS price(agent_id,purchase,sale,customer_rate) ON true
+		WHERE u.id=$1 AND u.deleted_at IS NULL
+	`, userID, groupID).Scan(&terms.SubsiteID, &agentID, &terms.PurchaseMultiplier, &terms.SellMultiplier, &terms.CustomerRateMultiplier)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, service.ErrUserNotFound.WithCause(err)
 	}
 	if err != nil {
 		return nil, err
 	}
+	if !agentID.Valid {
+		if terms.SubsiteID != nil {
+			return nil, service.ErrSubsiteForbidden
+		}
+		return nil, nil
+	}
+	terms.AgentUserID = agentID.Int64
+	terms.GroupID = groupID
 	return &terms, nil
 }
 

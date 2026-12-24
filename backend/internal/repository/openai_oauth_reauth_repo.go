@@ -6,19 +6,29 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 )
 
 type openAIOAuthReauthRepository struct {
-	db *sql.DB
+	db                        *sql.DB
+	nextAffinityPruneUnixNano atomic.Int64
 }
 
 func NewOpenAIOAuthReauthRepository(db *sql.DB) service.OpenAIOAuthReauthRepository {
 	return &openAIOAuthReauthRepository{db: db}
+}
+
+func (r *openAIOAuthReauthRepository) authReader(ctx context.Context) sqlQueryer {
+	if tx := dbent.TxFromContext(ctx); tx != nil && ctx.Value(openAIAuthPoolKey{r.db}) == tx {
+		return tx
+	}
+	return r.db
 }
 
 func (r *openAIOAuthReauthRepository) UpsertConfig(ctx context.Context, config *service.OpenAIOAuthReauthStoredConfig) error {

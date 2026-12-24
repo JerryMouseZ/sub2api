@@ -11,6 +11,7 @@ import (
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 func (a *Account) HasManagedOpenAIConnections() bool {
@@ -18,7 +19,11 @@ func (a *Account) HasManagedOpenAIConnections() bool {
 }
 
 func (c *OpenAIAuthConnection) Supports(capability string) bool {
-	if c.Status != "active" || (c.RefreshState != "" && c.RefreshState != "idle") || c.CooldownUntil != nil && time.Now().Before(*c.CooldownUntil) {
+	return (c.RefreshState == "" || c.RefreshState == "idle") && c.supportsCapability(capability)
+}
+
+func (c *OpenAIAuthConnection) supportsCapability(capability string) bool {
+	if c.Status != "active" || c.CooldownUntil != nil && time.Now().Before(*c.CooldownUntil) {
 		return false
 	}
 	switch c.Kind {
@@ -79,13 +84,22 @@ func connectionCapabilityForRequest(c *gin.Context) string {
 }
 
 func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin.Context, account, selected *Account, model string) (*Account, error) {
+	return s.prepareAdmittedAuthConnection(ctx, c, account, selected, model, openAITurnAuthFromContext(c), nil)
+}
+
+func (s *OpenAIGatewayService) prepareAdmittedAuthConnection(ctx context.Context, c *gin.Context, account, selected *Account, model string, auth openAITurnAuth, attempt *openAIForwardAttempt) (*Account, error) {
+	snapshot := auth.snapshot
 	if c != nil {
 		c.Set("openai_auth_connection_id", "")
 	}
 	managed := account.HasManagedOpenAIConnections()
-	if account != nil && account.Platform == PlatformOpenAI && s.excelOAuthReauth != nil {
+	if snapshot != nil && account.IsOpenAI() {
+		managed = snapshot.AuthPolicyManaged
+	} else if account != nil && account.Platform == PlatformOpenAI && s.excelOAuthReauth != nil {
 		if repo, ok := s.excelOAuthReauth.repo.(OpenAIAuthConnectionRepository); ok {
-			current, err := repo.AuthConnectionsManaged(ctx, account.ID)
+			current, err := authConnectionRead(ctx, func(readCtx context.Context) (bool, error) {
+				return repo.AuthConnectionsManaged(readCtx, account.ID)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -102,34 +116,65 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 	if s.excelOAuthReauth == nil {
 		return nil, errors.New("authorization connection service unavailable")
 	}
-	connections, err := s.excelOAuthReauth.listRuntimeAuthConnections(ctx, account.ID)
+	r, err := s.excelOAuthReauth.connectionRepository()
 	if err != nil {
 		return nil, err
+	}
+	var connections []*OpenAIAuthConnection
+	if snapshot != nil {
+		if err := validateConnectionParent(account); err != nil {
+			return nil, err
+		}
+		if err := validateConnectionProxyMode(account); err != nil {
+			return nil, err
+		}
+		connections = snapshot.AuthConnections
+	} else {
+		parent, err := s.excelOAuthReauth.connectionAccount(ctx, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateConnectionProxyMode(parent); err != nil {
+			return nil, err
+		}
+	}
+	if connections == nil {
+		connections, err = authConnectionRead(ctx, func(readCtx context.Context) ([]*OpenAIAuthConnection, error) {
+			return r.ListAuthConnections(readCtx, account.ID)
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	capability := connectionCapabilityForRequest(c)
 	pinned := ""
 	if selected != nil {
 		pinned = selected.AuthConnectionID
 	}
-	var chosen *OpenAIAuthConnection
-	if pinned == "" {
-		for _, candidate := range connections {
-			if candidate.Preferred && !candidate.Legacy {
-				pinned = candidate.ID
-				break
-			}
+	// A session keeps its existing registration across preference changes.
+	// Disabled pins still go through the capability check and fail closed.
+	warm := false
+	for _, candidate := range connections {
+		if candidate.Legacy {
+			continue
+		}
+		if auth.sessionHash != "" && snapshot != nil && snapshot.AffinityAttested && candidate.ID == snapshot.PinnedAuthConnectionID {
+			pinned, warm = candidate.ID, true
+			break
+		}
+		if pinned == "" && candidate.Preferred {
+			pinned = candidate.ID
 		}
 	}
-	if pinned != "" && c != nil && c.GetString("openai_auth_connection_session_hash") != "" {
-		r, repoErr := s.excelOAuthReauth.connectionRepository()
-		if repoErr != nil {
-			return nil, repoErr
-		}
-		pinned, err = r.ResolveAuthConnectionAffinity(ctx, account.ID, getAPIKeyIDFromContext(c), c.GetString("openai_auth_connection_session_hash"), pinned)
+	if !warm && pinned != "" && auth.sessionHash != "" {
+		pinned, err = authConnectionRead(ctx, func(readCtx context.Context) (string, error) {
+			return r.ResolveAuthConnectionAffinity(readCtx, account.ID, auth.apiKeyID, auth.sessionHash, pinned)
+		})
 		if err != nil {
 			return nil, err
 		}
 	}
+	var chosen *OpenAIAuthConnection
 	for _, candidate := range connections {
 		if candidate.Legacy {
 			continue
@@ -137,27 +182,52 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 		if pinned != "" && candidate.ID != pinned {
 			continue
 		}
-		if candidate.Supports(capability) && (chosen == nil || candidate.Preferred) {
+		// A staged refresh is recoverable under the lease. Its old token
+		// must never reach the fast path or bypass the post-refresh check.
+		recoverable := candidate.RefreshCandidateCiphertext != "" && candidate.Kind != "api_key" &&
+			(candidate.RefreshState == "in_progress" || candidate.RefreshState == "uncertain")
+		if (candidate.Supports(capability) || recoverable && candidate.supportsCapability(capability)) && (chosen == nil || candidate.Preferred) {
 			chosen = candidate
 		}
 	}
 	if chosen == nil {
 		return nil, infraerrors.BadRequest("OPENAI_CONNECTION_NOT_CAPABLE", "No authorized connection supports this endpoint; select or authorize an appropriate connection")
 	}
-	if _, err = s.excelOAuthReauth.ConnectionAccessToken(ctx, account.ID, chosen.ID); err != nil {
-		return nil, err
+	if _, err := uuid.Parse(chosen.ID); err != nil {
+		return nil, infraerrors.BadRequest("OPENAI_CONNECTION_ID_INVALID", "Invalid connection ID")
 	}
-	// Refresh may have rotated this record. Never project a stale token/client.
-	chosen, err = s.excelOAuthReauth.authConnection(ctx, account.ID, chosen.ID)
-	if err != nil {
-		return nil, err
-	}
-	if !chosen.Supports(capability) {
+	if chosen.AccountID != account.ID {
 		return nil, connectionChanged()
 	}
 	creds, err := s.excelOAuthReauth.readConnectionCredentials(chosen)
 	if err != nil {
 		return nil, err
+	}
+	token, current := currentConnectionToken(chosen.Kind, creds)
+	if !current || chosen.RefreshCandidateCiphertext != "" {
+		if _, err = s.excelOAuthReauth.ConnectionAccessToken(ctx, account.ID, chosen.ID); err != nil {
+			return nil, err
+		}
+		// A refresh can rotate both the credentials and the revision.
+		chosen, err = s.excelOAuthReauth.authConnection(ctx, account.ID, chosen.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !chosen.Supports(capability) {
+			return nil, connectionChanged()
+		}
+		creds, err = s.excelOAuthReauth.readConnectionCredentials(chosen)
+		if err != nil {
+			return nil, err
+		}
+		token, current = currentConnectionToken(chosen.Kind, creds)
+	}
+	if token == "" {
+		return nil, connectionRefreshUnavailable()
+	}
+	if attempt != nil && current && chosen.RefreshCandidateCiphertext == "" {
+		attempt.accountID, attempt.connectionID, attempt.revision = account.ID, chosen.ID, chosen.Revision
+		attempt.kind, attempt.token = chosen.Kind, token
 	}
 	out := *account
 	out.AuthConnectionID = chosen.ID
@@ -301,7 +371,9 @@ func (s *OpenAIOAuthReauthService) validateAuthConnectionPolicy(ctx context.Cont
 	if !ok {
 		return nil
 	}
-	managed, err := repo.AuthConnectionsManaged(ctx, a.ID)
+	managed, err := authConnectionRead(ctx, func(readCtx context.Context) (bool, error) {
+		return repo.AuthConnectionsManaged(readCtx, a.ID)
+	})
 	if err != nil {
 		return err
 	}

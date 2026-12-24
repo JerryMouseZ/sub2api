@@ -102,15 +102,53 @@ func (s *APIKeyService) GetAgentSellingMultipliers(ctx context.Context, userID i
 	return map[int64]float64{}, nil
 }
 
+type agentBillingKey struct{ userID, groupID int64 }
+type agentBillingCache = ingressCache[agentBillingKey, *AgentBillingSnapshot]
+
+func (s *APIKeyService) InvalidateAgentBillingCache() {
+	s.agentBilling.invalidate()
+}
+
+func cloneAgentBillingTerms(terms *AgentBillingSnapshot) *AgentBillingSnapshot {
+	if terms == nil {
+		return nil
+	}
+	copy := *terms
+	copy.SubsiteID = cloneInt64Ptr(terms.SubsiteID)
+	return &copy
+}
+
 func (s *APIKeyService) CaptureAgentBillingTerms(ctx context.Context, userID, groupID int64) (*AgentBillingSnapshot, error) {
-	if s == nil || s.userGroupRateRepo == nil {
+	return s.captureAgentBillingTerms(ctx, userID, groupID, false)
+}
+
+func (s *APIKeyService) captureAgentBillingTerms(ctx context.Context, userID, groupID int64, uncached bool) (*AgentBillingSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s == nil {
 		return nil, nil
 	}
 	reader, ok := s.userGroupRateRepo.(agentBillingReader)
 	if !ok {
 		return nil, nil
 	}
-	return reader.GetAgentBillingTerms(ctx, userID, groupID)
+	if uncached {
+		return reader.GetAgentBillingTerms(ctx, userID, groupID)
+	}
+	s.agentBillingSettingsOnce.Do(s.subscribeAgentBillingSettings)
+	key := agentBillingKey{userID, groupID}
+	terms, err := s.agentBilling.get(ctx, key, func(fetchCtx context.Context) (*AgentBillingSnapshot, bool, error) {
+		terms, err := reader.GetAgentBillingTerms(fetchCtx, userID, groupID)
+		if err != nil {
+			return nil, false, err
+		}
+		// Only ordinary billing may outlive the flight. Agent and subsite
+		// rates must reflect edits and revocations on other replicas.
+		cacheable := terms == nil
+		return terms, cacheable, nil
+	})
+	return cloneAgentBillingTerms(terms), err
 }
 
 func agentQuotedCost(key *APIKey, base float64) float64 {

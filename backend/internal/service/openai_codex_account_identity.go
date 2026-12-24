@@ -17,22 +17,19 @@ const codexAccountIdentityNamespaceVersion = "v1"
 
 const codexAccountIdentitySourceContextKey = "openai_codex_account_identity_source"
 
-// prepareCodexAccountIdentitySource resolves credential shadows once per selected
-// attempt. The handler reuses gin.Context across failover attempts, so every entry
-// point overwrites the staged source before projecting outbound identity.
+// Stage identity only on the request. The selected account can be shared with
+// other attempts or asynchronous usage recording.
 func (s *OpenAIGatewayService) prepareCodexAccountIdentitySource(ctx context.Context, c *gin.Context, account *Account) (*Account, error) {
 	source := account
+	var err error
 	if account != nil && account.IsShadow() {
-		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account)
-		if err != nil {
-			return nil, err
-		}
-		source = resolved
+		source, err = resolveCredentialAccount(ctx, s.accountRepo, account)
 	}
 	if c != nil {
+		// Resolution failures also replace the previous attempt's identity with nil.
 		c.Set(codexAccountIdentitySourceContextKey, source)
 	}
-	return source, nil
+	return source, err
 }
 
 func codexAccountIdentitySource(c *gin.Context, fallback *Account) *Account {

@@ -672,7 +672,7 @@ func (s *OpenAIGatewayService) forwardExcelBPS(ctx context.Context, c *gin.Conte
 				if isExcelBPSClientCancellation(c, err) {
 					return clientCanceled()
 				}
-				if lease != nil && ctx.Err() == nil {
+				if lease != nil && ctx.Err() == nil && !IsOpenAITurnAdmissionError(err) && !isAuthConnectionRejection(err) {
 					lease.ReportFailure()
 				}
 				return fail(502, "basispoints_transport_error", "Excel BPS recovery connection failed; request was not replayed again")

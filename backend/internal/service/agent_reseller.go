@@ -132,7 +132,11 @@ func (s *AffiliateService) AdminSetAgentEnabled(ctx context.Context, userID int6
 	if err != nil {
 		return err
 	}
-	return repo.SetAgentEnabled(ctx, userID, enabled)
+	if err := repo.SetAgentEnabled(ctx, userID, enabled); err != nil {
+		return err
+	}
+	s.invalidateAgentBillingCache()
+	return nil
 }
 
 func (s *AffiliateService) AdminSetAgentPurchaseMultiplier(ctx context.Context, agentID, groupID int64, multiplier float64) error {
@@ -143,7 +147,11 @@ func (s *AffiliateService) AdminSetAgentPurchaseMultiplier(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	return repo.SetAgentPurchaseMultiplier(ctx, agentID, groupID, multiplier)
+	if err := repo.SetAgentPurchaseMultiplier(ctx, agentID, groupID, multiplier); err != nil {
+		return err
+	}
+	s.invalidateAgentBillingCache()
+	return nil
 }
 
 func (s *AffiliateService) AdminListAgentGroupRates(ctx context.Context, agentID int64) ([]AgentGroupRate, error) {
@@ -180,7 +188,11 @@ func (s *AffiliateService) SetMyAgentSellMultiplier(ctx context.Context, userID,
 	if err != nil {
 		return err
 	}
-	return repo.SetAgentSellMultiplier(ctx, userID, groupID, multiplier)
+	if err := repo.SetAgentSellMultiplier(ctx, userID, groupID, multiplier); err != nil {
+		return err
+	}
+	s.invalidateAgentBillingCache()
+	return nil
 }
 
 func (s *AffiliateService) GetMyAgentSettlements(ctx context.Context, userID int64, limit int, filters ...AgentLedgerFilter) ([]AgentUsageSettlement, error) {
@@ -266,7 +278,11 @@ func (s *AffiliateService) AdminSetAgentGroupEnabled(ctx context.Context, agentI
 	if !ok {
 		return infraerrors.ServiceUnavailable("AGENT_UNAVAILABLE", "agent repository unavailable")
 	}
-	return repo.SetAgentGroupEnabled(ctx, agentID, groupID, enabled)
+	if err := repo.SetAgentGroupEnabled(ctx, agentID, groupID, enabled); err != nil {
+		return err
+	}
+	s.invalidateAgentBillingCache()
+	return nil
 }
 
 // Cursor is independent of wall-clock precision and excludes later inserts.

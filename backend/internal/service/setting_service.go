@@ -131,6 +131,98 @@ type DefaultSubscriptionGroupReader interface {
 // proxyURLs maps proxy ID to resolved URL for provider-level proxy support.
 type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[int64]string)
 
+// ingressCache shares short-lived, immutable read results. Each service
+// owns its own instance and clones mutable values at its API boundary.
+type ingressCache[K comparable, V any] struct {
+	mu      sync.RWMutex
+	entries map[K]ingressEntry[V]
+	epoch   atomic.Uint64
+	flight  singleflight.Group
+}
+
+type ingressEntry[V any] struct {
+	value     V
+	cached    bool
+	expiresAt time.Time
+}
+
+func (c *ingressCache[K, V]) invalidate() {
+	c.mu.Lock()
+	c.epoch.Add(1)
+	c.entries = nil
+	c.mu.Unlock()
+}
+
+func (c *ingressCache[K, V]) lookup(key K) (ingressEntry[V], bool) {
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	return entry, ok && time.Now().Before(entry.expiresAt)
+}
+
+func (c *ingressCache[K, V]) store(key K, epoch uint64, entry ingressEntry[V]) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.epoch.Load() {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[K]ingressEntry[V])
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= 4096 {
+		for victim := range c.entries {
+			delete(c.entries, victim)
+			break
+		}
+	}
+	c.entries[key] = entry
+}
+
+// The loader decides whether a successful result may outlive the flight.
+// Retry once if a save superseded the read or a waiter outlived its TTL.
+func (c *ingressCache[K, V]) get(ctx context.Context, key K, load func(context.Context) (V, bool, error)) (V, error) {
+	var zero V
+	for range 2 {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		epoch := c.epoch.Load()
+		if entry, ok := c.lookup(key); ok && epoch == c.epoch.Load() {
+			return entry.value, nil
+		}
+		flightKey := fmt.Sprintf("%d:%v", epoch, key)
+		ch := c.flight.DoChan(flightKey, func() (any, error) {
+			if entry, ok := c.lookup(key); ok {
+				return entry, nil
+			}
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			started := time.Now()
+			value, cacheable, err := load(fetchCtx)
+			expiresAt := started.Add(time.Second)
+			entry := ingressEntry[V]{value: value, expiresAt: expiresAt}
+			if err == nil && cacheable && time.Now().Before(expiresAt) {
+				entry.cached = true
+				c.store(key, epoch, entry)
+			}
+			return entry, err
+		})
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case res := <-ch:
+			entry, ok := res.Val.(ingressEntry[V])
+			if !ok || epoch != c.epoch.Load() {
+				continue
+			}
+			if res.Err != nil || !entry.cached || time.Now().Before(entry.expiresAt) {
+				return entry.value, res.Err
+			}
+		}
+	}
+	return zero, ErrServiceUnavailable
+}
+
 // SettingService 系统设置服务
 type SettingService struct {
 	retry429                           retry429Cache
@@ -148,7 +240,10 @@ type SettingService struct {
 	defaultSubGroupReader              DefaultSubscriptionGroupReader
 	proxyRepo                          ProxyRepository // for resolving websearch provider proxy URLs
 	cfg                                *config.Config
-	onUpdate                           func() // Callback when settings are updated (for cache invalidation)
+	onUpdate                           func() // Stable dispatcher for settings writers.
+	updateMu                           sync.Mutex
+	updateCallback                     func()
+	updateListeners                    []func()
 	version                            string // Application version
 	webSearchManagerBuilder            WebSearchManagerBuilder
 	antigravityUAVersionCache          atomic.Value // *cachedAntigravityUserAgentVersion
@@ -344,6 +439,7 @@ const (
 // NewSettingService 创建系统设置服务实例
 func NewSettingService(settingRepo SettingRepository, cfg *config.Config) *SettingService {
 	s := &SettingService{settingRepo: settingRepo, cfg: cfg}
+	s.onUpdate = s.notifyUpdate
 	if cfg != nil {
 		cfg.SetAstraRoutingLoader(s.astraRoutingRuntime)
 	}
@@ -443,7 +539,50 @@ func (s *SettingService) GetAllSettings(ctx context.Context) (*SystemSettings, e
 // SetOnUpdateCallback sets a callback function to be called when settings are updated
 // This is used for cache invalidation (e.g., HTML cache in frontend server)
 func (s *SettingService) SetOnUpdateCallback(callback func()) {
-	s.onUpdate = callback
+	s.updateMu.Lock()
+	s.initUpdateDispatcherLocked()
+	s.updateCallback = callback
+	s.updateMu.Unlock()
+}
+
+// Package-local callers can also construct a SettingService directly.
+func (s *SettingService) initUpdateDispatcherLocked() {
+	if s.onUpdate == nil {
+		s.onUpdate = s.notifyUpdate
+	}
+}
+
+// AddOnUpdate registers a cache invalidator independently of the server callback.
+func (s *SettingService) AddOnUpdate(fn func()) {
+	if fn == nil {
+		return
+	}
+	s.updateMu.Lock()
+	s.initUpdateDispatcherLocked()
+	s.updateListeners = append(s.updateListeners, fn)
+	s.updateMu.Unlock()
+}
+
+func (s *SettingService) notifyUpdate() {
+	s.updateMu.Lock()
+	// Registrations only append. Invoke the snapshot outside the lock.
+	listeners, callback := s.updateListeners, s.updateCallback
+	s.updateMu.Unlock()
+	for _, fn := range listeners {
+		fn()
+	}
+	if callback != nil {
+		callback()
+	}
+}
+
+// Set notifies local caches only after the single-setting write succeeds.
+func (s *SettingService) Set(ctx context.Context, key, value string) error {
+	if err := s.settingRepo.Set(ctx, key, value); err != nil {
+		return err
+	}
+	s.notifyUpdate()
+	return nil
 }
 
 // SubscribeChannelMonitorRuntime registers a listener that is invoked after

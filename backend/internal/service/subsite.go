@@ -103,37 +103,122 @@ type SubsiteRepository interface {
 	Customers(context.Context, int64, int, int) ([]SubsiteCustomer, error)
 	SetCustomerStatus(context.Context, int64, int64, int64, string) error
 }
+type subsiteHost struct {
+	site  *Subsite
+	known bool
+}
+
+func cloneSubsite(site *Subsite) *Subsite {
+	if site == nil {
+		return nil
+	}
+	copy := *site
+	return &copy
+}
+
 type SubsiteService struct {
+	hosts       ingressCache[string, subsiteHost]
 	repo        SubsiteRepository
 	settings    *SettingService
 	dnsResolver SubsiteDNSResolver
 }
 
 func NewSubsiteService(repo SubsiteRepository, settings *SettingService) *SubsiteService {
-	return &SubsiteService{repo: repo, settings: settings, dnsResolver: NewDefaultSubsiteDNSResolver()}
+	s := &SubsiteService{repo: repo, settings: settings, dnsResolver: NewDefaultSubsiteDNSResolver()}
+	if settings != nil {
+		settings.AddOnUpdate(s.InvalidateHostCache)
+	}
+	if repo != nil {
+		s.repo = &subsiteWrites{SubsiteRepository: repo, invalidate: s.InvalidateHostCache}
+		// Admin ledger handlers use this optional extension via Repository().
+		if ledger, ok := repo.(SubsiteLedgerReader); ok {
+			s.repo = struct {
+				SubsiteRepository
+				SubsiteLedgerReader
+			}{s.repo, ledger}
+		}
+	}
+	return s
 }
 func (s *SubsiteService) Repository() SubsiteRepository { return s.repo }
 func (s *SubsiteService) Enabled(ctx context.Context) (bool, error) {
 	return s.settings.IsSubsitesEnabled(ctx)
 }
+func (s *SubsiteService) InvalidateHostCache() {
+	s.hosts.invalidate()
+}
+
 func (s *SubsiteService) Resolve(ctx context.Context, host string) (*Subsite, bool, error) {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	site, known, err := s.repo.Resolve(ctx, host)
-	if err != nil || !known {
-		return site, known, err
-	}
-	enabled, err := s.Enabled(ctx)
-	if err != nil {
-		return nil, true, err
-	}
-	if !enabled || !site.IsActive() {
-		return nil, true, ErrSubsiteUnavailable
-	}
-	return site, true, nil
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	result, err := s.hosts.get(ctx, host, func(fetchCtx context.Context) (subsiteHost, bool, error) {
+		site, known, err := s.repo.Resolve(fetchCtx, host)
+		cacheable := err == nil && !known
+		if err != nil || !known {
+			return subsiteHost{site: cloneSubsite(site), known: known}, cacheable, err
+		}
+		enabled, err := s.Enabled(fetchCtx)
+		if err != nil {
+			return subsiteHost{known: true}, false, err
+		}
+		if !enabled || !site.IsActive() {
+			return subsiteHost{known: true}, false, ErrSubsiteUnavailable
+		}
+		return subsiteHost{site: site, known: true}, false, nil
+	})
+	return cloneSubsite(result.site), result.known, err
 }
+
+// Handlers also mutate sites through Repository(). Invalidate after a successful
+// write so reads started before commit cannot repopulate the host cache.
+type subsiteWrites struct {
+	SubsiteRepository
+	invalidate func()
+}
+
+func (r *subsiteWrites) after(err error) error {
+	if err == nil {
+		r.invalidate()
+	}
+	return err
+}
+
+func (r *subsiteWrites) Create(ctx context.Context, user int64, name string) (*Subsite, error) {
+	site, err := r.SubsiteRepository.Create(ctx, user, name)
+	return site, r.after(err)
+}
+
+func (r *subsiteWrites) UpdateBrand(ctx context.Context, id, user int64, brand Subsite) error {
+	return r.after(r.SubsiteRepository.UpdateBrand(ctx, id, user, brand))
+}
+
+func (r *subsiteWrites) SetStatus(ctx context.Context, id int64, status string) error {
+	return r.after(r.SubsiteRepository.SetStatus(ctx, id, status))
+}
+
+func (r *subsiteWrites) AddDomain(ctx context.Context, id, user int64, domain, token string) (*SubsiteDomain, error) {
+	d, err := r.SubsiteRepository.AddDomain(ctx, id, user, domain, token)
+	return d, r.after(err)
+}
+
+func (r *subsiteWrites) VerifyDomain(ctx context.Context, id, user, domain int64, token string) error {
+	return r.after(r.SubsiteRepository.VerifyDomain(ctx, id, user, domain, token))
+}
+
+func (r *subsiteWrites) RevokeDomain(ctx context.Context, id, user, domain int64) error {
+	return r.after(r.SubsiteRepository.RevokeDomain(ctx, id, user, domain))
+}
+
+func (r *subsiteWrites) SetGroup(ctx context.Context, id, user int64, admin bool, g SubsiteGroup) error {
+	return r.after(r.SubsiteRepository.SetGroup(ctx, id, user, admin, g))
+}
+
+func (r *subsiteWrites) SetCustomerStatus(ctx context.Context, id, owner, user int64, status string) error {
+	return r.after(r.SubsiteRepository.SetCustomerStatus(ctx, id, owner, user, status))
+}
+
 func (s *SubsiteService) Authorize(ctx context.Context, id, user int64, admin bool) (*Subsite, error) {
 	enabled, err := s.Enabled(ctx)
 	if err != nil {
@@ -227,7 +312,18 @@ func (s *SubsiteService) CollaborationSettings(ctx context.Context) (Collaborati
 	return v, err
 }
 func (s *SubsiteService) SaveCollaborationSettings(ctx context.Context, v CollaborationSettings) error {
-	return s.settings.settingRepo.SetMultiple(ctx, map[string]string{"teams_enabled": fmt.Sprint(v.TeamsEnabled), "subsites_enabled": fmt.Sprint(v.SubsitesEnabled)})
+	return s.settings.saveCollaborationSettings(ctx, v)
+}
+
+func (s *SettingService) saveCollaborationSettings(ctx context.Context, v CollaborationSettings) error {
+	if err := s.settingRepo.SetMultiple(ctx, map[string]string{
+		SettingKeyTeamsEnabled: fmt.Sprint(v.TeamsEnabled),
+		"subsites_enabled":     fmt.Sprint(v.SubsitesEnabled),
+	}); err != nil {
+		return err
+	}
+	s.notifyUpdate()
+	return nil
 }
 
 type SubsiteLedger struct {

@@ -1164,10 +1164,6 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	if !isOpenAICompatibleAccountEligibleForRequest(ctx, account, groupID, platform, requestedModel, false, requiredCapability) {
 		return nil
 	}
-	if !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {
-		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
-		return nil
-	}
 	if s.isOpenAIAccountRequestRuntimeBlocked(account, requestedModel, requireCompact) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 		return nil
@@ -1542,8 +1538,6 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 					} else if s.isOpenAIAccountRequestRuntimeBlocked(account, requestedModel, requireCompact) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel, requireCompact) {
-						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
-					} else if !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if s.openAICodexTicketShouldYieldSticky(ctx, account, groupID, platform, requestedModel, requireCompact, excludedIDs) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
@@ -2032,6 +2026,12 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDB(ctx context.Co
 	return latest
 }
 
+// SchedulingAccountWithParentReader returns fresh, request-local accounts from
+// one primary snapshot. A missing parent leaves the selected shadow intact.
+type SchedulingAccountWithParentReader interface {
+	SchedulingAccountWithParent(ctx context.Context, accountID int64) (*Account, *Account, error)
+}
+
 func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ctx context.Context, account *Account, groupID *int64, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability, ticketCompactOverride ...bool) *Account {
 	if requiredCapability == OpenAIEndpointCapabilityCodexVideoRead {
 		ctx = s.withOpenAIVideoSchedulingChannelContext(ctx, groupID)
@@ -2067,7 +2067,14 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ct
 		return account
 	}
 
-	latest, err := readSchedulingAccount(ctx, s.accountRepo, account.ID)
+	var latest, parent *Account
+	var err error
+	reader, fused := s.accountRepo.(SchedulingAccountWithParentReader)
+	if fused {
+		latest, parent, err = reader.SchedulingAccountWithParent(ctx, account.ID)
+	} else {
+		latest, err = readSchedulingAccount(ctx, s.accountRepo, account.ID)
+	}
 	if err != nil || latest == nil {
 		return nil
 	}
@@ -2080,7 +2087,13 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ct
 	if !isOpenAICompatibleAccountEligibleForRequestBeforeProfit(ctx, latest, groupID, platform, requestedModel, requireCompact, requiredCapability) {
 		return nil
 	}
-	if !parentHealthyForShadow(latest, s.parentAccountLookup(ctx)) {
+	// Selection can precede a slot wait or outlive the turn in usage recording.
+	// Use the parent for this health check only.
+	if fused && latest.IsShadow() {
+		if !latest.validCredentialParent(parent) || !parentHealthyForShadow(latest, func(int64) *Account { return parent }) {
+			return nil
+		}
+	} else if !parentHealthyForShadow(latest, s.parentAccountLookup(ctx)) {
 		return nil
 	}
 	ticketCompact := requireCompact
