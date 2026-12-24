@@ -7,6 +7,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
+	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -27,7 +28,11 @@ func (r *accountRepository) SchedulingAccount(ctx context.Context, accountID int
 }
 
 func (r *accountRepository) readSchedulingAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
-	entities, err := r.readRouteEntities(ctx, dbaccount.IDEQ(accountID), &groupID)
+	return r.readSchedulingAccountWhere(ctx, accountID, groupID, dbaccount.IDEQ(accountID))
+}
+
+func (r *accountRepository) readSchedulingAccountWhere(ctx context.Context, accountID, groupID int64, filter predicate.Account) (*service.Account, *service.Group, error) {
+	entities, err := r.readRouteEntities(ctx, filter, &groupID)
 	if err != nil {
 		return nil, nil, err
 	}

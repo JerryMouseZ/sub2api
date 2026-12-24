@@ -13,6 +13,13 @@ var _ service.OpenAITurnAdmissionReader = (*accountRepository)(nil)
 
 var _ service.OpenAITurnAdmissionSnapshotReader = (*accountRepository)(nil)
 
+// Only the same primary can attest to the policy used by the auth service.
+// A separate policy store must still be queried independently.
+func (r *accountRepository) GatewayAdmissionChecksAuthPolicy(repo service.OpenAIOAuthReauthRepository) bool {
+	auth, ok := repo.(*openAIOAuthReauthRepository)
+	return ok && auth != nil && auth.db != nil && r.sql == auth.db
+}
+
 // Both projections use readRouteEntities: one statement captures bindings,
 // proxy and both pause sources under the caller's transaction or route permit.
 // Gateway identities cannot have parents and require a live policy instead.
@@ -20,7 +27,18 @@ func (r *accountRepository) GetOpenAITurnAdmissionSnapshot(ctx context.Context, 
 	var snapshot service.OpenAITurnAdmissionSnapshot
 	var err error
 	if gatewayGroupID != 0 {
-		snapshot.Account, snapshot.LiveGroup, err = r.GatewayRequestAccount(ctx, accountID, gatewayGroupID)
+		if gatewayGroupID < 0 {
+			return nil, service.ErrGroupNotFound
+		}
+		// Only native OpenAI parents can own managed connections. A gateway
+		// with a conflicting policy must never fall back to its relay key.
+		snapshot.Account, snapshot.LiveGroup, err = r.readSchedulingAccountWhere(ctx, accountID, gatewayGroupID, func(s *entsql.Selector) {
+			dbaccount.IDEQ(accountID)(s)
+			policy := entsql.Dialect(s.Dialect()).Table("openai_auth_connection_policies").As("policy")
+			enabled := entsql.Dialect(s.Dialect()).Select(policy.C("account_id")).From(policy).
+				Where(entsql.And(entsql.ColumnsEQ(policy.C("account_id"), s.C(dbaccount.FieldID)), entsql.IsTrue(policy.C("enabled"))))
+			s.Where(entsql.NotExists(enabled))
+		})
 	} else {
 		snapshot.Account, snapshot.Parent, err = r.GetOpenAITurnAdmission(ctx, accountID)
 	}

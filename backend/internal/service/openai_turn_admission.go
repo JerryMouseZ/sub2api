@@ -479,6 +479,22 @@ func (s *OpenAIGatewayService) admitOpenAITurn(ctx context.Context, c *gin.Conte
 			return nil, denyOpenAITurn("media_file_unavailable")
 		}
 	}
+	// Only this fresh gateway admission can prove that the primary already
+	// excluded managed policies. Probes, regional readers and other policy
+	// stores still perform their own lookup. Credential and egress checks
+	// remain independent, including on retries.
+	if latest.gatewayProtocolSource != nil && selected.gatewayProtocolSource != nil && s.excelOAuthReauth != nil &&
+		(s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
+		if reader, ok := s.accountRepo.(interface {
+			OpenAITurnAdmissionSnapshotReader
+			GatewayAdmissionChecksAuthPolicy(OpenAIOAuthReauthRepository) bool
+		}); ok && reader.GatewayAdmissionChecksAuthPolicy(s.excelOAuthReauth.repo) {
+			if c != nil {
+				c.Set("openai_auth_connection_id", "")
+			}
+			return latest, nil
+		}
+	}
 	return s.prepareAuthConnection(ctx, c, latest, selected, outboundModel)
 }
 

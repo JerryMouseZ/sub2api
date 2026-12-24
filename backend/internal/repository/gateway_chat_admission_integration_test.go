@@ -45,6 +45,11 @@ func (u *gatewayChatOfflineUpstream) DoWithTLS(req *http.Request, proxy string, 
 }
 
 func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
+	t.Run("outer transaction", func(t *testing.T) { testGatewayChatAdmission(t, false) })
+	t.Run("live authorization policy", func(t *testing.T) { testGatewayChatAdmission(t, true) })
+}
+
+func testGatewayChatAdmission(t *testing.T, withAuth bool) {
 	ctx := t.Context()
 	connector, err := pq.NewConnector(integrationDSN)
 	require.NoError(t, err)
@@ -57,7 +62,6 @@ func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
 	tx, err := client.Tx(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tx.Rollback() })
-	ctx = dbent.NewTxContext(ctx, tx)
 	g, err := tx.Group.Create().SetName("chat-admission-budget").SetPlatform(service.PlatformOpenAI).SetStatus(service.StatusActive).Save(ctx)
 	require.NoError(t, err)
 	a, err := tx.Account.Create().SetName("synthetic relay").SetPlatform(service.PlatformGateway).
@@ -66,14 +70,32 @@ func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tx.AccountGroup.Create().SetAccountID(a.ID).SetGroupID(g.ID).Save(ctx)
 	require.NoError(t, err)
+	var options []service.OpenAIGatewayOption
 	repo := newAccountRepositoryWithSQL(client, db, nil)
+	if withAuth {
+		// Use the application's auth repository on the same pool. Independent
+		// credential and egress checks must see committed changes.
+		require.NoError(t, tx.Commit())
+		t.Cleanup(func() {
+			_, _ = db.Exec("DELETE FROM account_groups WHERE account_id=$1", a.ID)
+			_, _ = db.Exec("DELETE FROM accounts WHERE id=$1", a.ID)
+			_, _ = db.Exec("DELETE FROM groups WHERE id=$1", g.ID)
+		})
+		authRepo := NewOpenAIOAuthReauthRepository(db)
+		require.True(t, repo.GatewayAdmissionChecksAuthPolicy(authRepo))
+		require.False(t, repo.GatewayAdmissionChecksAuthPolicy(NewOpenAIOAuthReauthRepository(integrationDB)))
+		auth := service.NewOpenAIOAuthReauthService(authRepo, nil, nil, nil, nil, false, nil, nil)
+		options = append(options, service.WithOpenAIAuthConnections(auth))
+	} else {
+		ctx = dbent.NewTxContext(ctx, tx)
+	}
 	selected, group, err := repo.GatewayRequestAccount(ctx, a.ID, g.ID)
 	require.NoError(t, err)
 	ctx = context.WithValue(ctx, ctxkey.Group, group)
 	ctx = service.WithGatewayOpenAISelection(ctx, "gpt-5.4", "gpt-5.4")
 	transport := &gatewayChatOfflineUpstream{}
 	cfg := &config.Config{}
-	svc := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, transport, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+	svc := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, transport, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, options...)
 	t.Cleanup(svc.StopOpenAICodexTicketHarvester)
 	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":true}`)
 	run := func() (*service.OpenAIForwardResult, error, string) {
@@ -90,6 +112,17 @@ func TestGatewayChatAdmissionQueryBudgetIntegration(t *testing.T) {
 	require.NotNil(t, result)
 	require.Equal(t, 1, result.Usage.OutputTokens)
 	require.EqualValues(t, 1, transport.calls.Load())
+	if withAuth {
+		// Two admissions, credential retrieval and the final network fence.
+		require.Contains(t, timing, `desc="queries=4"`)
+		_, err = db.ExecContext(ctx, "INSERT INTO openai_auth_connection_policies(account_id,enabled) VALUES ($1,true)", a.ID)
+		require.NoError(t, err)
+		_, err, timing = run()
+		require.True(t, service.IsOpenAITurnAdmissionError(err))
+		require.Contains(t, timing, `desc="queries=1"`)
+		require.EqualValues(t, 1, transport.calls.Load())
+		return
+	}
 	// Both admission checks read the primary even with a complete scheduler view.
 	require.Contains(t, timing, `desc="queries=2"`)
 
