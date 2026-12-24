@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"unsafe"
 
@@ -20,7 +21,8 @@ var inflightOutputLimitPaths = [...]string{"max_tokens", "max_completion_tokens"
 // requestMaxOutputTokens 从请求体中提取输出 token 上限（兼容 Anthropic / OpenAI Chat / Responses / Gemini），
 // 单遍零拷贝遍历顶层键，保持 max_tokens → max_completion_tokens → max_output_tokens → generationConfig.maxOutputTokens → generation_config.max_output_tokens 优先级。
 func requestMaxOutputTokens(body []byte) int {
-	if len(body) == 0 {
+	// All supported keys contain literal lowercase "max" unless escaped.
+	if !bytes.Contains(body, []byte("max")) && !bytes.Contains(body, []byte(`\u`)) {
 		return 0
 	}
 	const (
@@ -124,6 +126,27 @@ func videoReadInflightEstimate(model string, body []byte) service.InflightEstima
 
 func inflightNoop() {}
 
+// Keep model and kind available for routing. Only pricing needs the body scan.
+type inflightInput struct {
+	service.InflightEstimateRequest
+	tokenBody []byte
+}
+
+func (in inflightInput) estimate() service.InflightEstimateRequest {
+	if in.tokenBody != nil {
+		return tokenInflightEstimate(in.Model, in.tokenBody)
+	}
+	return in.InflightEstimateRequest
+}
+
+func reserveTokenInflightBalance(c *gin.Context, billing *service.BillingCacheService, estimator inflightReservationEstimator,
+	apiKey *service.APIKey, subscription *service.UserSubscription, model string, body []byte) (func(), error) {
+	return inflightInput{
+		InflightEstimateRequest: service.InflightEstimateRequest{Model: model, Kind: service.InflightEstimateToken},
+		tokenBody:               body,
+	}.reserveHTTP(c, billing, estimator, apiKey, subscription)
+}
+
 // reserveInflightBalance 在 CheckBillingEligibility 之后为余额模式请求登记在途预留。
 //
 // 成功时把预留句柄挂到 c.Request 的 context 上：之后通过 submit*UsageRecordTask 提交的
@@ -139,10 +162,20 @@ func reserveInflightBalance(
 	subscription *service.UserSubscription,
 	req service.InflightEstimateRequest,
 ) (func(), error) {
+	return inflightInput{InflightEstimateRequest: req}.reserveHTTP(c, billing, estimator, apiKey, subscription)
+}
+
+func (req inflightInput) reserveHTTP(
+	c *gin.Context,
+	billing *service.BillingCacheService,
+	estimator inflightReservationEstimator,
+	apiKey *service.APIKey,
+	subscription *service.UserSubscription,
+) (func(), error) {
 	if c == nil || c.Request == nil {
 		return inflightNoop, nil
 	}
-	ctx, done, err := reserveInflightBalanceCtx(c.Request.Context(), billing, estimator, apiKey, subscription, req)
+	ctx, done, err := req.reserveContext(c.Request.Context(), billing, estimator, apiKey, subscription)
 	if err != nil {
 		return inflightNoop, err
 	}
@@ -179,6 +212,16 @@ func reserveInflightBalanceCtx(
 	subscription *service.UserSubscription,
 	req service.InflightEstimateRequest,
 ) (context.Context, func(), error) {
+	return inflightInput{InflightEstimateRequest: req}.reserveContext(ctx, billing, estimator, apiKey, subscription)
+}
+
+func (req inflightInput) reserveContext(
+	ctx context.Context,
+	billing *service.BillingCacheService,
+	estimator inflightReservationEstimator,
+	apiKey *service.APIKey,
+	subscription *service.UserSubscription,
+) (context.Context, func(), error) {
 	if apiKey != nil && apiKey.TeamID != nil {
 		if req.Model == "" {
 			return ctx, inflightNoop, nil
@@ -186,7 +229,7 @@ func reserveInflightBalanceCtx(
 		if billing == nil || estimator == nil {
 			return ctx, inflightNoop, service.ErrServiceUnavailable
 		}
-		amount, priced := estimator.EstimateInflightReservation(ctx, apiKey, req)
+		amount, priced := estimator.EstimateInflightReservation(ctx, apiKey, req.estimate())
 		if !priced {
 			return ctx, inflightNoop, service.ErrBillingServiceUnavailable
 		}
@@ -208,7 +251,7 @@ func reserveInflightBalanceCtx(
 	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() && subscription != nil {
 		return ctx, inflightNoop, nil
 	}
-	estimate, priced := estimator.EstimateInflightReservation(ctx, apiKey, req)
+	estimate, priced := estimator.EstimateInflightReservation(ctx, apiKey, req.estimate())
 	if !priced && billing.InflightReservationFailClosedOnUnpriced() {
 		return ctx, inflightNoop, service.ErrInsufficientBalance
 	}

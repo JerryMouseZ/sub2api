@@ -4,8 +4,21 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"math/bits"
 	"unicode/utf8"
 )
+
+const (
+	chatOnes = 0x0101010101010101
+	chatHigh = 0x8080808080808080
+)
+
+// w flags non-ASCII. Subtraction flags controls and XOR matches.
+// Borrow can only mark extra lanes after the first hit.
+func rawStringSpecial(w uint64) uint64 {
+	return w | (w - 0x20*chatOnes) |
+		((w ^ ('"' * chatOnes)) - chatOnes) | ((w ^ ('\\' * chatOnes)) - chatOnes)
+}
 
 // extractRawJSONStringLiteral returns a view of a single JSON string token.
 // Leave Unicode escape normalization and invalid UTF-8 replacement to encoding/json.
@@ -15,19 +28,28 @@ func extractRawJSONStringLiteral(raw json.RawMessage) (json.RawMessage, bool) {
 		return nil, false
 	}
 	for s := trimmed[1 : len(trimmed)-1]; len(s) > 0; {
+		for len(s) >= 32 {
+			block := s[:32]
+			mask := rawStringSpecial(binary.LittleEndian.Uint64(block)) |
+				rawStringSpecial(binary.LittleEndian.Uint64(block[8:])) |
+				rawStringSpecial(binary.LittleEndian.Uint64(block[16:])) |
+				rawStringSpecial(binary.LittleEndian.Uint64(block[24:]))
+			if mask&chatHigh != 0 {
+				break
+			}
+			s = s[32:]
+		}
+		if len(s) == 0 {
+			break
+		}
 		if len(s) >= 8 {
-			w := binary.LittleEndian.Uint64(s)
-			// High bits detect non-ASCII and subtraction underflow for
-			// controls. Adding one to ASCII flags DEL. XOR maps each
-			// delimiter to zero for the same underflow test.
-			const ones = 0x0101010101010101
-			const high = 0x8080808080808080
-			special := w | (w - 0x20*ones) | (w + ones) |
-				((w ^ ('"' * ones)) - ones) | ((w ^ ('\\' * ones)) - ones)
-			if special&high == 0 {
+			mask := rawStringSpecial(binary.LittleEndian.Uint64(s))
+			n := bits.TrailingZeros64(mask&chatHigh) / 8
+			if n == 8 {
 				s = s[8:]
 				continue
 			}
+			s = s[n:]
 		}
 		switch c := s[0]; {
 		case c < 0x20 || c == '"':

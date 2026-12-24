@@ -150,6 +150,9 @@ func ChatMessagesResponsesInputCapHint(msgs []ChatMessage) int {
 	capHint := 2
 	for _, m := range msgs {
 		capHint += len(m.Content) + 64
+		if m.Role == "assistant" {
+			capHint += 24 // output_text wrapper
+		}
 	}
 	return capHint
 }
@@ -169,7 +172,8 @@ func AppendChatMessagesResponsesInputJSON(dst []byte, msgs []ChatMessage, anthro
 		case m.Role == "function" && m.ToolCallID == "":
 			m.ToolCallID = legacyIDs.claim(m.Name)
 		}
-		if len(m.Content) > 0 && m.Content[0] == '[' {
+		trimmed := trimChatSpace(m.Content)
+		if len(trimmed) > 0 && (trimmed[0] == '[' || (m.Role == "assistant" && trimmed[0] == '"')) {
 			at := len(b)
 			if !first {
 				b = append(b, ',')

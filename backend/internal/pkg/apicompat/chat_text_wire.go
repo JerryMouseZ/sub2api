@@ -8,6 +8,11 @@ import (
 	"unicode/utf8"
 )
 
+func chatTextSpecial(w uint64) uint64 {
+	return rawStringSpecial(w) | ((w ^ ('<' * chatOnes)) - chatOnes) |
+		((w ^ ('>' * chatOnes)) - chatOnes) | ((w ^ ('&' * chatOnes)) - chatOnes)
+}
+
 // chatTextToken accepts one string prefix only when decoding and re-marshaling
 // would preserve the bytes inside it (apart from raw HTML characters). We never
 // copy arbitrary JSON into the wire format. Fall back for noncanonical escapes,
@@ -17,16 +22,23 @@ func chatTextToken(src []byte) (token []byte, html bool) {
 		return nil, false
 	}
 	for i := 1; i < len(src); i++ {
+		for len(src)-i >= 32 {
+			block := src[i:][:32]
+			mask := chatTextSpecial(binary.LittleEndian.Uint64(block)) |
+				chatTextSpecial(binary.LittleEndian.Uint64(block[8:])) |
+				chatTextSpecial(binary.LittleEndian.Uint64(block[16:])) |
+				chatTextSpecial(binary.LittleEndian.Uint64(block[24:]))
+			if mask&chatHigh != 0 {
+				break
+			}
+			i += 32
+		}
+		if len(src)-i == 0 {
+			break
+		}
 		if len(src)-i >= 8 {
-			w := binary.LittleEndian.Uint64(src[i:])
-			// Subtraction flags controls and XOR matches in the high
-			// bits. Borrow can only mark lanes after the first hit.
-			const ones = 0x0101010101010101
-			special := w | (w - 0x20*ones) |
-				((w ^ ('"' * ones)) - ones) | ((w ^ ('\\' * ones)) - ones) |
-				((w ^ ('<' * ones)) - ones) | ((w ^ ('>' * ones)) - ones) |
-				((w ^ ('&' * ones)) - ones)
-			n := bits.TrailingZeros64(special&0x8080808080808080) / 8
+			mask := chatTextSpecial(binary.LittleEndian.Uint64(src[i:]))
+			n := bits.TrailingZeros64(mask&chatHigh) / 8
 			if n == 8 {
 				i += 7
 				continue
