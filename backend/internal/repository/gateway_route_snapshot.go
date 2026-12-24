@@ -99,7 +99,7 @@ func routeNeedsIndependentPauseCheck(entity *dbent.Account, inTx bool) (bool, er
 		return false, nil
 	}
 	isolation, err := entity.Value(routeIsolation)
-	if err != nil || isolation == nil {
+	if err != nil {
 		return false, err
 	}
 	value, ok := isolation.(string)
@@ -107,7 +107,14 @@ func routeNeedsIndependentPauseCheck(entity *dbent.Account, inTx bool) (bool, er
 		return false, fmt.Errorf("invalid transaction isolation value type %T", isolation)
 	}
 	value = strings.ToLower(strings.TrimSpace(value))
-	return value == "repeatable read" || value == "serializable", nil
+	switch value {
+	case "repeatable read", "serializable":
+		return true, nil
+	case "read committed", "read uncommitted":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unknown transaction isolation")
+	}
 }
 
 func routeJSON(m *dbent.Account, column string, dest any) error {

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -30,13 +31,16 @@ func (r *turnAdmissionRepo) GetOpenAITurnAdmission(context.Context, int64) (*Acc
 
 type snapshotTurnAdmissionRepo struct {
 	*turnAdmissionRepo
-	snapshotReads int
-	pauseReads    int
+	snapshotReads  int
+	pauseReads     int
+	fixed          bool
+	committedPause bool
+	committedErr   error
 }
 
 func (r *snapshotTurnAdmissionRepo) GetOpenAITurnAdmissionSnapshot(context.Context, int64, int64) (*OpenAITurnAdmissionSnapshot, error) {
 	r.snapshotReads++
-	return &OpenAITurnAdmissionSnapshot{Account: r.account, Parent: r.parent}, r.err
+	return &OpenAITurnAdmissionSnapshot{Account: r.account, Parent: r.parent, RequiresIndependentPauseCheck: r.fixed}, r.err
 }
 
 func (r *snapshotTurnAdmissionRepo) AIOpsRuntime(_ context.Context, ids []int64) (map[int64]AIOpsRuntime, error) {
@@ -569,4 +573,34 @@ func TestOpenAITurnAdmissionFreshSnapshot(t *testing.T) {
 	}
 	require.Equal(t, 4, repo.reads)
 	require.Zero(t, repo.requestedPolicy)
+}
+
+func (r *snapshotTurnAdmissionRepo) CommittedAccountPaused(context.Context, int64) (bool, error) {
+	return r.committedPause, r.committedErr
+}
+
+func TestOpenAITurnAdmissionFixedSnapshotBypassesTTL(t *testing.T) {
+	selected := ticketTestAccount(981)
+	repo := &snapshotTurnAdmissionRepo{turnAdmissionRepo: &turnAdmissionRepo{account: selected}, fixed: true}
+	cfg := &config.Config{}
+	cfg.Gateway.Scheduling.OpenAITurnAdmissionCacheTTLSeconds = 300
+	svc := &OpenAIGatewayService{accountRepo: repo, cfg: cfg}
+	_, err := svc.latestOpenAITurnAccount(t.Context(), nil, selected)
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.reads)
+
+	ctx := dbent.NewTxContext(t.Context(), &dbent.Tx{})
+	turn, err := svc.latestOpenAITurnAccount(ctx, nil, selected)
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.snapshotReads)
+	require.False(t, selected.requiresCommittedPauseCheck)
+	require.True(t, turn.requiresCommittedPauseCheck)
+	repo.committedPause = true
+	var denied *OpenAITurnAdmissionError
+	require.ErrorAs(t, svc.fenceAuthConnectionEgress(ctx, nil, turn), &denied)
+	require.Equal(t, "account_ineligible", denied.Reason)
+	repo.committedErr = errors.New("primary unavailable")
+	_, err = svc.latestOpenAITurnAccount(ctx, nil, selected)
+	require.ErrorAs(t, err, &denied)
+	require.Equal(t, "latest_state_unavailable", denied.Reason)
 }

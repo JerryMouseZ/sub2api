@@ -10,7 +10,15 @@ import (
 // Cookie/ticket restoration and plugin transport belong to the legacy account
 // lifecycle and cannot run for an independently authorized registration.
 func (s *OpenAIGatewayService) fenceAuthConnectionEgress(ctx context.Context, req *http.Request, a *Account) error {
-	if a == nil || a.AuthConnectionID == "" {
+	if a == nil {
+		return nil
+	}
+	// Proxy selection or a priority wait can outlive the final admission.
+	// Unmanaged relays need the same pause veto before every send.
+	if err := s.checkCommittedPause(ctx, a); err != nil {
+		return err
+	}
+	if a.AuthConnectionID == "" {
 		return nil
 	}
 	if s.excelOAuthReauth == nil {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 )
@@ -271,6 +272,31 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccount(ctx context.Context, c *g
 	return s.latestOpenAITurnAccountForGroup(ctx, selected, groupID, enforceGroup)
 }
 
+// A transaction-local pause and a newly committed pause both veto the send.
+// Never substitute a stale snapshot when the committed read is unavailable.
+func (s *OpenAIGatewayService) checkCommittedPause(ctx context.Context, account *Account) error {
+	if !account.requiresCommittedPauseCheck {
+		return nil
+	}
+	if account.PerformancePaused {
+		return denyOpenAITurn("account_ineligible")
+	}
+	reader, ok := s.accountRepo.(interface {
+		CommittedAccountPaused(context.Context, int64) (bool, error)
+	})
+	if !ok {
+		return denyOpenAITurn("latest_state_unavailable")
+	}
+	paused, err := reader.CommittedAccountPaused(ctx, account.ID)
+	if err != nil {
+		return &OpenAITurnAdmissionError{Reason: "latest_state_unavailable", cause: err}
+	}
+	if paused {
+		return denyOpenAITurn("account_ineligible")
+	}
+	return nil
+}
+
 func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 	ctx context.Context,
 	selected *Account,
@@ -320,7 +346,7 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 		}
 		authoritativeRead = true
 	} else if reader, ok := s.accountRepo.(OpenAITurnAdmissionSnapshotReader); ok &&
-		(gatewayView || s.openAITurnAdmissionCacheTTL() == 0) {
+		(gatewayView || s.openAITurnAdmissionCacheTTL() == 0 || dbent.TxFromContext(ctx) != nil) {
 		var policyID int64
 		if gatewayView {
 			group, _ := ctx.Value(ctxkey.Group).(*Group)
@@ -378,10 +404,19 @@ func (s *OpenAIGatewayService) latestOpenAITurnAccountForGroup(
 	if latest.Platform != selected.Platform || (latest.Type != selected.Type && selected.AuthConnectionID == "") {
 		return nil, denyOpenAITurn("account_binding_changed")
 	}
+	if snapshot != nil && snapshot.RequiresIndependentPauseCheck {
+		// Propagate the requirement to each network attempt, never the result.
+		turn := *latest
+		turn.requiresCommittedPauseCheck = true
+		latest = &turn
+		if err := s.checkCommittedPause(ctx, latest); err != nil {
+			return nil, err
+		}
+	}
 	// Independent AI pauses must be checked at the final send boundary as well
 	// as slot acquisition. The normal account admission cache cannot grant
 	// permission after an AI control transaction paused the selected account.
-	if (snapshot == nil || snapshot.RequiresIndependentPauseCheck) && s != nil && s.accountRepo != nil &&
+	if snapshot == nil && s != nil && s.accountRepo != nil &&
 		(s.schedulerSnapshot == nil || s.schedulerSnapshot.localSnapshotReader == nil) {
 		if guard, ok := s.accountRepo.(interface {
 			AIOpsRuntime(context.Context, []int64) (map[int64]AIOpsRuntime, error)

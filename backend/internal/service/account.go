@@ -62,6 +62,9 @@ type Account struct {
 	Schedulable       bool
 	PerformancePaused bool
 
+	// Only set on a private turn copy when its SQL snapshot cannot see later commits.
+	requiresCommittedPauseCheck bool
+
 	// Only scheduler metadata sets this hint. It must never authorize forwarding
 	// without rechecking the hydrated account and its actual workspace.
 	SchedulerCodexVideoReadEligible bool `json:",omitempty"`

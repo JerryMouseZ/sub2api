@@ -2,6 +2,9 @@ package repository
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -18,6 +21,33 @@ var _ service.OpenAITurnAdmissionSnapshotReader = (*accountRepository)(nil)
 func (r *accountRepository) GatewayAdmissionChecksAuthPolicy(repo service.OpenAIOAuthReauthRepository) bool {
 	auth, ok := repo.(*openAIOAuthReauthRepository)
 	return ok && auth != nil && auth.db != nil && r.sql == auth.db
+}
+
+// CommittedAccountPaused is an additional veto for a fixed snapshot. Read
+// only the two pause sources from the primary, never credentials or grants.
+// The outer transaction owns a connection, so a single-slot pool cannot
+// provide independent state. Reject immediately instead of waiting on itself.
+func (r *accountRepository) CommittedAccountPaused(ctx context.Context, id int64) (bool, error) {
+	db, ok := r.sql.(*sql.DB)
+	if !ok || db == nil || db.Stats().MaxOpenConnections == 1 {
+		return false, errors.New("independent pause read unavailable")
+	}
+	read, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	release, err := r.acquireRouteRead(read)
+	done := service.ObserveRouteRead(started, err)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	defer done()
+	var paused bool
+	err = db.QueryRowContext(read, `SELECT
+		EXISTS (SELECT 1 FROM account_performance_monitors WHERE account_id=$1 AND paused)
+		OR EXISTS (SELECT 1 FROM ai_ops_controls WHERE account_id=$1 AND ai_paused)
+		FROM accounts WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&paused)
+	return paused, err
 }
 
 // Both projections use readRouteEntities: one statement captures bindings,
