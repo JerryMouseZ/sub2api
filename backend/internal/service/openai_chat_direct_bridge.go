@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -36,32 +35,54 @@ type directChatEntry struct {
 
 func directChatRequest(c *gin.Context, body []byte, mode string) (*directChatEntry, error) {
 	data := unsafe.SliceData(body)
-	var entries []*directChatEntry
+	var entries *[4]*directChatEntry
 	if c != nil {
 		v, _ := c.Get(directChatCacheKey)
-		entries, _ = v.([]*directChatEntry)
+		entries, _ = v.(*[4]*directChatEntry)
+	}
+	if entries != nil {
 		for _, e := range entries {
+			if e == nil {
+				break
+			}
 			if e.data == data && e.length == len(body) && e.mode == mode {
 				return e, nil
 			}
 		}
 	}
 	e := &directChatEntry{data: data, length: len(body), mode: mode}
-	var scanner chatBodyScanner
-	if mode == "standard" && scanner.parse(body, &e.request) {
-		e.plainStringsValidated = !scanner.hasUnicodeEscape
-	} else {
+	if mode != "standard" || !e.parseStandard(c, body) {
 		if err := parseChatRequestForBridge(body, mode, &e.request); err != nil {
 			return nil, err
 		}
 	}
 	if c != nil {
-		if len(entries) == 4 {
-			entries = entries[1:]
+		// Publish an immutable snapshot. Keep parsed requests and their
+		// model-specific keys local to this Gin context, never on the envelope.
+		next := &[4]*directChatEntry{e}
+		if entries != nil {
+			copy(next[1:], entries[:])
 		}
-		c.Set(directChatCacheKey, append(slices.Clip(entries), e))
+		c.Set(directChatCacheKey, next)
 	}
 	return e, nil
+}
+
+func (e *directChatEntry) parseStandard(c *gin.Context, body []byte) bool {
+	if env := OpenAIRequestEnvelopeFromGin(c, body); env != nil && env.chat.eligible {
+		if !env.chat.decode(body, &e.request) {
+			// Decode the original body for exact type errors and offsets.
+			return false
+		}
+		e.plainStringsValidated = !env.chat.hasUnicodeEscape
+		return true
+	}
+	var scanner chatBodyScanner
+	if !scanner.parse(body, &e.request) {
+		return false
+	}
+	e.plainStringsValidated = !scanner.hasUnicodeEscape
+	return true
 }
 
 func (e *directChatEntry) compatKey(model string) string {
@@ -623,7 +644,7 @@ func (p *chatBodyScanner) container(depth int, scope chatScanScope, open byte) b
 		p.pos++
 		return true
 	}
-	seen := make(map[string]bool)
+	var seen chatObjectKeys
 	for {
 		child := chatNested
 		if open == '{' {
@@ -635,16 +656,9 @@ func (p *chatBodyScanner) container(depth int, scope chatScanScope, open byte) b
 				return false
 			}
 			key := p.raw[start : p.pos-1]
-			// Escaped and non-ASCII names can fold to ordinary struct tags.
-			for i := 0; i < len(key); i++ {
-				if key[i] == '\\' || key[i] >= 128 || (key[i] >= 'A' && key[i] <= 'Z') {
-					return false
-				}
-			}
-			if seen[key] || p.peek() != ':' {
+			if !seen.add(key) || p.peek() != ':' {
 				return false
 			}
-			seen[key] = true
 			p.pos++
 			if scope == chatRoot && key == "messages" {
 				child = chatMessages
@@ -675,16 +689,9 @@ func (p *chatBodyScanner) container(depth int, scope chatScanScope, open byte) b
 func (p *chatBodyScanner) quoted() bool {
 	p.pos++
 	for p.pos < len(p.body) {
-		if len(p.body)-p.pos >= 8 {
-			w := binary.LittleEndian.Uint64(p.body[p.pos:])
-			// Detect controls, DEL, high bytes and either JSON delimiter.
-			const ones = 0x0101010101010101
-			special := w | (w - 0x20*ones) | (w + ones) |
-				((w ^ ('"' * ones)) - ones) | ((w ^ ('\\' * ones)) - ones)
-			if special&0x8080808080808080 == 0 {
-				p.pos += 8
-				continue
-			}
+		p.pos += chatPlainStringRun(p.body[p.pos:])
+		if p.pos == len(p.body) {
+			return false
 		}
 		c := p.body[p.pos]
 		if c >= utf8.RuneSelf {
@@ -699,13 +706,7 @@ func (p *chatBodyScanner) quoted() bool {
 		if c == '"' {
 			return true
 		}
-		if c < 0x20 {
-			return false
-		}
-		if c != '\\' {
-			continue
-		}
-		if p.pos == len(p.body) {
+		if c != '\\' || p.pos == len(p.body) {
 			return false
 		}
 		esc := p.body[p.pos]

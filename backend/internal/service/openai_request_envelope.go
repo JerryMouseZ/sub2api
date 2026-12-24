@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/gin-gonic/gin"
@@ -26,6 +28,7 @@ type OpenAIRequestEnvelope struct {
 	HasConversation, HasMetadata, HasClientMetadata, HasPersistentReasoning            bool
 	policyEfforts                                                                      [3]string
 	hasToolEntries, hasResponse, persistentObject, object                              bool
+	chat                                                                               chatValidatedIndex
 }
 
 func (e *OpenAIRequestEnvelope) MatchesBody(b []byte) bool {
@@ -35,10 +38,14 @@ func (e *OpenAIRequestEnvelope) MatchesBody(b []byte) bool {
 func ParseOpenAIRequestEnvelope(body []byte) (*OpenAIRequestEnvelope, bool) {
 	p := envelopeJSONCursor(body)
 	e := OpenAIRequestEnvelope{bodyPtr: unsafe.SliceData(body), bodyLen: len(body), StreamValid: true}
-	if !p.value(0, &e, nil) || skipOpenAIWSJSONSpace(p, 0) != len(p) {
+	e.chat.bodyLen = len(body)
+	e.chat.eligible = true
+	e.chat.spans = e.chat.inline[:0]
+	if !p.value(0, &e, nil, &e.chat) || skipOpenAIWSJSONSpace(p, 0) != len(p) {
 		return nil, false
 	}
 	e.MessagesPlainTextOnly = e.MessagesPlainTextOnly && !e.HasInput
+	e.chat.eligible = e.chat.eligible && e.HasMessages
 	return &e, true
 }
 
@@ -188,7 +195,7 @@ type envelopeJSONCursor []byte
 
 func fastValidJSONBytes(body []byte) bool {
 	p := envelopeJSONCursor(body)
-	return p.value(0, nil, nil) && skipOpenAIWSJSONSpace(p, 0) == len(p)
+	return p.value(0, nil, nil, nil) && skipOpenAIWSJSONSpace(p, 0) == len(p)
 }
 
 func (p *envelopeJSONCursor) take(c byte) bool {
@@ -200,12 +207,15 @@ func (p *envelopeJSONCursor) take(c byte) bool {
 	return true
 }
 
-func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *bool) bool {
+func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *bool, idx *chatValidatedIndex) bool {
+	if idx != nil && depth > 128 {
+		idx.eligible = false
+	}
 	body := *p
 	var end byte
 	switch {
 	case p.take('"'):
-		return p.stringBody()
+		return p.stringBody(idx)
 	case p.take('{'):
 		end = '}'
 	case p.take('['):
@@ -218,12 +228,19 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 		}
 		token := (*p)[:n]
 		*p = (*p)[n:]
-		return n > 0 && strings.ContainsRune("-0123456789tfn", rune(token[0])) && gjson.ValidBytes(token)
+		if n == 0 || !strings.ContainsRune("-0123456789tfn", rune(token[0])) || !gjson.ValidBytes(token) {
+			return false
+		}
+		if idx != nil && idx.eligible && (token[0] == 'n' || !json.Valid(token)) {
+			idx.eligible = false
+		}
+		return true
 	}
 	// Match encoding/json's maxNestingDepth of 10,000 to guard against stack exhaustion.
 	if depth >= 10000 {
 		return false
 	}
+	var keys chatObjectKeys
 	var seen uint32
 	var content, escaped, duplicateEffort bool
 	if e != nil && end == '}' {
@@ -239,10 +256,13 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 				return false
 			}
 			start := *p
-			if !p.stringBody() {
+			if !p.stringBody(idx) {
 				return false
 			}
 			key = openAIWSPayloadStringView(start[:len(start)-len(*p)-1])
+			if idx != nil && idx.eligible && !keys.addForIndex(key) {
+				idx.eligible = false
+			}
 			if !p.take(':') {
 				return false
 			}
@@ -270,6 +290,20 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 				}
 			}
 		}
+		// The plain pointer marks the messages subtree even when media
+		// has already cleared MessagesPlainTextOnly.
+		messageContent := plain != nil && depth == 2 && key == "content"
+		if idx != nil && idx.eligible {
+			switch {
+			case name == "messages" && raw[0] != '[':
+				idx.eligible = false
+			case plain != nil && depth == 1 && raw[0] != '{':
+				idx.eligible = false
+			case messageContent:
+				content = true
+				idx.eligible = raw[0] == '"' || raw[0] == '['
+			}
+		}
 		if plain != nil && *plain {
 			// Only flat objects with string or null content qualify.
 			switch {
@@ -283,8 +317,12 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 					key != "audio" && key != "image_url" && key != "type" && key != "output"
 			}
 		}
-		if !p.value(depth+1, nil, child) {
+		if !p.value(depth+1, nil, child, idx) {
 			return false
+		}
+		if messageContent && idx != nil && idx.eligible {
+			start := idx.bodyLen - len(raw)
+			idx.record(start, idx.bodyLen-len(*p))
 		}
 		if name != "" {
 			v := gjson.Result{Type: gjson.JSON, Raw: openAIWSPayloadStringView(raw[:len(raw)-len(*p)])}
@@ -297,6 +335,9 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 	}
 	if depth == 2 && plain != nil && !content {
 		*plain = false
+		if idx != nil {
+			idx.eligible = false
+		}
 	}
 	if escaped {
 		*e = OpenAIRequestEnvelope{bodyPtr: e.bodyPtr, bodyLen: e.bodyLen, StreamValid: true, object: true}
@@ -307,7 +348,7 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 				if name == "messages" && v.IsArray() {
 					sub := envelopeJSONCursor(body[v.Index : v.Index+len(v.Raw)])
 					e.MessagesPlainTextOnly = true
-					sub.value(1, nil, &e.MessagesPlainTextOnly)
+					sub.value(1, nil, &e.MessagesPlainTextOnly, nil)
 				}
 			}
 		}
@@ -330,13 +371,22 @@ func (p *envelopeJSONCursor) value(depth int, e *OpenAIRequestEnvelope, plain *b
 	return true
 }
 
-func (p *envelopeJSONCursor) stringBody() bool {
+func (p *envelopeJSONCursor) stringBody(idx *chatValidatedIndex) bool {
 	for b := *p; len(b) > 0; {
-		b = b[openAIResponsesJSONPlainStringRun(b):]
+		b = b[chatPlainStringRun(b):]
 		if len(b) == 0 {
 			return false
 		}
 		switch c := b[0]; {
+		case c >= utf8.RuneSelf:
+			for len(b) > 0 && b[0] >= utf8.RuneSelf {
+				_, size := utf8.DecodeRune(b)
+				if size == 1 && idx != nil {
+					// Invalid UTF-8 is still accepted by the envelope.
+					idx.eligible = false
+				}
+				b = b[size:]
+			}
 		case c == '"':
 			*p = b[1:]
 			return true
@@ -345,6 +395,9 @@ func (p *envelopeJSONCursor) stringBody() bool {
 		case c == '\\' && len(b) >= 6 && b[1] == 'u':
 			if _, ok := parseJSONHex4(b[2:6]); !ok {
 				return false
+			}
+			if idx != nil {
+				idx.hasUnicodeEscape = true
 			}
 			b = b[6:]
 		default:
