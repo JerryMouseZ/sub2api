@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -228,26 +227,6 @@ func (r *subsiteRepository) SetCustomerStatus(ctx context.Context, id, owner, us
 	}
 	res, err := r.db.ExecContext(ctx, `UPDATE users u SET status=$4,updated_at=now() FROM subsites s WHERE u.subsite_id=s.id AND s.id=$1 AND s.owner_user_id=$2 AND s.status='active' AND u.id=$3 AND u.role='user' AND u.deleted_at IS NULL`, id, owner, user, status)
 	return subsiteAffected(res, err)
-}
-
-func (r *userGroupRateRepository) getSubsiteBillingTerms(ctx context.Context, user, group int64) (*service.AgentBillingSnapshot, bool, error) {
-	var site sql.NullInt64
-	if err := r.db.QueryRowContext(ctx, "SELECT subsite_id FROM users WHERE id=$1 AND deleted_at IS NULL", user).Scan(&site); err != nil {
-		return nil, false, err
-	}
-	if !site.Valid {
-		return nil, false, nil
-	}
-	var s service.AgentBillingSnapshot
-	s.SubsiteID = &site.Int64
-	err := r.db.QueryRowContext(ctx, `SELECT s.owner_user_id,g.id,sg.purchase_multiplier,sg.sell_multiplier,g.rate_multiplier FROM subsites s JOIN subsite_groups sg ON sg.subsite_id=s.id AND sg.group_id=$2 AND sg.enabled JOIN groups g ON g.id=sg.group_id AND g.deleted_at IS NULL AND g.status='active' JOIN users owner ON owner.id=s.owner_user_id AND owner.status='active' AND owner.deleted_at IS NULL WHERE s.id=$1 AND s.status='active' AND EXISTS(SELECT 1 FROM settings WHERE key='subsites_enabled' AND value='true')`, site.Int64, group).Scan(&s.AgentUserID, &s.GroupID, &s.PurchaseMultiplier, &s.SellMultiplier, &s.CustomerRateMultiplier)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, true, service.ErrSubsiteForbidden
-	}
-	if err != nil {
-		return nil, true, fmt.Errorf("subsite pricing: %w", err)
-	}
-	return &s, true, nil
 }
 
 func (r *subsiteRepository) Ledger(ctx context.Context, id int64) (*service.SubsiteLedger, error) {

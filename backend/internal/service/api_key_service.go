@@ -331,6 +331,8 @@ type APIKeyService struct {
 	groupRepo                 GroupRepository
 	userSubRepo               UserSubscriptionRepository
 	userGroupRateRepo         UserGroupRateRepository
+	agentBilling              agentBillingCache
+	agentBillingSettingsOnce  sync.Once
 	cache                     APIKeyCache
 	rateLimitCacheInvalid     RateLimitCacheInvalidator // optional: invalidate Redis rate limit cache
 	concurrencyService        *ConcurrencyService
@@ -855,7 +857,7 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 	if err != nil {
 		return nil, err
 	}
-	apiKey, err = s.validateSiteKey(ctx, apiKey)
+	apiKey, err = s.validateSiteKeyWithMode(ctx, apiKey, false)
 	if err != nil {
 		return nil, err
 	}
@@ -945,7 +947,7 @@ func (s *APIKeyService) GetByKeyUncached(ctx context.Context, key string) (*APIK
 	if err != nil {
 		return nil, err
 	}
-	apiKey, err = s.validateSiteKey(ctx, apiKey)
+	apiKey, err = s.validateSiteKeyWithMode(ctx, apiKey, true)
 	if err != nil {
 		return nil, err
 	}

@@ -14,6 +14,7 @@ import (
 )
 
 type teamRequestContextKey struct{}
+type personalTurnScopeKey struct{}
 
 // PersonalLeaseOrigin correlates unfinished admissions with Ops request logs.
 // Never store a credential or use a trace ID as evidence of a debit.
@@ -49,35 +50,31 @@ func (s *APIKeyService) BeginTeamRequest(ctx context.Context, k *APIKey) (contex
 	if !ok {
 		return ctx, func() {}, ErrServiceUnavailable
 	}
-	lease := &TeamRequest{repo: r, id: uuid.NewString()}
-	lease.refs.Store(1)
 	if k.TeamID == nil {
 		if s.teams.settingService == nil {
 			return ctx, func() {}, nil
 		}
-		enabled, err := s.teams.settingService.IsTeamsEnabled(ctx)
-		if err != nil {
-			return ctx, func() {}, err
+		scope := &personalTurnScope{
+			repo: r, settings: s.teams.settingService, userID: k.UserID,
+			origin: PersonalLeaseOrigin{APIKeyID: k.ID, Turn: 1},
 		}
-		if !enabled {
-			return ctx, func() {}, nil
-		}
-		lease.origin = PersonalLeaseOrigin{APIKeyID: k.ID, Turn: 1}
 		clientID, _ := ctx.Value(ctxkey.ClientRequestID).(string)
 		if trace, err := uuid.Parse(clientID); err == nil && trace != uuid.Nil {
-			lease.origin.ClientRequestID = &trace
+			scope.origin.ClientRequestID = &trace
 		}
-		acquired, err := r.BeginPersonalTransferLease(ctx, k.UserID, lease.id, lease.origin)
+		lease, err := scope.begin(ctx, 1)
 		if err != nil {
 			return ctx, func() {}, err
 		}
-		if !acquired {
+		// A later WS turn may need a lease even if the handshake did not.
+		ctx = context.WithValue(ctx, personalTurnScopeKey{}, scope)
+		if lease == nil {
 			return ctx, func() {}, nil
 		}
-		lease.personal = true
-		lease.userID = k.UserID
 		return context.WithValue(ctx, teamRequestContextKey{}, lease), lease.releaseOwner, nil
 	}
+	lease := &TeamRequest{repo: r, id: uuid.NewString()}
+	lease.refs.Store(1)
 	if err := r.BeginRequest(ctx, *k.TeamID, k.UserID, k.ID, lease.id); err != nil {
 		return ctx, func() {}, err
 	}
@@ -91,6 +88,12 @@ func TeamRequestFromContext(ctx context.Context) *TeamRequest {
 	return v
 }
 func CopyTeamRequestContext(parent, base context.Context) context.Context {
+	if parent == nil {
+		return base
+	}
+	if scope, ok := parent.Value(personalTurnScopeKey{}).(*personalTurnScope); ok {
+		base = context.WithValue(base, personalTurnScopeKey{}, scope)
+	}
 	if v := TeamRequestFromContext(parent); v != nil {
 		return context.WithValue(base, teamRequestContextKey{}, v)
 	}

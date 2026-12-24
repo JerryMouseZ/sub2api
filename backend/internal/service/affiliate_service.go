@@ -348,6 +348,7 @@ func (s *AffiliateService) BindInviterByCode(ctx context.Context, userID int64, 
 	if !bound {
 		return ErrAffiliateAlreadyBound
 	}
+	s.invalidateAgentBillingCache()
 	return nil
 }
 
@@ -517,6 +518,12 @@ func maskSegment(s string) string {
 	return string(r[0]) + "***"
 }
 
+func (s *AffiliateService) invalidateAgentBillingCache() {
+	if inv, ok := s.authCacheInvalidator.(interface{ InvalidateAgentBillingCache() }); ok {
+		inv.InvalidateAgentBillingCache()
+	}
+}
+
 func (s *AffiliateService) invalidateAffiliateCaches(ctx context.Context, userID int64) {
 	if s.authCacheInvalidator != nil {
 		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
@@ -557,7 +564,11 @@ func (s *AffiliateService) AdminUpdateUserAffCode(ctx context.Context, userID in
 	if !isValidAffiliateCodeFormat(code) {
 		return ErrAffiliateCodeInvalid
 	}
-	return s.repo.UpdateUserAffCode(ctx, userID, code)
+	if err := s.repo.UpdateUserAffCode(ctx, userID, code); err != nil {
+		return err
+	}
+	s.invalidateAgentBillingCache()
+	return nil
 }
 
 // AdminResetUserAffCode 重置用户邀请码为系统随机码。
@@ -565,7 +576,11 @@ func (s *AffiliateService) AdminResetUserAffCode(ctx context.Context, userID int
 	if s == nil || s.repo == nil {
 		return "", infraerrors.ServiceUnavailable("SERVICE_UNAVAILABLE", "affiliate service unavailable")
 	}
-	return s.repo.ResetUserAffCode(ctx, userID)
+	code, err := s.repo.ResetUserAffCode(ctx, userID)
+	if err == nil {
+		s.invalidateAgentBillingCache()
+	}
+	return code, err
 }
 
 // AdminSetUserRebateRate 设置/清除用户专属返利比例。ratePercent==nil 表示清除。
@@ -576,7 +591,11 @@ func (s *AffiliateService) AdminSetUserRebateRate(ctx context.Context, userID in
 	if err := validateExclusiveRate(ratePercent); err != nil {
 		return err
 	}
-	return s.repo.SetUserRebateRate(ctx, userID, ratePercent)
+	if err := s.repo.SetUserRebateRate(ctx, userID, ratePercent); err != nil {
+		return err
+	}
+	s.invalidateAgentBillingCache()
+	return nil
 }
 
 // AdminBatchSetUserRebateRate 批量设置/清除用户专属返利比例。
@@ -596,7 +615,11 @@ func (s *AffiliateService) AdminBatchSetUserRebateRate(ctx context.Context, user
 	if len(cleaned) == 0 {
 		return nil
 	}
-	return s.repo.BatchSetUserRebateRate(ctx, cleaned, ratePercent)
+	if err := s.repo.BatchSetUserRebateRate(ctx, cleaned, ratePercent); err != nil {
+		return err
+	}
+	s.invalidateAgentBillingCache()
+	return nil
 }
 
 // AdminWithdrawQuota retains validation for legacy clients but no longer permits

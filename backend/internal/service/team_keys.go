@@ -14,6 +14,21 @@ import (
 const teamCredentialPrefix = "tk_"
 const teamStoredPrefix = "tkh_"
 
+// SetCollaboration attaches these services at startup. Subscribe before the
+// first cacheable read so no negative entry can predate registration.
+func (s *APIKeyService) subscribeAgentBillingSettings() {
+	var settings *SettingService
+	if s.teams != nil {
+		settings = s.teams.settingService
+	}
+	if settings == nil && s.subsites != nil {
+		settings = s.subsites.settings
+	}
+	if settings != nil {
+		settings.AddOnUpdate(s.InvalidateAgentBillingCache)
+	}
+}
+
 type teamKeyContext struct{}
 type teamMutationActor struct{}
 
@@ -268,7 +283,12 @@ func (h *teamHooks) AfterTeamDissolved(context.Context, int64)            {}
 func (h *teamHooks) AfterMemberDeactivated(context.Context, int64, int64) {}
 func (h *teamHooks) OnTeamBalanceOrStatusChanged(context.Context, int64)  {}
 
+// Team credentials and app bindings always revalidate against the primary.
 func (s *APIKeyService) validateSiteKey(ctx context.Context, k *APIKey) (*APIKey, error) {
+	return s.validateSiteKeyWithMode(ctx, k, true)
+}
+
+func (s *APIKeyService) validateSiteKeyWithMode(ctx context.Context, k *APIKey, uncached bool) (*APIKey, error) {
 	if k == nil || s.subsites == nil {
 		return k, nil
 	}
@@ -296,7 +316,7 @@ func (s *APIKeyService) validateSiteKey(ctx context.Context, k *APIKey) (*APIKey
 	copy := *k
 	copy.User = u
 	for _, id := range k.ConfiguredGroupIDs() {
-		if _, err = s.CaptureAgentBillingTerms(ctx, u.ID, id); err != nil {
+		if _, err = s.captureAgentBillingTerms(ctx, u.ID, id, uncached); err != nil {
 			return nil, err
 		}
 	}
