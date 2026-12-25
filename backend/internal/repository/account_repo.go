@@ -435,7 +435,7 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 	return nil
 }
 
-// WithUpstreamPoolAdmission holds a shared row lock until admission completes.
+// WithUpstreamPoolAdmission locks only the admission config through slot acquisition.
 func (r *accountRepository) WithUpstreamPoolAdmission(ctx context.Context, id int64, fn func(*service.Account) error) error {
 	// Transaction-local or alternate executors cannot share a committed snapshot.
 	if r.poolAdmission == nil || dbent.TxFromContext(ctx) != nil {
@@ -453,7 +453,8 @@ func (r *accountRepository) withLockedUpstreamPoolAdmission(ctx context.Context,
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.Client().QueryContext(ctx, `SELECT concurrency,COALESCE(extra->>'upstream_pool_id','0')::bigint,COALESCE(extra->>'upstream_pool_concurrency','0')::bigint FROM accounts WHERE id=$1 AND deleted_at IS NULL FOR SHARE`, id)
+	rows, err := tx.Client().QueryContext(ctx, `SELECT concurrency, upstream_pool_id, upstream_pool_concurrency
+		FROM account_admission_config WHERE account_id=$1 AND deleted_at IS NULL FOR SHARE`, id)
 	if err != nil {
 		return err
 	}

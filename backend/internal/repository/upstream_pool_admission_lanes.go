@@ -13,7 +13,7 @@ import (
 
 // Share only a lock taken AFTER every included caller joined the batch. Never
 // let a later request consume an in-flight snapshot. Each callback obtains its
-// own Redis slot under that same primary account-row fence; the transaction
+// own Redis slot under the same admission config row lock. The transaction
 // must finish before any callback's result is returned to its caller.
 const (
 	upstreamAdmissionBatchLimit      = 32

@@ -131,8 +131,8 @@ func TestUpstreamPoolPostgres(t *testing.T) {
 	pools, err := probe.Pools(ctx, 0)
 	require.NoError(t, err)
 	require.Len(t, pools, 1)
-	// A bind cannot observe zero Redis slots between a request reading
-	// old membership and obtaining its lease, even across connections.
+	// While admission holds the config lock, quota and rate-limit updates
+	// can commit, but the pool membership change must wait.
 	locked, releaseLock, admitted := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
 		admitted <- reader.WithUpstreamPoolAdmission(ctx, b, func(*service.Account) error {
@@ -152,6 +152,10 @@ func TestUpstreamPoolPostgres(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("admission lock timed out")
 	}
+	writer, finish := context.WithTimeout(ctx, 2*time.Second)
+	require.NoError(t, accounts.IncrementQuotaUsed(writer, b, 1))
+	require.NoError(t, accounts.SetRateLimited(writer, b, time.Now().Add(time.Minute)))
+	finish()
 	limited, stop := context.WithTimeout(ctx, 350*time.Millisecond)
 	attempt := *saved
 	attempt.Lines = attempt.Lines[:1]

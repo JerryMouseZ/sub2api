@@ -3,11 +3,13 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -111,4 +113,144 @@ func TestUpstreamAdmissionCancellationWaitsForOwnedCallback(t *testing.T) {
 	}
 	close(finish)
 	require.ErrorIs(t, <-res, context.Canceled)
+}
+
+func TestUpstreamPoolAdmissionConfigLock(t *testing.T) {
+	repo, mock := turnReadFixture(t)
+	const query = `^SELECT concurrency, upstream_pool_id, upstream_pool_concurrency FROM account_admission_config WHERE account_id=\$1 AND deleted_at IS NULL FOR SHARE$`
+	columns := []string{"concurrency", "upstream_pool_id", "upstream_pool_concurrency"}
+	mock.ExpectBegin()
+	mock.ExpectQuery(query).WithArgs(7).WillReturnRows(sqlmock.NewRows(columns).AddRow(3, 8, 5)).RowsWillBeClosed()
+	mock.ExpectCommit()
+	var got *service.Account
+	require.NoError(t, repo.WithUpstreamPoolAdmission(t.Context(), 7, func(a *service.Account) error {
+		got = a
+		return nil
+	}))
+	require.NotNil(t, got)
+	require.Equal(t, int64(7), got.ID)
+	require.Equal(t, 3, got.Concurrency)
+	require.Equal(t, map[string]any{"upstream_pool_id": 8, "upstream_pool_concurrency": 5}, got.Extra)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(query).WithArgs(7).WillReturnRows(sqlmock.NewRows(columns)).RowsWillBeClosed()
+	mock.ExpectRollback()
+	err := repo.WithUpstreamPoolAdmission(t.Context(), 7, func(*service.Account) error {
+		return errors.New("admitted without a live configuration")
+	})
+	require.ErrorIs(t, err, service.ErrAccountNotFound)
+}
+
+func TestUpstreamPoolAdmissionBlockedCallback(t *testing.T) {
+	for _, n := range []int{1, 32, 4096} {
+		t.Run(fmt.Sprintf("pending=%d", n), func(t *testing.T) {
+			var lanes upstreamPoolAdmissionLanes
+			var locks atomic.Int32
+			lock := func(_ context.Context, id int64, f func(*service.Account) error) error {
+				return f(&service.Account{ID: id, Concurrency: int(locks.Add(1))})
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			entered, release := make(chan struct{}), make(chan struct{})
+			results := make(chan error, n+1)
+			go func() {
+				results <- lanes.apply(ctx, 1, lock, func(*service.Account) error {
+					close(entered)
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			checkFresh := func(a *service.Account) error {
+				if a.Concurrency <= 1 {
+					return errors.New("joined a sealed cohort")
+				}
+				return nil
+			}
+			for range n {
+				go func() { results <- lanes.apply(ctx, 1, lock, checkFresh) }()
+			}
+			require.Eventually(t, func() bool {
+				lanes.mu.Lock()
+				defer lanes.mu.Unlock()
+				return len(lanes.active[1]) == n
+			}, 5*time.Second, time.Millisecond)
+			require.Equal(t, int32(1), locks.Load())
+			if n == upstreamAdmissionPendingLimit {
+				require.ErrorIs(t, lanes.apply(ctx, 1, lock, checkFresh), errUpstreamAdmissionQueueFull)
+			}
+			close(release)
+			for range n + 1 {
+				select {
+				case err := <-results:
+					require.NoError(t, err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			require.EqualValues(t, 1+(n+upstreamAdmissionBatchLimit-1)/upstreamAdmissionBatchLimit, locks.Load())
+			require.Eventually(t, func() bool {
+				lanes.mu.Lock()
+				defer lanes.mu.Unlock()
+				return lanes.total == 0 && len(lanes.active) == 0 && len(lanes.permits) == 0
+			}, time.Second, time.Millisecond)
+		})
+	}
+}
+
+func TestUpstreamPoolAdmissionCanceledNoAllocations(t *testing.T) {
+	var lanes upstreamPoolAdmissionLanes
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var err error
+	allocs := testing.AllocsPerRun(1000, func() {
+		err = lanes.apply(ctx, 1, nil, nil)
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, allocs)
+	require.Nil(t, lanes.active)
+}
+
+func BenchmarkUpstreamPoolAdmission(b *testing.B) {
+	var lanes upstreamPoolAdmissionLanes
+	ctx, cancel := context.WithCancel(b.Context())
+	cancel()
+	b.Run("canceled", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := lanes.apply(ctx, 1, nil, nil); err != context.Canceled {
+				b.Fatal(err)
+			}
+		}
+	})
+	account := &service.Account{ID: 1, Concurrency: 3, Extra: map[string]any{"upstream_pool_id": 7, "upstream_pool_concurrency": 5}}
+	lock := func(_ context.Context, _ int64, f func(*service.Account) error) error { return f(account) }
+	callback := func(*service.Account) error { return nil }
+	for _, n := range []int{1, 32, 4096} {
+		b.Run(fmt.Sprintf("callers=%d", n), func(b *testing.B) {
+			var lanes upstreamPoolAdmissionLanes
+			var wg sync.WaitGroup
+			ctx := b.Context()
+			b.ReportAllocs()
+			for i := range min(n, b.N) {
+				wg.Go(func() {
+					for j := i; j < b.N; j += n {
+						if err := lanes.apply(ctx, 1, lock, callback); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				})
+			}
+			wg.Wait()
+		})
+	}
 }
