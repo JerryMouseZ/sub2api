@@ -14,9 +14,9 @@ const (
 	outboxBatchLimit = 128
 	outboxBatchWait  = 5 * time.Millisecond
 
-	pgWritersPerLane = 4
-	pgCoalesceLimit  = 32
-	pgBatchWait      = 500 * time.Microsecond
+	pgWritersPerLane = 2
+	pgCoalesceLimit  = outboxBatchLimit
+	pgBatchWait      = 2 * time.Millisecond
 )
 
 // Senders transfer immutable data, never pointers into the caller's usage log.
@@ -37,7 +37,8 @@ type outboxWriter struct {
 	in                                chan *outboxWrite // SQLite writes or PostgreSQL intake
 	transitions                       chan *outboxWrite
 	pgWorkers                         sync.WaitGroup
-	pgActive                          atomic.Int32
+	inCollectSem                      chan struct{}
+	transCollectSem                   chan struct{}
 	stopped                           chan struct{}
 	closeOnce                         sync.Once
 	closeErr                          error
@@ -49,9 +50,13 @@ func (o *usageOutbox) startWriter() {
 	if o.pg != nil {
 		w.in = make(chan *outboxWrite, pgWritersPerLane*outboxBatchLimit)
 		w.transitions = make(chan *outboxWrite, pgWritersPerLane*outboxBatchLimit)
+		w.inCollectSem = make(chan struct{}, 1)
+		w.inCollectSem <- struct{}{}
+		w.transCollectSem = make(chan struct{}, 1)
+		w.transCollectSem <- struct{}{}
 		for range pgWritersPerLane {
-			w.pgWorkers.Go(func() { o.writePostgresLoop(w.in) })
-			w.pgWorkers.Go(func() { o.writePostgresLoop(w.transitions) })
+			w.pgWorkers.Go(func() { o.writePostgresLoop(w.in, w.inCollectSem) })
+			w.pgWorkers.Go(func() { o.writePostgresLoop(w.transitions, w.transCollectSem) })
 		}
 		return
 	}
@@ -87,17 +92,48 @@ func (o *usageOutbox) write(x *outboxWrite) error {
 	return x.err
 }
 
-// Only small bursts wait for more writes. Once we have enough for a bulk
-// statement, take everything immediately available up to the batch limit.
-func (o *usageOutbox) writePostgresLoop(in <-chan *outboxWrite) {
+// Leader-coalesced per-lane collection: only one worker per lane collects at a
+// time (serialized via a 1-token channel semaphore so synctest virtual time
+// treats waiting workers as durably blocked) so concurrent bursts pack into full
+// batches while the other worker commits.
+func (o *usageOutbox) writePostgresLoop(in <-chan *outboxWrite, collectSem chan struct{}) {
 	var buf [outboxBatchLimit]*outboxWrite
-	for first := range in {
-		active := o.writer.pgActive.Add(1)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		<-collectSem
+		first, ok := <-in
+		if !ok {
+			collectSem <- struct{}{}
+			return
+		}
 		batch := append(buf[:0], first)
-		if queued := len(in); queued < pgCoalesceLimit && (active > 1 || queued > 0) {
-			timer := time.NewTimer(pgBatchWait)
+		closed := false
+	drainInitial:
+		for len(batch) < outboxBatchLimit {
+			select {
+			case x, ok := <-in:
+				if !ok {
+					closed = true
+					break drainInitial
+				}
+				batch = append(batch, x)
+			default:
+				break drainInitial
+			}
+		}
+		if !closed && len(batch) < pgCoalesceLimit {
+			if timer == nil {
+				timer = time.NewTimer(pgBatchWait)
+			} else {
+				timer.Reset(pgBatchWait)
+			}
 		collect:
-			for len(batch) < pgCoalesceLimit {
+			for len(batch) < outboxBatchLimit {
 				select {
 				case x, ok := <-in:
 					if !ok {
@@ -108,22 +144,16 @@ func (o *usageOutbox) writePostgresLoop(in <-chan *outboxWrite) {
 					break collect
 				}
 			}
-			timer.Stop()
-		}
-	drain:
-		for len(batch) < outboxBatchLimit {
-			select {
-			case x, ok := <-in:
-				if !ok {
-					break drain
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
 				}
-				batch = append(batch, x)
-			default:
-				break drain
 			}
 		}
+		collectSem <- struct{}{}
+
 		err := o.commitWrites(batch)
-		o.writer.pgActive.Add(-1)
 		for _, x := range batch {
 			if err != nil {
 				x.id, x.changed, x.err = 0, false, err
