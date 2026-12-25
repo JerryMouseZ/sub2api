@@ -299,8 +299,11 @@ function redis.call(cmd,k,a,b)
     else assert(cmd=="ZREM" and a=="42") index=nil end
   elseif k=="regular" then
     if cmd=="ZREM" then slots[a]=nil
-    elseif cmd=="ZRANGEBYSCORE" then assert(b==900) return slots.expired and {"expired"} or {}
-    elseif cmd=="ZCOUNT" then assert(a=="(900") return slots.other and 1 or 0
+    elseif cmd=="ZREMRANGEBYSCORE" then
+      assert(b==900)
+      for mk,mv in pairs(slots) do if mv<=b then slots[mk]=nil end end
+    elseif cmd=="ZCARD" then
+      local n=0 for _ in pairs(slots) do n=n+1 end return n
     else error(cmd) end
   else error(k) end
 end

@@ -57,6 +57,10 @@ func (j *postgresWalletJournal) Close() error {
 }
 func (j *postgresWalletJournal) ApplyUsage(ctx context.Context, c *service.UsageBillingCommand, u *service.UsageLog) (*service.UsageBillingRecovery, error) {
 	if c == nil || !canQueueBalance(c, u) || !j.settlement.balanceMergeEnabled(c.UserID) {
+		if c != nil && c.UserID > 0 {
+			unlock := j.batches.lockDirectFallback(c.UserID)
+			defer unlock()
+		}
 		return j.settlement.ApplyUsage(ctx, c, u)
 	}
 	c.Normalize()
