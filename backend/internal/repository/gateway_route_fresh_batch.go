@@ -21,21 +21,26 @@ type freshRouteSnapshotKey struct {
 	target string
 }
 
-type freshRouteLoad func(context.Context) ([]*dbent.Account, error)
-
-type freshRouteBatch struct {
+// freshReadLanes groups identical, committed, read-only projections. It does
+// not cache grants: the worker seals each cohort before it starts the read.
+// V must be immutable until all consumers return, or cloned by its caller.
+type freshReadBatch[V any] struct {
 	waiters int
 	live    int
-	load    freshRouteLoad
+	load    func(context.Context) (V, error)
 	done    chan struct{}
-	rows    []*dbent.Account
+	value   V
 	err     error
 }
 
-type freshRouteSnapshotLanes struct {
+type freshReadLanes[K comparable, V any] struct {
 	mu      sync.Mutex
-	pending map[freshRouteSnapshotKey][]*freshRouteBatch
+	pending map[K][]*freshReadBatch[V]
 	total   int
+}
+
+type freshRouteSnapshotLanes struct {
+	freshReadLanes[freshRouteSnapshotKey, []*dbent.Account]
 }
 
 func (r *accountRepository) readFreshRouteSnapshot(ctx context.Context, key freshRouteSnapshotKey, filter predicate.Account, policyID *int64) ([]*dbent.Account, error) {
@@ -49,28 +54,37 @@ func (r *accountRepository) readFreshRouteSnapshot(ctx context.Context, key fres
 	})
 }
 
-func (l *freshRouteSnapshotLanes) read(ctx context.Context, key freshRouteSnapshotKey, load freshRouteLoad) ([]*dbent.Account, error) {
-	if err := ctx.Err(); err != nil {
+func (l *freshRouteSnapshotLanes) read(ctx context.Context, key freshRouteSnapshotKey, load func(context.Context) ([]*dbent.Account, error)) ([]*dbent.Account, error) {
+	rows, err := l.freshReadLanes.read(ctx, key, load)
+	if err != nil {
 		return nil, err
+	}
+	return copyFreshRouteRows(rows), nil
+}
+
+func (l *freshReadLanes[K, V]) read(ctx context.Context, key K, load func(context.Context) (V, error)) (V, error) {
+	var zero V
+	if err := ctx.Err(); err != nil {
+		return zero, err
 	}
 	l.mu.Lock()
 	if l.pending == nil {
-		l.pending = make(map[freshRouteSnapshotKey][]*freshRouteBatch)
+		l.pending = make(map[K][]*freshReadBatch[V])
 	}
 	if l.total >= upstreamAdmissionTotalLimit {
 		l.mu.Unlock()
-		return nil, errUpstreamAdmissionQueueFull
+		return zero, errUpstreamAdmissionQueueFull
 	}
 	queue, running := l.pending[key]
-	var b *freshRouteBatch
+	var b *freshReadBatch[V]
 	if len(queue) > 0 && queue[len(queue)-1].waiters < 64 {
 		b = queue[len(queue)-1]
 	} else {
 		if len(queue) >= 64 {
 			l.mu.Unlock()
-			return nil, errUpstreamAdmissionQueueFull
+			return zero, errUpstreamAdmissionQueueFull
 		}
-		b = &freshRouteBatch{done: make(chan struct{}), load: load}
+		b = &freshReadBatch[V]{done: make(chan struct{}), load: load}
 		l.pending[key] = append(queue, b)
 	}
 	b.waiters++
@@ -87,22 +101,22 @@ func (l *freshRouteSnapshotLanes) read(ctx context.Context, key freshRouteSnapsh
 	}
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return zero, ctx.Err()
 	case <-b.done:
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return zero, err
 		}
 		if b.err != nil {
-			return nil, b.err
+			return zero, b.err
 		}
-		return copyFreshRouteRows(b.rows), nil
+		return b.value, nil
 	}
 }
 
 // While the previous read is in progress, arrivals form the next cohort.
 // Serializing only this exact projection avoids flooding the pool during
 // overload and keeps every read's start after all its callers have joined.
-func (l *freshRouteSnapshotLanes) drain(key freshRouteSnapshotKey) {
+func (l *freshReadLanes[K, V]) drain(key K) {
 	for {
 		l.mu.Lock()
 		queue := l.pending[key]
@@ -119,7 +133,7 @@ func (l *freshRouteSnapshotLanes) drain(key freshRouteSnapshotKey) {
 		if live == 0 {
 			close(b.done)
 		} else {
-			runFreshRouteBatch(b)
+			runFreshReadBatch(b)
 		}
 		l.mu.Lock()
 		l.total -= b.waiters
@@ -127,7 +141,7 @@ func (l *freshRouteSnapshotLanes) drain(key freshRouteSnapshotKey) {
 	}
 }
 
-func runFreshRouteBatch(b *freshRouteBatch) {
+func runFreshReadBatch[V any](b *freshReadBatch[V]) {
 	defer close(b.done)
 	defer func() {
 		if v := recover(); v != nil {
@@ -136,7 +150,7 @@ func runFreshRouteBatch(b *freshRouteBatch) {
 	}()
 	read, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	b.rows, b.err = b.load(read)
+	b.value, b.err = b.load(read)
 	b.load = nil
 }
 
