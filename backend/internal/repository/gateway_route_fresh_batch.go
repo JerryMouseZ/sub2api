@@ -9,6 +9,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/predicate"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -54,7 +55,7 @@ type optionalAIOpsRuntime struct {
 func (r *accountRepository) canShareFreshAuthority(ctx context.Context) bool {
 	_, observer := service.ObserverGroupIDs(ctx)
 	db, primary := r.sql.(*sql.DB)
-	return r.routeSnapshots != nil && primary && db != nil && dbent.TxFromContext(ctx) == nil && !observer
+	return r.routeSnapshots != nil && primary && db != nil && dbent.TxFromContext(ctx) == nil && !observer && !servertiming.Active(ctx)
 }
 
 func (r *accountRepository) readFreshRouteSnapshot(ctx context.Context, key freshRouteSnapshotKey, filter predicate.Account, policyID *int64) ([]*dbent.Account, error) {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -88,18 +89,23 @@ func TestFreshTurnManagedAffinityAlwaysUsesOwnFullSnapshot(t *testing.T) {
 func TestFreshPauseVetoAndCancelledWaiter(t *testing.T) {
 	r, m := turnReadFixture(t)
 	const pauseRE = "SELECT account_id FROM account_performance_monitors WHERE paused"
-	m.ExpectQuery(pauseRE).WillDelayFor(35 * time.Millisecond).WillReturnRows(sqlmock.NewRows([]string{"account_id"}))
 	m.ExpectQuery(pauseRE).WillReturnRows(sqlmock.NewRows([]string{"account_id"}).AddRow(7))
 	first := make(chan error, 1)
-	go func() {
-		p, e := r.PerformancePaused(t.Context(), []int64{7})
-		if e == nil && len(p) != 0 {
-			e = fmt.Errorf("unexpected early pause")
-		}
-		first <- e
-	}()
+	entered, release := make(chan struct{}), make(chan struct{})
 	l := &r.routeSnapshots.pauses
-	require.Eventually(t, func() bool { l.mu.Lock(); defer l.mu.Unlock(); q, ok := l.pending[7]; return ok && len(q) == 0 }, time.Second, time.Millisecond)
+	go func() {
+		_, err := l.read(t.Context(), 7, func(ctx context.Context) (bool, error) {
+			close(entered)
+			select {
+			case <-release:
+				return false, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		})
+		first <- err
+	}()
+	<-entered
 	var wg sync.WaitGroup
 	var mctx [2]context.Context
 	mctx[0] = t.Context()
@@ -118,6 +124,7 @@ func TestFreshPauseVetoAndCancelledWaiter(t *testing.T) {
 		return len(q) == 1 && q[0].waiters == 2
 	}, time.Second, time.Millisecond)
 	cancel()
+	close(release)
 	require.NoError(t, <-first)
 	wg.Wait()
 	require.NoError(t, errs[0])
@@ -129,6 +136,7 @@ func TestFreshPauseVetoAndCancelledWaiter(t *testing.T) {
 func TestFreshAuthorityNeverSharesObserverOrAlternatePrimary(t *testing.T) {
 	r, _ := turnReadFixture(t)
 	require.True(t, r.canShareFreshAuthority(t.Context()))
+	require.False(t, r.canShareFreshAuthority(servertiming.WithCollector(t.Context(), servertiming.New(time.Now()))))
 	require.False(t, r.canShareFreshAuthority(service.WithObserverScope(t.Context(), []int64{})))
 	require.False(t, r.canShareFreshAuthority(service.WithObserverScope(t.Context(), []int64{1})))
 	scoped := *r
