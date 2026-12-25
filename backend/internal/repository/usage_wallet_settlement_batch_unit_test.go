@@ -14,6 +14,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -141,6 +142,81 @@ func TestWalletReceiptCohortFiltersCanceledWithoutLosingReplies(t *testing.T) {
 		case <-call.done:
 		default:
 			t.Fatal("missing receipt reply")
+		}
+	}
+}
+
+func walletQuotaCalls(ctx context.Context) []*walletSettlementCall {
+	calls := make([]*walletSettlementCall, walletReceiptBatchLimit)
+	at := time.Date(2026, 1, 8, 12, 0, 0, 0, time.UTC)
+	for i := range calls {
+		price := 0.25
+		cmd := &service.UsageBillingCommand{
+			RequestID: fmt.Sprintf("receipt-%02d", i), UserID: 42, APIKeyID: 2,
+			AccountID: int64(4 - i%2), AccountType: service.AccountTypeServiceAccount,
+			BalanceCost: price, QuotedActualCost: &price, AccountQuotaCost: price,
+			APIKeyQuotaCost: price, APIKeyRateLimitCost: price,
+			PlatformQuotaPlatform: "openai", PlatformQuotaCost: price, PlatformUsageAt: at,
+		}
+		usage := &service.UsageLog{RequestID: cmd.RequestID, UserID: cmd.UserID,
+			APIKeyID: cmd.APIKeyID, AccountID: cmd.AccountID, ActualCost: price}
+		calls[i] = &walletSettlementCall{ctx: ctx, cmd: cmd, usage: usage}
+	}
+	return calls
+}
+
+func TestWalletBatchQuotaLockOrder(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	calls := walletQuotaCalls(t.Context())
+	claims := sqlmock.NewRows([]string{"id", "request_id", "api_key_id"})
+	logs := sqlmock.NewRows([]string{"request_id", "api_key_id", "id", "created_at"})
+	ids := make(pq.Int64Array, len(calls))
+	for i, c := range calls {
+		claims.AddRow(i+1, c.cmd.RequestID, c.cmd.APIKeyID)
+		ids[i] = int64(127 + i) // Stripe 127 followed by stripe 0.
+	}
+	for i := len(calls) - 1; i >= 0; i-- {
+		logs.AddRow(calls[i].cmd.RequestID, 2, i+1, time.Now())
+	}
+	mock.ExpectBegin()
+	mock.ExpectQuery("INSERT INTO usage_billing_dedup").WillReturnRows(claims)
+	mock.ExpectQuery("FROM usage_billing_dedup_archive").WillReturnRows(sqlmock.NewRows([]string{"request_id", "api_key_id", "request_fingerprint"}))
+	mock.ExpectQuery("INSERT INTO billing_balance_settlements.*FOR KEY SHARE").WillReturnRows(sqlmock.NewRows([]string{"ids"}).AddRow(ids))
+	mock.ExpectExec("INSERT INTO usage_billing_quotes").WillReturnResult(sqlmock.NewResult(0, int64(len(calls))))
+	mock.ExpectQuery("INSERT INTO usage_logs").WillReturnRows(logs)
+	mock.ExpectQuery(apiKeyQuotaIncrementSQL).WillReturnRows(sqlmock.NewRows([]string{"quota", "quota_used"}).AddRow(8, 16))
+	mock.ExpectExec(apiKeyRateLimitIncrementSQL).WithArgs(16.0, 2).WillReturnResult(sqlmock.NewResult(0, 1))
+	// All 64 receipts are unlimited. No per-receipt SQL may follow this lookup.
+	mock.ExpectQuery(batchPlatformLockSQL).WithArgs(42).WillReturnRows(sqlmock.NewRows([]string{"platform", "id"}))
+	for _, id := range []int64{3, 4} {
+		mock.ExpectQuery(accountQuotaIncrementSQL).WithArgs("8", id).
+			WillReturnRows(sqlmock.NewRows(accountQuotaStateColumns).AddRow(8, 100, 0, 0, 0, 0))
+	}
+	mock.ExpectExec("INSERT INTO billing_balance_pending.*ORDER BY user_id,id%128 ON CONFLICT").WithArgs(ids).
+		WillReturnResult(sqlmock.NewResult(0, int64(len(calls))))
+	mock.ExpectCommit()
+
+	require.NoError(t, (&usageBillingRepository{db: db}).commitWalletBatch(calls))
+	require.NoError(t, mock.ExpectationsWereMet())
+	for i, c := range calls {
+		require.NotNil(t, c.receipt)
+		require.Equal(t, int64(i+1), c.receipt.Event.Usage.ID)
+		result := c.receipt.Result
+		require.True(t, c.receipt.Settled && result.Applied && result.BalanceQueued && result.PlatformQuotaApplied)
+		require.Equal(t, i == 31, result.APIKeyQuotaExhausted)
+		require.NotNil(t, result.QuotaState)
+		require.Equal(t, float64(i/2+1)*0.25, result.QuotaState.TotalUsed)
+	}
+}
+
+func BenchmarkWalletBatchPrepareRows(b *testing.B) {
+	calls := walletQuotaCalls(b.Context())
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := prepareWalletRows(calls); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

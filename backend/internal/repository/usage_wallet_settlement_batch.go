@@ -321,14 +321,15 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 	if err != nil {
 		return service.AtBillingStage(service.BillingStageQueue, err)
 	}
-	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, out); err != nil {
-		return service.AtBillingStage(service.BillingStageEffects, err)
-	}
 	if err := input.insertQuotes(ctx, tx); err != nil {
 		return service.AtBillingStage(service.BillingStageQuote, err)
 	}
 	if err := input.insertUsage(ctx, tx); err != nil {
 		return service.AtBillingStage(service.BillingStageUsage, err)
+	}
+	// Keep mutable quota locks out of both bulk inserts.
+	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, out); err != nil {
+		return service.AtBillingStage(service.BillingStageEffects, err)
 	}
 	// Acquire pending stripes last, in a stable order. Non-contiguous IDs
 	// can collide on one stripe even in a small batch.

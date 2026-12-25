@@ -302,24 +302,28 @@ func applyBillingBatchQuotas(ctx context.Context, tx *sql.Tx, user int64, cmds [
 	if err := applyUsageBillingBatchAPIKeys(ctx, tx, cmds, applied, outcomes); err != nil {
 		return err
 	}
-	if err := applyUsageBillingBatchAccountQuotas(ctx, tx, cmds, applied, outcomes); err != nil {
-		return err
-	}
+	var quotaIDs map[string]int64
 	for i, c := range cmds {
-		if applied[i] && c.PlatformQuotaCost > 0 && c.PlatformQuotaPlatform != "" {
-			if _, err := tx.ExecContext(ctx, lockActivePlatformQuotasSQL, user); err != nil {
+		if !applied[i] || !(c.PlatformQuotaCost > 0) || c.PlatformQuotaPlatform == "" {
+			continue
+		}
+		if !validBillingPlatformUsage(c) {
+			return service.ErrUsageBillingRequestConflict
+		}
+		if quotaIDs == nil {
+			var err error
+			quotaIDs, err = lockBillingPlatformQuotas(ctx, tx, user)
+			if err != nil {
 				return err
 			}
-			break
 		}
-	}
-	for i, c := range cmds {
-		if applied[i] && c.PlatformQuotaCost > 0 && c.PlatformQuotaPlatform != "" {
-			if err := incrementUsageBillingPlatformQuota(ctx, tx, c); err != nil {
+		if id, ok := quotaIDs[c.PlatformQuotaPlatform]; ok {
+			// Re-read effective windows after each write, even for the same id.
+			if err := incrementLockedPlatformQuota(ctx, tx, c, id); err != nil {
 				return err
 			}
-			outcomes[i].Result.PlatformQuotaApplied = true
 		}
+		outcomes[i].Result.PlatformQuotaApplied = true
 	}
-	return nil
+	return applyUsageBillingBatchAccountQuotas(ctx, tx, cmds, applied, outcomes)
 }

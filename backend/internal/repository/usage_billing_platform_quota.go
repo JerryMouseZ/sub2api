@@ -11,14 +11,41 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
+const activeBillingPlatformQuota = `deleted_at IS NULL
+	AND (daily_limit_usd IS NOT NULL OR weekly_limit_usd IS NOT NULL OR monthly_limit_usd IS NOT NULL)`
+
+func validBillingPlatformUsage(cmd *service.UsageBillingCommand) bool {
+	return domain.IsConcretePlatform(cmd.PlatformQuotaPlatform) && !cmd.PlatformUsageAt.IsZero()
+}
+
+// Match the id order used by quota configuration writers. A non-nil empty
+// map records that the lookup completed and every platform is unlimited.
+func lockBillingPlatformQuotas(ctx context.Context, tx *sql.Tx, user int64) (map[string]int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT platform,id FROM user_platform_quotas
+		WHERE user_id=$1 AND `+activeBillingPlatformQuota+` ORDER BY id FOR UPDATE`, user)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make(map[string]int64)
+	for rows.Next() {
+		var platform string
+		var id int64
+		if err := rows.Scan(&platform, &id); err != nil {
+			return nil, err
+		}
+		ids[platform] = id
+	}
+	return ids, rows.Err()
+}
+
 func incrementUsageBillingPlatformQuota(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) error {
-	if !domain.IsConcretePlatform(cmd.PlatformQuotaPlatform) || cmd.PlatformUsageAt.IsZero() {
+	if !validBillingPlatformUsage(cmd) {
 		return service.ErrUsageBillingRequestConflict
 	}
 	var id int64
 	err := tx.QueryRowContext(ctx, `SELECT id FROM user_platform_quotas
-		WHERE user_id=$1 AND platform=$2 AND deleted_at IS NULL
-		AND (daily_limit_usd IS NOT NULL OR weekly_limit_usd IS NOT NULL OR monthly_limit_usd IS NOT NULL) FOR UPDATE`,
+		WHERE user_id=$1 AND platform=$2 AND `+activeBillingPlatformQuota+` FOR UPDATE`,
 		cmd.UserID, cmd.PlatformQuotaPlatform).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // absent quota is unlimited; never create limits implicitly
@@ -26,6 +53,10 @@ func incrementUsageBillingPlatformQuota(ctx context.Context, tx *sql.Tx, cmd *se
 	if err != nil {
 		return err
 	}
+	return incrementLockedPlatformQuota(ctx, tx, cmd, id)
+}
+
+func incrementLockedPlatformQuota(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, id int64) error {
 	at := cmd.PlatformUsageAt
 	starts, err := effectivePlatformQuotaWindows(ctx, tx, id, at)
 	if err != nil {
