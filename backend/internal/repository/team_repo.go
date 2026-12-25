@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -16,13 +17,17 @@ import (
 
 type teamRepository struct {
 	db *sql.DB
+
+	// A present key (even with an empty queue) means a statement is in flight.
+	leaseMu    sync.Mutex
+	leaseQueue map[int64][]*personalLeaseCall
 }
 
 var _ service.TeamWalletReplayReader = (*teamRepository)(nil)
 
 // NewTeamRepository creates the pure database/sql repository for teams core tables.
 func NewTeamRepository(db *sql.DB) service.TeamRepository {
-	return &teamRepository{db: db}
+	return &teamRepository{db: db, leaseQueue: make(map[int64][]*personalLeaseCall)}
 }
 
 func teamTrunc8(d decimal.Decimal) decimal.Decimal {

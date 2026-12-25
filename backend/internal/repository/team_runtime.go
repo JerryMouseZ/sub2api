@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"slices"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -274,9 +275,8 @@ func (r *teamRepository) ReserveRequest(ctx context.Context, lease string, amoun
 
 func (*teamRepository) PersonalLeaseChecksTeamsSetting() bool { return true }
 
-func (r *teamRepository) BeginPersonalTransferLease(ctx context.Context, user int64, id string, origin service.PersonalLeaseOrigin) (bool, error) {
-	// Hold the same user lock that serializes deposits until the insert commits.
-	result, err := r.db.ExecContext(ctx, `WITH eligible_user AS (
+// Hold the same user lock that serializes deposits until the insert commits.
+const personalLeaseInsert = `WITH eligible_user AS (
 		SELECT u.id FROM users u
 		WHERE u.id=$2 AND u.deleted_at IS NULL AND u.status='active'
 		  AND EXISTS (SELECT 1 FROM settings WHERE key='teams_enabled' AND value='true')
@@ -285,15 +285,180 @@ func (r *teamRepository) BeginPersonalTransferLease(ctx context.Context, user in
 	)
 	INSERT INTO personal_transfer_leases
 		(id,user_id,funding_state,origin_api_key_id,origin_client_request_id,origin_turn)
-	SELECT $1,id,'active',NULLIF($3::bigint,0),$4,NULLIF($5::integer,0) FROM eligible_user`,
-		id, user, origin.APIKeyID, origin.ClientRequestID, origin.Turn)
+	`
+
+const personalLeaseSingle = personalLeaseInsert + `SELECT $1,id,'active',NULLIF($3::bigint,0),$4,NULLIF($5::integer,0) FROM eligible_user`
+
+const personalLeaseBatch = personalLeaseInsert + `SELECT l.lease_id,u.id,'active',NULLIF(l.key_id,0),NULLIF(l.trace,'')::uuid,NULLIF(l.turn,0)
+	FROM eligible_user u
+	CROSS JOIN unnest($1::text[],$3::bigint[],$4::text[],$5::integer[]) AS l(lease_id,key_id,trace,turn)`
+
+const personalLeaseBatchLimit = 256
+
+type personalLeaseCall struct {
+	ctx      context.Context
+	id       string
+	origin   service.PersonalLeaseOrigin
+	done     chan struct{}
+	acquired bool
+	err      error
+}
+
+func (r *teamRepository) BeginPersonalTransferLease(ctx context.Context, user int64, id string, origin service.PersonalLeaseOrigin) (bool, error) {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		result, err := tx.ExecContext(ctx, personalLeaseSingle, id, user, origin.APIKeyID, origin.ClientRequestID, origin.Turn)
+		ok, err := personalLeaseInserted(result, err, 1)
+		return finishPersonalLease(ctx, tx, id, ok, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	// Only the repository's *sql.DB participates. The first caller allocates
+	// no waiter and runs the original statement immediately.
+	r.leaseMu.Lock()
+	queue, running := r.leaseQueue[user]
+	if running {
+		call := &personalLeaseCall{ctx: ctx, id: id, origin: origin, done: make(chan struct{})}
+		r.leaseQueue[user] = append(queue, call)
+		r.leaseMu.Unlock()
+		return r.waitPersonalLease(user, call)
+	}
+	if r.leaseQueue == nil {
+		r.leaseQueue = make(map[int64][]*personalLeaseCall)
+	}
+	r.leaseQueue[user] = nil
+	r.leaseMu.Unlock()
+
+	ok, err := r.insertPersonalLease(ctx, user, id, origin)
+	if batch := r.takePersonalLeases(user); len(batch) > 0 {
+		go r.drainPersonalLeases(user, batch)
+	}
+	return finishPersonalLease(ctx, r.db, id, ok, err)
+}
+
+func (r *teamRepository) insertPersonalLease(ctx context.Context, user int64, id string, origin service.PersonalLeaseOrigin) (bool, error) {
+	result, err := r.db.ExecContext(ctx, personalLeaseSingle, id, user, origin.APIKeyID, origin.ClientRequestID, origin.Turn)
+	return personalLeaseInserted(result, err, 1)
+}
+
+func personalLeaseInserted(result sql.Result, err error, count int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	return n == 1, err
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if n != int64(count) {
+		return false, errors.New("unexpected personal transfer lease insert count")
+	}
+	return true, nil
 }
+
+func (r *teamRepository) waitPersonalLease(user int64, call *personalLeaseCall) (bool, error) {
+	select {
+	case <-call.done:
+	case <-call.ctx.Done():
+		r.leaseMu.Lock()
+		queue := r.leaseQueue[user]
+		if i := slices.Index(queue, call); i >= 0 {
+			r.leaseQueue[user] = slices.Delete(queue, i, i+1)
+			r.leaseMu.Unlock()
+			return false, call.ctx.Err()
+		}
+		r.leaseMu.Unlock()
+		// Already sealed. Wait for a definitive result before deleting a lease.
+		<-call.done
+	}
+	return finishPersonalLease(call.ctx, r.db, call.id, call.acquired, call.err)
+}
+
+// Detach before starting SQL. Later arrivals can only join a future statement.
+func (r *teamRepository) takePersonalLeases(user int64) []*personalLeaseCall {
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+	queue := r.leaseQueue[user]
+	if len(queue) == 0 {
+		delete(r.leaseQueue, user)
+		return nil
+	}
+	n := min(len(queue), personalLeaseBatchLimit)
+	r.leaseQueue[user] = queue[n:]
+	return queue[:n:n]
+}
+
+func (r *teamRepository) drainPersonalLeases(user int64, batch []*personalLeaseCall) {
+	for len(batch) > 0 {
+		batch = slices.DeleteFunc(batch, func(c *personalLeaseCall) bool {
+			if c.ctx.Err() == nil {
+				return false
+			}
+			close(c.done)
+			return true
+		})
+		if len(batch) == 0 {
+			batch = r.takePersonalLeases(user)
+			continue
+		}
+		// No individual request may cancel another caller's insert.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ok, err := r.insertPersonalLeaseBatch(ctx, user, batch)
+		cancel()
+		next := r.takePersonalLeases(user)
+		for _, c := range batch {
+			c.acquired, c.err = ok, err
+			close(c.done)
+		}
+		clear(batch)
+		batch = next
+	}
+}
+
+func (r *teamRepository) insertPersonalLeaseBatch(ctx context.Context, user int64, batch []*personalLeaseCall) (bool, error) {
+	if len(batch) == 1 {
+		return r.insertPersonalLease(ctx, user, batch[0].id, batch[0].origin)
+	}
+	ids, traces := make([]string, len(batch)), make([]string, len(batch))
+	keys, turns := make([]int64, len(batch)), make([]int64, len(batch))
+	for i, c := range batch {
+		ids[i], keys[i], turns[i] = c.id, c.origin.APIKeyID, int64(c.origin.Turn)
+		if trace := c.origin.ClientRequestID; trace != nil {
+			traces[i] = trace.String()
+		}
+	}
+	result, err := r.db.ExecContext(ctx, personalLeaseBatch, pq.Array(ids), user, pq.Array(keys), pq.Array(traces), pq.Array(turns))
+	return personalLeaseInserted(result, err, len(batch))
+}
+
+const personalLeaseDelete = "DELETE FROM personal_transfer_leases WHERE id=$1"
+
+func finishPersonalLease(ctx context.Context, exec teamActivityExecutor, id string, acquired bool, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	canceled := ctx.Err()
+	if canceled == nil {
+		return acquired, nil
+	}
+	if !acquired {
+		return false, canceled
+	}
+	// No TeamRequest will be handed to the service. Use its bounded,
+	// idempotent release policy here for a confirmed insert.
+	for _, delay := range []time.Duration{0, 50 * time.Millisecond, 200 * time.Millisecond} {
+		time.Sleep(delay)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 1500*time.Millisecond)
+		_, err = exec.ExecContext(cleanup, personalLeaseDelete, id)
+		cancel()
+		if err == nil {
+			return false, canceled
+		}
+	}
+	return false, errors.Join(canceled, err)
+}
+
 func (r *teamRepository) EndPersonalTransferLease(ctx context.Context, id string) error {
-	_, err := r.db.ExecContext(ctx, "DELETE FROM personal_transfer_leases WHERE id=$1", id)
+	_, err := r.db.ExecContext(ctx, personalLeaseDelete, id)
 	return err
 }
