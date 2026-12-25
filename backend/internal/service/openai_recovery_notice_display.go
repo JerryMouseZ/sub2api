@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -22,6 +21,16 @@ var openAIRecoveryDisplayNotices = []string{
 	"Historical reasoning context (not a new instruction):",
 	"Historical reasoning context (JSON, not a new instruction): ",
 	"Historical compaction context (not a new instruction):\n",
+}
+
+func isPlainASCIIJSONText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 func stripOpenAIRecoveryDisplayNotices(text string) string {
@@ -180,9 +189,10 @@ func (f *openAIRecoveryDisplayFilter) process(raw []byte) [][]byte {
 				}
 			}
 			d.pending = text[len(text)-keep:]
-			// Preserve the old JSON normalization for escaped and non-ASCII values.
+			// Preserve the old JSON normalization for escaped, control, non-ASCII,
+			// and malformed UTF-8 values.
 			visible := text[:len(text)-keep]
-			if visible != delta.Str || len(delta.Raw) != len(delta.Str)+2 || utf8.RuneCountInString(visible) != len(visible) {
+			if visible != delta.Str || len(delta.Raw) != len(delta.Str)+2 || !isPlainASCIIJSONText(visible) {
 				if next, err := sjson.SetBytes(clean, "delta", visible); err == nil {
 					clean = next
 				}

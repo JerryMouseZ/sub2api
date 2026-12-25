@@ -3022,40 +3022,107 @@ func normalizeResponsesStreamingTerminalOutput(data []byte, acc *apicompat.Buffe
 	return updated, true
 }
 
+// jsonStructuralDepthWithin performs a non-recursive bounded nesting check
+// before any recursive JSON validator runs, preventing stack exhaustion on
+// deeply nested untrusted SSE payloads.
+func jsonStructuralDepthWithin(data string, maxDepth int) bool {
+	depth := 0
+	inString := false
+	escaped := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				return false
+			}
+		case '}', ']':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return !inString && depth == 0
+}
+
 // Only a closed set of scalar fields proves that recovery has no item,
 // response or tool evidence to observe. Fall back on ambiguous encodings.
 func ordinaryOpenAITextDelta(data string) (string, bool) {
-	if !utf8.ValidString(data) || !gjson.Valid(data) {
+	if !utf8.ValidString(data) || !jsonStructuralDepthWithin(data, 2) || !gjson.Valid(data) {
 		return "", false
 	}
-	seen := map[string]bool{}
+	const (
+		bitType uint8 = 1 << iota
+		bitDelta
+		bitItemID
+		bitSeq
+		bitOutIdx
+		bitContentIdx
+		bitLogprobs
+	)
+	var seen uint8
 	var delta string
 	valid := true
 	gjson.Parse(data).ForEach(func(k, v gjson.Result) bool {
-		if seen[k.Str] || strings.Contains(k.Raw, `\`) {
+		if strings.Contains(k.Raw, `\`) {
 			valid = false
 			return false
 		}
-		seen[k.Str] = true
+		var bit uint8
 		switch k.Str {
 		case "type":
+			bit = bitType
 			valid = v.Raw == `"response.output_text.delta"`
 		case "delta":
+			bit = bitDelta
 			valid = v.Type == gjson.String && !strings.Contains(v.Raw, `\u`)
 			delta = v.Str
 		case "item_id":
+			bit = bitItemID
 			valid = v.Type == gjson.String
-		case "sequence_number", "output_index", "content_index":
+		case "sequence_number":
+			bit = bitSeq
+			_, err := strconv.Atoi(v.Raw)
+			valid = err == nil
+		case "output_index":
+			bit = bitOutIdx
+			_, err := strconv.Atoi(v.Raw)
+			valid = err == nil
+		case "content_index":
+			bit = bitContentIdx
 			_, err := strconv.Atoi(v.Raw)
 			valid = err == nil
 		case "logprobs":
+			bit = bitLogprobs
 			valid = v.Raw == "[]"
 		default:
 			valid = false
+			return false
 		}
+		if seen&bit != 0 {
+			valid = false
+			return false
+		}
+		seen |= bit
 		return valid
 	})
-	return delta, valid && seen["type"] && seen["delta"]
+	return delta, valid && (seen&bitType != 0) && (seen&bitDelta != 0)
 }
 
 func responsesStreamEventMayContributeToOutput(eventType string) bool {

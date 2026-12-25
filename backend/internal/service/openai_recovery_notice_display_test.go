@@ -308,4 +308,19 @@ func TestOpenAIRecoveryDisplayOrdinaryDelta(t *testing.T) {
 		_, ok := ordinaryOpenAITextDelta("{" + fields + "," + extra + "}")
 		require.False(t, ok, extra)
 	}
+	// Excessive nesting must be rejected before any recursive JSON validator runs.
+	deep := strings.Repeat("[", 50000) + strings.Repeat("]", 50000)
+	_, ok = ordinaryOpenAITextDelta(deep)
+	require.False(t, ok)
+	_, ok = ordinaryOpenAITextDelta(`{"type":"response.output_text.delta","delta":"ok","logprobs":` + deep + `}`)
+	require.False(t, ok)
+}
+
+func TestOpenAIRecoveryDisplayMalformedUTF8DeltaNormalized(t *testing.T) {
+	var filter openAIRecoveryDisplayFilter
+	raw := []byte("{\"type\":\"response.output_text.delta\",\"delta\":\"bad\xffbyte\"}")
+	frames := filter.process(raw)
+	require.Len(t, frames, 1)
+	require.NotEqual(t, string(raw), string(frames[0]))
+	require.Contains(t, string(frames[0]), "bad\ufffdbyte")
 }
