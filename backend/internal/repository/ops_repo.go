@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ type opsRepository struct {
 	db *sql.DB
 }
 
-const insertOpsErrorLogSQL = `
+const insertOpsErrorLogPrefix = `
 INSERT INTO ops_error_logs (
   request_id,
   client_request_id,
@@ -58,9 +59,40 @@ INSERT INTO ops_error_logs (
   api_key_prefix,
   duration_ms,
   report_metadata
-) VALUES (
-  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40
-)`
+) VALUES `
+
+const (
+	opsErrorLogColumns   = 40
+	opsErrorLogChunkRows = 32 // also bounds argument memory for non-queue callers
+)
+
+// Reuse prefixes of one bounded, parameter-only SQL template. The ingestion
+// worker already groups rows; don't turn those batches back into one database
+// round trip per row. All data remains bound normally (including JSONB/inet).
+var insertOpsErrorLogSQLByRows = func() [opsErrorLogChunkRows + 1]string {
+	var stmts [opsErrorLogChunkRows + 1]string
+	var b strings.Builder
+	b.Grow(len(insertOpsErrorLogPrefix) + opsErrorLogChunkRows*opsErrorLogColumns*8)
+	b.WriteString(insertOpsErrorLogPrefix)
+	for n := 1; n <= opsErrorLogChunkRows; n++ {
+		if n > 1 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('(')
+		for c := 1; c <= opsErrorLogColumns; c++ {
+			if c > 1 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa((n-1)*opsErrorLogColumns + c))
+		}
+		b.WriteByte(')')
+		stmts[n] = b.String()
+	}
+	return stmts
+}()
+
+var insertOpsErrorLogSQL = insertOpsErrorLogSQLByRows[1]
 
 func NewOpsRepository(db *sql.DB) service.OpsRepository {
 	return &opsRepository{db: db}
@@ -90,47 +122,63 @@ func (r *opsRepository) BatchInsertErrorLogs(ctx context.Context, inputs []*serv
 	if r == nil || r.db == nil {
 		return 0, fmt.Errorf("nil ops repository")
 	}
-	if len(inputs) == 0 {
+	var rows int
+	for _, input := range inputs {
+		if input != nil {
+			rows++
+		}
+	}
+	if rows == 0 {
 		return 0, nil
 	}
 
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() {
+	// A single INSERT is already atomic. For larger callers retain the old
+	// all-or-nothing batch contract across chunks. Never retry an ambiguous
+	// execution/commit: error logs do not carry a universal idempotency key.
+	var exec interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	} = r.db
+	var tx *sql.Tx
+	if rows > opsErrorLogChunkRows {
+		var err error
+		tx, err = r.db.BeginTx(ctx, nil)
 		if err != nil {
-			_ = tx.Rollback()
+			return 0, err
 		}
-	}()
-
-	stmt, err := tx.PrepareContext(ctx, insertOpsErrorLogSQL)
-	if err != nil {
-		return 0, err
+		defer tx.Rollback()
+		exec = tx
 	}
-	defer func() {
-		_ = stmt.Close()
-	}()
-
-	var inserted int64
+	args := make([]any, 0, min(rows, opsErrorLogChunkRows)*opsErrorLogColumns)
+	var n, accumulated int
 	for _, input := range inputs {
 		if input == nil {
 			continue
 		}
-		if _, err = stmt.ExecContext(ctx, opsInsertErrorLogArgs(input)...); err != nil {
-			return inserted, err
+		args = appendOpsInsertErrorLogArgs(args, input)
+		n++
+		accumulated++
+		if n == opsErrorLogChunkRows || accumulated == rows {
+			if _, err := exec.ExecContext(ctx, insertOpsErrorLogSQLByRows[n], args...); err != nil {
+				return 0, err
+			}
+			args = args[:0]
+			n = 0
 		}
-		inserted++
 	}
-
-	if err = tx.Commit(); err != nil {
-		return inserted, err
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
 	}
-	return inserted, nil
+	return int64(rows), nil
 }
 
 func opsInsertErrorLogArgs(input *service.OpsInsertErrorLogInput) []any {
-	return []any{
+	return appendOpsInsertErrorLogArgs(make([]any, 0, opsErrorLogColumns), input)
+}
+
+func appendOpsInsertErrorLogArgs(dst []any, input *service.OpsInsertErrorLogInput) []any {
+	return append(dst,
 		opsNullString(input.RequestID),
 		opsNullString(input.ClientRequestID),
 		opsNullInt64(input.UserID),
@@ -171,7 +219,7 @@ func opsInsertErrorLogArgs(input *service.OpsInsertErrorLogInput) []any {
 		opsNullString(input.APIKeyPrefix),
 		opsNullableDurationMs(input.DurationMs),
 		opsReportMetadataJSON(input),
-	}
+	)
 }
 
 func opsReportMetadataJSON(input *service.OpsInsertErrorLogInput) any {
