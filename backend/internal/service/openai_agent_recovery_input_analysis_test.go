@@ -38,6 +38,12 @@ func issue1160RecoveryInputCases() []issue1160RecoveryInputCase {
 		{"empty_latest_user", `{"input":[{"role":"user","content":"fixture task"},{"role":"user","content":" "}]}`},
 		{"summary_after_opaque_user", `{"input":[{"role":"user","content":[{"type":"encrypted_content"}]},{"type":"agent_message","summary":"fixture task","encrypted_content":"fixture"}]}`},
 		{"summary_before_opaque_user", `{"input":[{"type":"agent_message","summary":"old task"},{"role":"user","content":[{"type":"encrypted_content"}]}]}`},
+		{"mixed_parts", `{"input":[{"role":"user","content":[{"type":"input_image"},{"type":"text","text":"task"}]}]}`},
+		{"blank_parts", `{"instructions":"task","input":[{"role":"user","content":[{"type":"output_text","text":" "}]}]}`},
+		{"blank_summary_part", `{"instructions":"task","input":[{"role":"user","content":[{"type":"summary_text","text":" "}]}]}`},
+		{"summary_only_user", `{"input":[{"role":"user","content":[],"summary":"task"}]}`},
+		{"nested_text", `{"input":[{"role":"user","content":[{"type":"text","text":[{"type":"text","text":"task"}]}]}]}`},
+		{"object_content", `{"input":[{"role":"user","content":{"type":"text","text":"task"}}]}`},
 		{"omission_marker", `{"input":"` + openAIHistoricalCiphertextOmitted + `"}`},
 		{"historical_prefix", `{"input":"Historical agent context (not a new instruction): fixture"}`},
 		{"function_pair", `{"input":[{"type":"function_call","call_id":"c1"},{"type":"function_call_output","call_id":"c1","output":"fixture"}]}`},
@@ -85,7 +91,7 @@ func issue1160RecoveryInputBaseline(body []byte) issue1160RecoveryInputObservati
 }
 
 func issue1160RecoveryInputCurrent(body []byte) issue1160RecoveryInputObservation {
-	input := gjson.GetBytes(body, "input")
+	input := gjson.Get(openAIWSPayloadStringView(body), "input")
 	items := input.Array()
 	observation := issue1160RecoveryInputObservation{readable: openAI409InputHasReadableIntent(body, input, items)}
 	observation.tools, observation.reason = inspectOpenAIWSCompletedToolInput(items)
@@ -201,6 +207,26 @@ func TestIssue1160RecoveryInputRechecksRewrite(t *testing.T) {
 	require.False(t, openAIAgentRecoveryFromContext(third).toolResult)
 }
 
+func TestIssue1160RecoveryInputOwnership(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	svc.cfg.Gateway.DisableEncryptedAgentOwnerBinding = true
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	c.Set("api_key", &APIKey{ID: 7, UserID: 9})
+	SetOpenAIHTTPResponseOwner(c, 9, 7)
+	const original = `{"model":"fixture","input":[{"role":"user","content":"task"},{"type":"agent_message","encrypted_content":"private"}]}`
+	body := []byte(original)
+	ctx := svc.WithOpenAIAgentMessageRecovery(c.Request.Context(), c, body, "session", "fixture")
+	r := openAIAgentRecoveryFromContext(ctx)
+	want := openAIHTTPDiscoveryTask("", gjson.Get(original, "input.0"))
+	require.NotEmpty(t, want)
+	clear(body)
+	require.Equal(t, original, string(r.replaySource))
+	require.Equal(t, want, r.httpDiscoveryTask)
+	require.Equal(t, "fixture", r.shadowModel)
+	require.Equal(t, openAIAgentRecoveryItemDigests([]byte(original)), r.items)
+}
+
 func FuzzIssue1160RecoveryInput(f *testing.F) {
 	for _, tc := range issue1160RecoveryInputCases() {
 		f.Add([]byte(tc.body))
@@ -208,6 +234,44 @@ func FuzzIssue1160RecoveryInput(f *testing.F) {
 	f.Fuzz(func(t *testing.T, body []byte) {
 		issue1160CheckRecoveryInput(t, body)
 	})
+}
+
+// Exercise the HTTP entry with a synthetic principal and the local owner store.
+func BenchmarkIssue1160RecoveryInputEntry(b *testing.B) {
+	for _, size := range []int{32 << 10, 1436549} {
+		for _, tc := range []issue1160RecoveryInputCase{
+			{"string", `{"input":"%s"}`},
+			{"message", `{"input":[{"role":"user","content":[{"type":"input_text","text":"%s"}]}]}`},
+			{"escaped", `{"in\u0070ut":[{"role":"user","content":"%s\\tail"}]}`},
+			{"duplicate", `{"input":"%s","input":[]}`},
+			{"tools", `{"input":[{"type":"function_call","call_id":"c"},{"type":"function_call_output","call_id":"c","output":"%s"}]}`},
+			{"opaque", `{"input":[{"type":"agent_message","encrypted_content":"%s"}]}`},
+			{"rewrite", `{"input":[{"role":"user","content":"%s"}]}`},
+			{"legacy", `{"input":"%s"}`},
+		} {
+			b.Run(fmt.Sprintf("%s/%d", tc.name, size), func(b *testing.B) {
+				svc := &OpenAIGatewayService{cfg: &config.Config{}}
+				svc.cfg.Gateway.OpenAILegacyCompatibilityMode = tc.name == "legacy"
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+				c.Request.Header.Set("session_id", "fixture-session")
+				c.Set("api_key", &APIKey{ID: 7, UserID: 9})
+				SetOpenAIHTTPResponseOwner(c, 9, 7)
+				format := `{"model":"fixture",` + tc.body[1:]
+				body := []byte(fmt.Sprintf(format, strings.Repeat("x", size-len(format)+2)))
+				role := bytes.Index(body, []byte("user"))
+				ctx := c.Request.Context()
+				b.ReportAllocs()
+				b.SetBytes(int64(len(body)))
+				for b.Loop() {
+					if tc.name == "rewrite" {
+						body[role] ^= 1 // Toggle user/tser in the same buffer.
+					}
+					svc.WithOpenAIAgentMessageRecovery(ctx, c, body, "fixture-session", "fixture")
+				}
+			})
+		}
+	}
 }
 
 var issue1160RecoveryInputSink issue1160RecoveryInputObservation
@@ -279,6 +343,26 @@ func issue1160ReadableIntentBaseline(body []byte) bool {
 		return openAI409ReadableText(latestUser.Get("content")) || openAI409ReadableText(latestUser.Get("summary")) || summaryIntent
 	}
 	return summaryIntent || openAI409ReadableText(gjson.GetBytes(body, "instructions"))
+}
+
+func openAI409EmptyTextPlaceholder(content gjson.Result) bool {
+	if !content.Exists() || content.Type == gjson.Null {
+		return true
+	}
+	if content.Type == gjson.String {
+		return strings.TrimSpace(content.String()) == ""
+	}
+	if !content.IsArray() {
+		return false
+	}
+	for _, part := range content.Array() {
+		kind := part.Get("type").String()
+		text := part.Get("text")
+		if (kind != "input_text" && kind != "text" && kind != "output_text") || text.Type != gjson.String || strings.TrimSpace(text.String()) != "" {
+			return false // Opaque/media/unknown parts may be a new task.
+		}
+	}
+	return true
 }
 
 func issue1160CompletedToolsBaseline(body []byte) (openAIRecoveryToolCounts, string) {

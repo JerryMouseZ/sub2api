@@ -135,7 +135,7 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	}
 	// This view is local to the unchanged body in this call. Do not retain it
 	// in the recovery snapshot or reuse it after normalization/rebuilding.
-	input := gjson.GetBytes(body, "input")
+	input := gjson.Get(openAIWSPayloadStringView(body), "input")
 	items := input.Array()
 	request.shadowReadableIntent = openAI409InputHasReadableIntent(body, input, items)
 	request.shadowObservation, _ = ctx.Value(openAIReadableShadowContextKey{}).(*openAIReadableShadowObservation)
@@ -154,13 +154,16 @@ func (s *OpenAIGatewayService) WithOpenAIAgentMessageRecovery(ctx context.Contex
 	if s == nil || keyID <= 0 || sessionHash == "" || model == "" {
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
-	if (bytes.Contains(body, []byte("agent_message")) || bytes.Contains(body, []byte(`\u`))) &&
+	hasAgentMarker := bytes.Contains(body, []byte("agent_message")) || bytes.Contains(body, []byte(`\u`))
+	if hasAgentMarker &&
 		(!utf8.Valid(body) || !openAIEncryptedJSONUnambiguous(body)) {
 		request.conflict = true
 		request.diagnostics.subreason = "input_invalid"
 		return context.WithValue(ctx, openAIAgentRecoveryContextKey{}, request)
 	}
-	request.items = openAIAgentRecoveryItemDigests(body)
+	if hasAgentMarker {
+		request.items = openAIAgentRecoveryDigestsFromInput(input)
+	}
 	request.diagnostics.tools, _ = inspectOpenAIWSCompletedToolInput(items)
 	request.diagnostics.shadow, _ = ctx.Value(openAIRecoveryShadowStateKey{}).(openAIRecoveryShadowState)
 	request.diagnostics.owners = openAIRecoveryOwnerCounts{observed: true, total: len(request.items), unexamined: len(request.items)}
@@ -296,6 +299,10 @@ func openAIAgentRecoveryDigests(body []byte, path string) [][32]byte {
 	if !bytes.Contains(body, []byte("agent_message")) && !bytes.Contains(body, []byte(`\u`)) {
 		return nil
 	}
+	return openAIAgentRecoveryDigestsFromInput(gjson.GetBytes(body, path))
+}
+
+func openAIAgentRecoveryDigestsFromInput(input gjson.Result) [][32]byte {
 	var items [][32]byte
 	visit := func(item gjson.Result) {
 		if item.Get("type").String() != "agent_message" {
@@ -322,7 +329,6 @@ func openAIAgentRecoveryDigests(body []byte, path string) [][32]byte {
 			}
 		}
 	}
-	input := gjson.GetBytes(body, path)
 	if input.IsArray() {
 		input.ForEach(func(_, item gjson.Result) bool { visit(item); return true })
 	} else if input.IsObject() {
