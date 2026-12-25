@@ -169,13 +169,24 @@ func (s *OpsSystemLogSink) shouldIndex(event *logger.LogEvent) bool {
 		return true
 	}
 
-	component := strings.ToLower(strings.TrimSpace(event.Component))
+	component := event.Component
 	// zap 的 LoggerName 往往为空或不等于业务组件名；业务组件名通常以字段 component 透传。
 	if event.Fields != nil {
-		if fc := strings.ToLower(strings.TrimSpace(asString(event.Fields["component"]))); fc != "" {
+		if fc := asString(event.Fields["component"]); fc != "" {
 			component = fc
 		}
 	}
+	return s.MayIndexInfoComponent(component)
+}
+
+// MayIndexInfoComponent is the same low-severity component policy used after
+// decoding. A true result is only a hint: the full event (including the
+// explicit skip flag) is still checked before it reaches the queue.
+func (s *OpsSystemLogSink) MayIndexInfoComponent(component string) bool {
+	if s == nil {
+		return false
+	}
+	component = strings.ToLower(strings.TrimSpace(component))
 	if strings.Contains(component, "http.access") {
 		return s.persistAccessLogs.Load()
 	}

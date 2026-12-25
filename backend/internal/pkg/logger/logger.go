@@ -376,7 +376,8 @@ func (s *sinkCore) Enabled(level zapcore.Level) bool {
 }
 
 func (s *sinkCore) With(fields []zapcore.Field) zapcore.Core {
-	nextFields := append([]zapcore.Field{}, s.fields...)
+	nextFields := make([]zapcore.Field, len(s.fields), len(s.fields)+len(fields))
+	copy(nextFields, s.fields)
 	nextFields = append(nextFields, fields...)
 	return &sinkCore{
 		core:   s.core.With(fields),
@@ -402,6 +403,18 @@ func (s *sinkCore) Write(entry zapcore.Entry, fields []zapcore.Field) error {
 		return nil
 	}
 
+	// This affects only optional sink forwarding. The inner cores already
+	// received this entry through Check, including stdout/file audit logs.
+	// Unknown/nested fields must still be encoded: e.g. zap.Inline can
+	// supply or replace the effective top-level component.
+	if entry.Level < zapcore.WarnLevel {
+		if filter, ok := sink.(interface{ MayIndexInfoComponent(string) bool }); ok {
+			if c, known := plainSinkComponent(entry.LoggerName, s.fields, fields); known && !filter.MayIndexInfoComponent(c) {
+				return nil
+			}
+		}
+	}
+
 	enc := zapcore.NewMapObjectEncoder()
 	for _, f := range s.fields {
 		f.AddTo(enc)
@@ -420,6 +433,38 @@ func (s *sinkCore) Write(entry zapcore.Entry, fields []zapcore.Field) error {
 	}
 	sink.WriteLogEvent(event)
 	return nil
+}
+
+// Only reason about plain scalar fields. For components the map encoder
+// overwrites bound values with call-time values; blank strings fall back
+// to the logger name, not an earlier duplicate. No marshaler is invoked here.
+func plainSinkComponent(name string, bound, call []zapcore.Field) (string, bool) {
+	component := name
+	for _, fields := range [2][]zapcore.Field{bound, call} {
+		for i := range fields {
+			f := &fields[i]
+			switch f.Type {
+			case zapcore.SkipType:
+				continue
+			case zapcore.StringType, zapcore.BoolType, zapcore.DurationType, zapcore.Float64Type, zapcore.Float32Type,
+				zapcore.Int64Type, zapcore.Int32Type, zapcore.Int16Type, zapcore.Int8Type,
+				zapcore.Uint64Type, zapcore.Uint32Type, zapcore.Uint16Type, zapcore.Uint8Type, zapcore.UintptrType,
+				zapcore.TimeType, zapcore.TimeFullType:
+			default:
+				return "", false
+			}
+			if f.Key == "component" {
+				if f.Type != zapcore.StringType {
+					return "", false
+				}
+				component = strings.TrimSpace(f.String)
+				if component == "" {
+					component = name
+				}
+			}
+		}
+	}
+	return component, true
 }
 
 func (s *sinkCore) Sync() error {
