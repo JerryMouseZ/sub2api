@@ -26,12 +26,6 @@ func incrementUsageBillingPlatformQuota(ctx context.Context, tx *sql.Tx, cmd *se
 	if err != nil {
 		return err
 	}
-	return incrementLockedUsageBillingPlatformQuota(ctx, tx, id, cmd)
-}
-
-// The caller has verified the command and holds the configured baseline row
-// lock. Do not use a previously cached quota or move this outside the tx.
-func incrementLockedUsageBillingPlatformQuota(ctx context.Context, tx *sql.Tx, id int64, cmd *service.UsageBillingCommand) error {
 	at := cmd.PlatformUsageAt
 	starts, err := effectivePlatformQuotaWindows(ctx, tx, id, at)
 	if err != nil {

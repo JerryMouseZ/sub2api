@@ -122,3 +122,71 @@ func TestWalletReceiptQuotaReplacementAndLowBalance(t *testing.T) {
 	FROM users WHERE id=$1`, user).Scan(&ok))
 	require.True(t, ok)
 }
+
+// A previously absent platform is not protected by the pre-existing quota
+// row locks. Keep the original per-command READ COMMITTED semantics: setup of
+// default limits between two requests in the same cohort must be visible to
+// the later read, and must not retroactively charge the earlier one.
+func TestWalletReceiptFirstPlatformInsertUsesFreshReads(t *testing.T) {
+	r, base, usage, client := durableBillingFixture(t)
+	r.EnableBalanceMerge(service.BalanceMergeScope{All: true})
+	ctx := t.Context()
+	const cost = 0.25
+	now := time.Now().UTC()
+	var calls []*walletSettlementCall
+	for i, platform := range []string{"openai", "anthropic", "openai"} {
+		cmd, u := base, usage
+		cmd.RequestID = fmt.Sprintf("quota-insert-%d", i)
+		u.RequestID = cmd.RequestID
+		cmd.RequestFingerprint = ""
+		cmd.PlatformQuotaCost, cmd.PlatformQuotaPlatform, cmd.PlatformUsageAt = cost, platform, now
+		cmd.QuotedActualCost = &cmd.BalanceCost
+		cmd.Normalize()
+		calls = append(calls, &walletSettlementCall{ctx: ctx, cmd: &cmd, usage: &u})
+	}
+	quota := NewUserPlatformQuotaRepository(client)
+	limit := 20.0
+	require.NoError(t, quota.BulkInsertInitial(ctx, []UserPlatformQuotaRecord{
+		{UserID: base.UserID, Platform: "anthropic", DailyLimitUSD: &limit},
+	}))
+	// A locked advisory fixture forces the existing-platform write to pause
+	// *after* the first absent-platform lookup and *before* the last lookup.
+	const gate = 9418371
+	hold, err := r.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer hold.Rollback()
+	var pid int
+	require.NoError(t, hold.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+	_, err = hold.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", gate)
+	require.NoError(t, err)
+	_, err = r.db.ExecContext(ctx, `CREATE FUNCTION block_platform_total_for_test() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_advisory_xact_lock(9418371); RETURN NEW; END $$;
+		CREATE TRIGGER block_platform_total BEFORE INSERT ON usage_platform_quota_totals
+		FOR EACH ROW EXECUTE FUNCTION block_platform_total_for_test()`)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- r.commitWalletBatch(calls) }()
+	require.Eventually(t, func() bool {
+		var blocked bool
+		return r.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))", pid).Scan(&blocked) == nil && blocked
+	}, 2*time.Second, time.Millisecond)
+	// Use the real setup path, which creates missing rows without conflicting
+	// with existing baseline rows. The cohort's FOR KEY SHARE on users is
+	// compatible with the new FK reference.
+	require.NoError(t, quota.BulkInsertInitial(ctx, []UserPlatformQuotaRecord{
+		{UserID: base.UserID, Platform: "openai", DailyLimitUSD: &limit},
+	}))
+	require.NoError(t, hold.Commit())
+	require.NoError(t, <-done)
+	for _, c := range calls {
+		require.NoError(t, c.err)
+		require.True(t, c.receipt.Result.PlatformQuotaApplied && c.receipt.Result.BalanceQueued)
+	}
+	var count int
+	var amount float64
+	require.NoError(t, r.db.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(p.daily_usage_usd),0)
+		FROM usage_platform_quota_totals p JOIN user_platform_quotas q ON q.id=p.quota_id
+		WHERE q.user_id=$1 AND q.platform='openai'`, base.UserID).Scan(&count, &amount))
+	require.Equal(t, 1, count)
+	require.Equal(t, cost, amount)
+}

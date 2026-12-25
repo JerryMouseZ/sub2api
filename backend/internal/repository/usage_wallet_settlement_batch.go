@@ -260,7 +260,7 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 	if err != nil {
 		return service.AtBillingStage(service.BillingStageQueue, err)
 	}
-	if err := applyWalletReceiptQuotas(ctx, tx, user, cmds, applied, out); err != nil {
+	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, out); err != nil {
 		return service.AtBillingStage(service.BillingStageEffects, err)
 	}
 	if err := input.insertQuotes(ctx, tx); err != nil {
