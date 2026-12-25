@@ -64,7 +64,7 @@ func (r *accountRepository) ListGatewayRequestCandidates(ctx context.Context, gr
 	if tx, ok := r.sql.(*dbent.Tx); ok && dbent.TxFromContext(ctx) == nil {
 		ctx = dbent.NewTxContext(ctx, tx)
 	}
-	entities, err := r.readRouteEntities(ctx, gatewayCandidateProjection(groupID, target), nil)
+	entities, err := r.readFreshRouteSnapshot(ctx, freshRouteSnapshotKey{kind: "gateway-candidates", id: groupID, target: target}, gatewayCandidateProjection(groupID, target), nil)
 	if err != nil {
 		return nil, nil, err
 	}

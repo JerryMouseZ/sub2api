@@ -31,7 +31,7 @@ func (r *accountRepository) SchedulingAccount(ctx context.Context, accountID int
 // rows. A non-nil zero policy ID includes all bound groups for each account.
 func (r *accountRepository) SchedulingAccountWithParent(ctx context.Context, accountID int64) (*service.Account, *service.Account, error) {
 	var zeroGroupID int64
-	entities, err := r.readRouteEntities(ctx, func(s *entsql.Selector) {
+	entities, err := r.readFreshRouteSnapshot(ctx, freshRouteSnapshotKey{kind: "schedule-parent", id: accountID}, func(s *entsql.Selector) {
 		dialect := entsql.Dialect(s.Dialect())
 		target := dialect.Table(dbaccount.Table).As("target")
 		ids := dialect.SelectExpr(entsql.Raw("unnest(ARRAY[target.id, target.parent_account_id])")).
