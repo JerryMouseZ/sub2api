@@ -7,10 +7,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/stretchr/testify/require"
+	"fmt"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 type walletJournalStub struct {
@@ -208,4 +212,71 @@ func TestPostgresWalletRecoveryOnlyReplaysPending(t *testing.T) {
 	require.EqualValues(t, 2, pg.stats().Recovered)
 	require.EqualValues(t, 1, pg.stats().Blocked)
 	require.Zero(t, pg.stats().Pending)
+}
+
+// One iteration is one request per concurrent caller.
+func BenchmarkWalletJournalPipeline(b *testing.B) {
+	for _, callers := range []int{1, 16, 64, 256, 2000} {
+		for _, wallets := range []int{1, 8} {
+			b.Run(fmt.Sprintf("callers%d/wallets%d", callers, wallets), func(b *testing.B) {
+				var active, peak, batches atomic.Int64
+				var sequence int64
+				o, err := openWalletJournal(&walletJournalStub{persist: func(ops []WalletMutation) ([]WalletMutationResult, error) {
+					n := active.Add(1)
+					for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+					}
+					batches.Add(1)
+					time.Sleep(2 * time.Millisecond)
+					active.Add(-1)
+					results := make([]WalletMutationResult, len(ops))
+					for i, op := range ops {
+						results[i].ID = op.ID
+						if op.Insert != nil {
+							sequence++
+							results[i].ID = sequence
+						}
+					}
+					return results, nil
+				}})
+				require.NoError(b, err)
+				defer o.close()
+				samples := make([]time.Duration, b.N*callers)
+				start := make(chan struct{})
+				var wg, ready sync.WaitGroup
+				ready.Add(callers)
+				for i := range callers {
+					wg.Go(func() {
+						user := int64(i%wallets + 1)
+						var id int64
+
+						ready.Done()
+						<-start
+						for j := range b.N {
+							t := time.Now()
+							x := &outboxWrite{id: id, state: outboxDone}
+							if j%2 == 0 {
+								x.id = 0
+								x.insert = &outboxTicket{apiKey: user, request: fmt.Sprint(j*callers + i)}
+							}
+							if err := o.write(x); err != nil {
+								b.Error(err)
+							}
+							id = x.id
+							samples[j*callers+i] = time.Since(t)
+						}
+					})
+				}
+				ready.Wait()
+				b.ResetTimer()
+				close(start)
+				wg.Wait()
+				b.StopTimer()
+				slices.Sort(samples)
+				b.ReportMetric(float64(samples[(len(samples)*99-1)/100].Microseconds()), "us/p99")
+				b.ReportMetric(float64(len(samples))/b.Elapsed().Seconds(), "requests/s")
+				b.ReportMetric(float64(len(samples))/float64(batches.Load()), "ops/batch")
+				b.ReportMetric(float64(peak.Load()), "max-active")
+			})
+		}
+	}
 }

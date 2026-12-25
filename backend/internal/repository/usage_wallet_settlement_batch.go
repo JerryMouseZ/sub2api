@@ -104,7 +104,13 @@ func (b *walletSettlementBatches) submitWith(limit int, settle func([]*walletSet
 }
 
 func (b *walletSettlementBatches) scheduleLocked(owner *walletSettlementOwner) {
-	if owner.ready || len(owner.queue) == 0 || owner.active >= walletReceiptOwnerParallelism {
+	// Only merge-eligible wallets reach this scheduler. Leave room for
+	// other owners and widen only with two full cohorts waiting.
+	parallel := walletReceiptOwnerParallelism
+	if len(owner.queue) >= 2*walletReceiptBatchLimit {
+		parallel *= 2
+	}
+	if owner.ready || len(owner.queue) == 0 || owner.active >= parallel {
 		return
 	}
 	if owner.active > 0 && len(owner.queue) < walletReceiptBatchLimit {
@@ -139,7 +145,11 @@ func (b *walletSettlementBatches) drain(limit int, settle func([]*walletSettleme
 		}
 		owner := b.ready[0]
 		b.ready[0] = nil
-		b.ready = b.ready[1:]
+		if len(b.ready) == 1 {
+			b.ready = b.ready[:0]
+		} else {
+			b.ready = b.ready[1:]
+		}
 		owner.ready = false
 		n := min(len(owner.queue), walletReceiptBatchLimit)
 		batch := owner.queue[:n:n]
@@ -174,9 +184,14 @@ func finishWalletSettlementCohort(settle func([]*walletSettlementCall), batch []
 			close(c.done)
 		}
 	}()
-	ready := make([]*walletSettlementCall, 0, len(batch))
-	for _, c := range batch {
-		if c.err = c.ctx.Err(); c.err == nil {
+	ready := batch
+	for i, c := range batch {
+		if c.err = c.ctx.Err(); c.err != nil {
+			if len(ready) == len(batch) {
+				ready = make([]*walletSettlementCall, i, len(batch))
+				copy(ready, batch[:i])
+			}
+		} else if len(ready) < len(batch) {
 			ready = append(ready, c)
 		}
 	}

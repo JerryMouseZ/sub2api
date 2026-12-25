@@ -3,7 +3,12 @@
 package repository
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,4 +55,92 @@ func TestWalletJournalSQLBudget(t *testing.T) {
 	require.Equal(t, 32, billingSQLLimit(384))
 	require.Equal(t, 1, billingSQLLimit(1))
 	require.Equal(t, 32, billingSQLLimit(0))
+}
+
+// One iteration is one request per concurrent caller.
+func BenchmarkWalletReceiptCohorts(b *testing.B) {
+	for _, callers := range []int{1, 16, 64, 256, 2000} {
+		for _, wallets := range []int{1, 8} {
+			b.Run(fmt.Sprintf("callers%d/wallets%d", callers, wallets), func(b *testing.B) {
+				var active, peak, batches atomic.Int64
+				var scheduler walletSettlementBatches
+				settle := func([]*walletSettlementCall) {
+					n := active.Add(1)
+					for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+					}
+					batches.Add(1)
+					time.Sleep(2 * time.Millisecond)
+					active.Add(-1)
+				}
+				samples := make([]time.Duration, b.N*callers)
+				start := make(chan struct{})
+				var wg, ready sync.WaitGroup
+				ready.Add(callers)
+				for i := range callers {
+					wg.Go(func() {
+						user := int64(i%wallets + 1)
+						cmd := &service.UsageBillingCommand{UserID: user}
+						ready.Done()
+						<-start
+						for j := range b.N {
+							t := time.Now()
+							call := &walletSettlementCall{ctx: b.Context(), cmd: cmd}
+							scheduler.submitWith(8, settle, call)
+							if call.err != nil {
+								b.Error(call.err)
+							}
+							samples[j*callers+i] = time.Since(t)
+						}
+					})
+				}
+				ready.Wait()
+				b.ResetTimer()
+				close(start)
+				wg.Wait()
+				b.StopTimer()
+				slices.Sort(samples)
+				b.ReportMetric(float64(samples[(len(samples)*99-1)/100].Microseconds()), "us/p99")
+				b.ReportMetric(float64(len(samples))/b.Elapsed().Seconds(), "requests/s")
+				b.ReportMetric(float64(len(samples))/float64(batches.Load()), "ops/batch")
+				b.ReportMetric(float64(peak.Load()), "max-active")
+			})
+		}
+	}
+}
+
+func TestWalletReceiptCohortBacklogBound(t *testing.T) {
+	for _, tc := range []struct {
+		active, queued int
+		ready          bool
+	}{
+		{2, 127, false}, {2, 128, true}, {3, 128, true}, {4, 256, false},
+	} {
+		var b walletSettlementBatches
+		owner := &walletSettlementOwner{active: tc.active, queue: make([]*walletSettlementCall, tc.queued)}
+		b.scheduleLocked(owner)
+		require.Equal(t, tc.ready, owner.ready, "%+v", tc)
+	}
+}
+
+func TestWalletReceiptCohortFiltersCanceledWithoutLosingReplies(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	var calls []*walletSettlementCall
+	for _, ctx := range []context.Context{t.Context(), canceled, t.Context(), canceled} {
+		call := walletCohortTestCall(ctx, 1)
+		call.done = make(chan struct{})
+		calls = append(calls, call)
+	}
+	want := []*walletSettlementCall{calls[0], calls[2]}
+	finishWalletSettlementCohort(func(ready []*walletSettlementCall) {
+		require.True(t, slices.Equal(want, ready))
+	}, calls)
+	for _, call := range calls {
+		require.ErrorIs(t, call.err, call.ctx.Err())
+		select {
+		case <-call.done:
+		default:
+			t.Fatal("missing receipt reply")
+		}
+	}
 }
