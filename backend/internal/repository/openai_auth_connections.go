@@ -9,6 +9,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -97,7 +98,7 @@ const authEgressEligible = `a.id=$1 AND a.deleted_at IS NULL AND a.status='activ
 func (r *openAIOAuthReauthRepository) CheckLegacyAuthConnectionEgress(ctx context.Context, accountID int64) error {
 	reader := r.authReader(ctx)
 	_, scoped := service.ObserverGroupIDs(ctx)
-	if r.db == nil || reader != r.db || dbent.TxFromContext(ctx) != nil || scoped {
+	if r.db == nil || reader != r.db || dbent.TxFromContext(ctx) != nil || scoped || servertiming.Active(ctx) {
 		return checkLegacyAuthConnectionEgress(ctx, reader, accountID)
 	}
 	verdict, err := r.legacyEgress.read(ctx, accountID, func(read context.Context) (legacyEgressDecision, error) {
