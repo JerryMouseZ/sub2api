@@ -7,6 +7,8 @@ import (
 	"time"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -172,4 +174,26 @@ func TestPreflightEffectiveBalanceAndVersionReadCurrentValues(t *testing.T) {
 	_, err = user.GetModerationUserVersion(t.Context(), 8)
 	require.ErrorIs(t, err, service.ErrUserNotFound)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreflightScopedOrTracedUsesCallerContext(t *testing.T) {
+	var g freshPreflightReads[int64]
+	// A running query for this ID would make an ordinary read queue.
+	g.next = map[int64]*preflightReadGroup[int64]{8: nil}
+	for _, own := range []context.Context{
+		servertiming.WithCollector(t.Context(), servertiming.New(time.Now())),
+		dbent.NewTxContext(t.Context(), &dbent.Tx{}),
+		service.WithObserverScope(t.Context(), []int64{}),
+		service.WithObserverScope(t.Context(), []int64{1}),
+	} {
+		ctx, cancel := context.WithTimeout(own, time.Second)
+		got, e := g.read(ctx, 8, func(read context.Context, id int64) (int64, error) {
+			require.Same(t, ctx, read)
+			return id, nil
+		})
+		cancel()
+		require.NoError(t, e)
+		require.EqualValues(t, 8, got)
+	}
+	require.Zero(t, g.queued)
 }

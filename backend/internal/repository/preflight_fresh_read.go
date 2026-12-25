@@ -4,6 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 // freshPreflightReads shares an immutable scalar query result *only* among
@@ -36,6 +40,12 @@ func (g *freshPreflightReads[V]) read(ctx context.Context, id int64, query func(
 	var zero V
 	if err := ctx.Err(); err != nil {
 		return zero, err
+	}
+	// A request that owns a SQL timing collector or an explicit transaction
+	// or observer scope must keep its original query context and accounting.
+	_, scoped := service.ObserverGroupIDs(ctx)
+	if scoped || dbent.TxFromContext(ctx) != nil || servertiming.Active(ctx) {
+		return query(ctx, id)
 	}
 	g.mu.Lock()
 	group, running := g.next[id]
