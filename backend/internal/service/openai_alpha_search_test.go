@@ -149,6 +149,7 @@ func TestForwardAlphaSearchPATUsesResponsesWebSearchFallback(t *testing.T) {
 	}}
 	service := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:          43,
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeOAuth,
@@ -362,6 +363,7 @@ func TestForwardAlphaSearchSetupToken429CarriesSameAccountRetryWindow(t *testing
 	}}
 	service := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:          81,
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeSetupToken,
@@ -535,6 +537,7 @@ func TestForwardAlphaSearchPATResponsesFallbackUnauthorizedDoesNotMarkAccountErr
 		rateLimitService: NewRateLimitService(repo, nil, cfg, nil, nil),
 	}
 	account := &Account{
+		Status: StatusActive, Schedulable: true,
 		ID:          46,
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeOAuth,

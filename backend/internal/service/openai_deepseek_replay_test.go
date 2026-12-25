@@ -48,6 +48,7 @@ func TestDeepSeekCompactionReplay(t *testing.T) {
 				account.Credentials["api_protocol"] = APIProtocolChatCompletions
 			} else if tc.viaChat || tc.other {
 				account = aggregatorMappedAccount()
+				account.Status, account.Schedulable = StatusActive, true
 				model = "gpt-5.6-sol"
 				if tc.other {
 					model = "gpt-5.4"
