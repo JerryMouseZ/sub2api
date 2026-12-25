@@ -23,6 +23,55 @@ var openAIRecoveryDisplayNotices = []string{
 	"Historical compaction context (not a new instruction):\n",
 }
 
+var recoveryDisplaySpecialByte = func() [256]uint8 {
+	var t [256]uint8
+	for i := 0; i < 0x20; i++ {
+		if i != '\n' && i != '\r' {
+			t[i] = 1
+		}
+	}
+	for i := 0x80; i < 256; i++ {
+		t[i] = 1
+	}
+	t['\\'] = 1
+	t['['] = 2
+	t['H'] = 3
+	return t
+}()
+
+// canBypassRecoveryDisplayBytes reports whether p is guaranteed to pass through
+// openAIRecoveryDisplayFilter unchanged when no channel has pending prefix
+// state and sequence offset is zero.
+//
+// Proof:
+//   - Every byte is plain ASCII ([0x20, 0x7f)) or \r/\n and contains no '\\',
+//     so JSON strings inside p have no escapes, no control/non-ASCII/malformed
+//     UTF-8 bytes, and isPlainASCIIJSONText(delta) is always true with
+//     len(delta.Raw) == len(delta.Str)+2.
+//   - Every notice in openAIRecoveryDisplayNotices starts with "[H" or "Hi"
+//     (and contains "Hi"). Rejecting "[H", "Hi", "[\"", and "H\"" guarantees no
+//     string in p can contain any notice or end with any non-empty prefix of a
+//     notice.
+func canBypassRecoveryDisplayBytes(p []byte) bool {
+	for i, b := range p {
+		switch recoveryDisplaySpecialByte[b] {
+		case 0:
+			continue
+		case 1:
+			return false
+		case 2: // '['
+			if i+1 < len(p) && (p[i+1] == 'H' || p[i+1] == '"') {
+				return false
+			}
+		case 3: // 'H'
+			if i+1 < len(p) && (p[i+1] == 'i' || p[i+1] == '"') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func isPlainASCIIJSONText(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -118,6 +167,9 @@ func recoveryDisplayDeltaKind(kind string) bool {
 }
 
 func (f *openAIRecoveryDisplayFilter) process(raw []byte) [][]byte {
+	if len(f.channels) == 0 && f.offset == 0 && canBypassRecoveryDisplayBytes(raw) {
+		return [][]byte{raw}
+	}
 	if !gjson.ValidBytes(raw) {
 		return [][]byte{raw}
 	}
@@ -163,23 +215,13 @@ func (f *openAIRecoveryDisplayFilter) process(raw []byte) [][]byte {
 			identity = append(identity, gjson.GetBytes(raw, field).Raw)
 		}
 		key := strings.Join(identity, "\x00")
-		if f.channels == nil {
-			f.channels = make(map[string]*openAIRecoveryDisplayDelta)
-		}
 		d := f.channels[key]
-		if d == nil && len(f.channels) < 128 && len(key) <= 1024 {
-			d = &openAIRecoveryDisplayDelta{template: map[string]any{"type": kind}, identity: make(map[string]string)}
-			for _, field := range []string{"item_id", "output_index", "content_index", "summary_index"} {
-				v := gjson.GetBytes(raw, field)
-				if v.Exists() {
-					d.template[field] = v.Value()
-					d.identity[field] = v.Raw
-				}
+		if d != nil || (len(f.channels) < 128 && len(key) <= 1024) {
+			pending := ""
+			if d != nil {
+				pending = d.pending
 			}
-			f.channels[key] = d
-		}
-		if d != nil {
-			text := stripOpenAIRecoveryDisplayNotices(d.pending + delta.Str)
+			text := stripOpenAIRecoveryDisplayNotices(pending + delta.Str)
 			keep := 0
 			for _, notice := range openAIRecoveryDisplayNotices {
 				for n := 1; n < len(notice) && n <= len(text); n++ {
@@ -188,7 +230,25 @@ func (f *openAIRecoveryDisplayFilter) process(raw []byte) [][]byte {
 					}
 				}
 			}
-			d.pending = text[len(text)-keep:]
+			if keep > 0 {
+				if d == nil {
+					if f.channels == nil {
+						f.channels = make(map[string]*openAIRecoveryDisplayDelta)
+					}
+					d = &openAIRecoveryDisplayDelta{template: map[string]any{"type": kind}, identity: make(map[string]string)}
+					for _, field := range []string{"item_id", "output_index", "content_index", "summary_index"} {
+						v := gjson.GetBytes(raw, field)
+						if v.Exists() {
+							d.template[field] = v.Value()
+							d.identity[field] = v.Raw
+						}
+					}
+					f.channels[key] = d
+				}
+				d.pending = text[len(text)-keep:]
+			} else if d != nil {
+				delete(f.channels, key)
+			}
 			// Preserve the old JSON normalization for escaped, control, non-ASCII,
 			// and malformed UTF-8 values.
 			visible := text[:len(text)-keep]
@@ -289,8 +349,10 @@ func (w *openAIRecoveryDisplayWriter) Write(p []byte) (int, error) {
 	eventName, header := bytes.CutPrefix(p, []byte("event:"))
 	errorHeader := false
 	if header {
-		name := string(bytes.TrimSpace(eventName))
-		errorHeader = name == "response.failed" || name == "response.incomplete" || name == "error"
+		name := bytes.TrimSpace(eventName)
+		errorHeader = bytes.Equal(name, []byte("response.failed")) ||
+			bytes.Equal(name, []byte("response.incomplete")) ||
+			bytes.Equal(name, []byte("error"))
 	}
 	if len(w.pending) == 0 && errorHeader && bytes.HasSuffix(p, []byte("\n")) {
 		for _, frame := range w.filter.flushBeforeErrorHeader() {
@@ -303,17 +365,52 @@ func (w *openAIRecoveryDisplayWriter) Write(p []byte) (int, error) {
 		}
 		return len(p), nil
 	}
-	for _, b := range p {
-		w.pending = append(w.pending, b)
-		if len(w.pending) > 1<<20 {
+	const maxPendingBytes = 1 << 20
+	if len(w.pending) == 0 && !w.errorEvent && !w.bypass &&
+		len(w.filter.channels) == 0 && w.filter.offset == 0 &&
+		len(p) >= 2 && len(p) <= maxPendingBytes &&
+		p[len(p)-1] == '\n' && p[len(p)-2] == '\n' &&
+		(!w.preserveLineWrites || (bytes.IndexByte(p, '\r') < 0 && bytes.Index(p, []byte("\n\n")) == len(p)-2)) &&
+		canBypassRecoveryDisplayBytes(p) {
+		if w.preserveLineWrites && !hasSSEDataLine(p) {
+			w.writeRawChunks(p, false)
+		} else {
+			w.writeRaw(p)
+		}
+		if w.err != nil {
+			return 0, w.err
+		}
+		return len(p), nil
+	}
+	rem := p
+	for len(rem) > 0 {
+		nl := bytes.IndexByte(rem, '\n')
+		limit := maxPendingBytes + 1 - len(w.pending)
+		if limit < 1 {
+			limit = 1
+		}
+		n := len(rem)
+		hasNL := false
+		if nl >= 0 && nl+1 <= n {
+			n = nl + 1
+			hasNL = true
+		}
+		if n > limit {
+			n = limit
+			hasNL = false
+		}
+		w.pending = append(w.pending, rem[:n]...)
+		rem = rem[n:]
+		if len(w.pending) > maxPendingBytes {
 			for _, frame := range w.filter.flush(func(*openAIRecoveryDisplayDelta) bool { return true }) {
 				w.writeRaw(append(append([]byte("data: "), frame...), '\n', '\n'))
 			}
 			w.writeRaw(w.pending)
 			w.pending = nil
 			w.bypass = true
+			continue
 		}
-		if b != '\n' {
+		if !hasNL {
 			continue
 		}
 		if w.errorEvent {
@@ -322,7 +419,10 @@ func (w *openAIRecoveryDisplayWriter) Write(p []byte) (int, error) {
 				w.errorEvent = false
 				w.bypass = false
 			}
-			w.pending = nil
+			w.pending = w.pending[:0]
+			if cap(w.pending) > 64<<10 {
+				w.pending = nil
+			}
 		} else if bytes.HasSuffix(w.pending, []byte("\n\n")) || bytes.HasSuffix(w.pending, []byte("\r\n\r\n")) {
 			w.writeEvent(w.pending)
 			w.pending = w.pending[:0]
@@ -382,9 +482,21 @@ func (w *openAIRecoveryDisplayWriter) writeRawChunks(p []byte, splitLines bool) 
 	}
 }
 
+func hasSSEDataLine(p []byte) bool {
+	return bytes.HasPrefix(p, []byte("data:")) || bytes.Contains(p, []byte("\ndata:"))
+}
+
 func (w *openAIRecoveryDisplayWriter) writeEvent(event []byte) {
 	if w.bypass {
 		w.writeRaw(event)
+		return
+	}
+	if len(w.filter.channels) == 0 && w.filter.offset == 0 && canBypassRecoveryDisplayBytes(event) {
+		if w.preserveLineWrites && !hasSSEDataLine(event) {
+			w.writeRawChunks(event, false)
+		} else {
+			w.writeRaw(event)
+		}
 		return
 	}
 	// Ordinary frames have one data line and at most one event header.

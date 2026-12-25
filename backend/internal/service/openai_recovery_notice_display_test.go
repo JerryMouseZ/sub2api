@@ -324,3 +324,103 @@ func TestOpenAIRecoveryDisplayMalformedUTF8DeltaNormalized(t *testing.T) {
 	require.NotEqual(t, string(raw), string(frames[0]))
 	require.Contains(t, string(frames[0]), "bad\ufffdbyte")
 }
+
+func TestOpenAIRecoveryDisplayFastPathEdgeCases(t *testing.T) {
+	// Single-char trailing prefix ('[' or 'H') must not bypass the filter.
+	for _, notice := range openAIRecoveryDisplayNotices {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		w := &openAIRecoveryDisplayWriter{ResponseWriter: c.Writer}
+		_, err := fmt.Fprintf(w, "event: response.output_text.delta\ndata: %s\n\n", recoveryDisplayDelta("response.output_text.delta", "item", "pre "+notice[:1], 0))
+		require.NoError(t, err)
+		_, err = fmt.Fprintf(w, "event: response.output_text.delta\ndata: %s\n\n", recoveryDisplayDelta("response.output_text.delta", "item", notice[1:]+" post", 1))
+		require.NoError(t, err)
+		_, err = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"))
+		require.NoError(t, err)
+		w.finish()
+		var visible strings.Builder
+		forEachOpenAISSEFrame(rec.Body.String(), func(_ string, payload []byte) {
+			visible.WriteString(gjson.GetBytes(payload, "delta").String())
+		})
+		require.Equal(t, "pre  post", visible.String(), "notice=%q", notice)
+	}
+
+	// Escaped notice characters (\u0048) must not bypass the filter.
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	w := &openAIRecoveryDisplayWriter{ResponseWriter: c.Writer}
+	escaped := strings.Replace(openAIRecoveryDisplayNotices[1], "H", `\u0048`, 1)
+	_, err := fmt.Fprintf(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"item\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok %s done\",\"sequence_number\":0}\n\n", escaped)
+	require.NoError(t, err)
+	w.finish()
+	var visible strings.Builder
+	forEachOpenAISSEFrame(rec.Body.String(), func(_ string, payload []byte) {
+		visible.WriteString(gjson.GetBytes(payload, "delta").String())
+	})
+	require.Equal(t, "ok  done", visible.String())
+}
+
+type discardGinResponseWriter struct {
+	gin.ResponseWriter
+	written int
+}
+
+func (w *discardGinResponseWriter) Write(p []byte) (int, error) {
+	w.written += len(p)
+	return len(p), nil
+}
+
+func BenchmarkOpenAIRecoveryDisplayWriterOrdinarySSE(b *testing.B) {
+	frames := make([][]byte, 0, 47)
+	add := func(kind, fields string) {
+		frames = append(frames, []byte(fmt.Sprintf("event: response.%s\ndata: {\"type\":\"response.%s\",%s}\n\n", kind, kind, fields)))
+	}
+	add("created", `"response":{"id":"resp_40","created_at":1700000000}`)
+	add("in_progress", `"response":{"id":"resp_40"}`)
+	add("output_item.added", `"item":{"type":"message","role":"assistant","id":"msg_40"}`)
+	add("content_part.added", `"part":{"type":"output_text","text":""}`)
+	for i := 0; i < 40; i++ {
+		add("output_text.delta", fmt.Sprintf(`"sequence_number":%d,"item_id":"msg_40","output_index":0,"content_index":0,"delta":"Hello, world! This is a streamed token chunk."`, i+4))
+	}
+	add("output_text.done", `"text":"done"`)
+	add("content_part.done", `"part":{"type":"output_text","text":"done"}`)
+	add("completed", `"response":{"id":"resp_40","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":40}}`)
+
+	b.Run("complete_events", func(b *testing.B) {
+		dst := &discardGinResponseWriter{}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w := &openAIRecoveryDisplayWriter{ResponseWriter: dst}
+			for _, f := range frames {
+				if _, err := w.Write(f); err != nil {
+					b.Fatal(err)
+				}
+			}
+			w.finish()
+		}
+	})
+
+	lines := make([][]byte, 0, len(frames)*3)
+	for _, f := range frames {
+		for _, part := range bytes.SplitAfter(f, []byte("\n")) {
+			if len(part) > 0 {
+				lines = append(lines, part)
+			}
+		}
+	}
+	b.Run("line_by_line_passthrough", func(b *testing.B) {
+		dst := &discardGinResponseWriter{}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w := &openAIRecoveryDisplayWriter{ResponseWriter: dst, preserveLineWrites: true}
+			for _, line := range lines {
+				if _, err := w.Write(line); err != nil {
+					b.Fatal(err)
+				}
+			}
+			w.finish()
+		}
+	})
+}
