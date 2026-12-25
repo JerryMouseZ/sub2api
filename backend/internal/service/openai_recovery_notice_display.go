@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -142,8 +143,13 @@ func (f *openAIRecoveryDisplayFilter) process(raw []byte) [][]byte {
 		})
 	}
 	clean := cleanOpenAIRecoveryDisplayPayload(raw)
-	if recoveryDisplayDeltaKind(kind) && gjson.GetBytes(raw, "delta").Type == gjson.String {
-		identity := []string{kind}
+	var delta gjson.Result
+	if recoveryDisplayDeltaKind(kind) {
+		delta = gjson.GetBytes(raw, "delta")
+	}
+	if delta.Type == gjson.String {
+		identity := make([]string, 1, 5)
+		identity[0] = kind
 		for _, field := range []string{"item_id", "output_index", "content_index", "summary_index"} {
 			identity = append(identity, gjson.GetBytes(raw, field).Raw)
 		}
@@ -164,7 +170,7 @@ func (f *openAIRecoveryDisplayFilter) process(raw []byte) [][]byte {
 			f.channels[key] = d
 		}
 		if d != nil {
-			text := stripOpenAIRecoveryDisplayNotices(d.pending + gjson.GetBytes(raw, "delta").String())
+			text := stripOpenAIRecoveryDisplayNotices(d.pending + delta.Str)
 			keep := 0
 			for _, notice := range openAIRecoveryDisplayNotices {
 				for n := 1; n < len(notice) && n <= len(text); n++ {
@@ -174,8 +180,12 @@ func (f *openAIRecoveryDisplayFilter) process(raw []byte) [][]byte {
 				}
 			}
 			d.pending = text[len(text)-keep:]
-			if next, err := sjson.SetBytes(clean, "delta", text[:len(text)-keep]); err == nil {
-				clean = next
+			// Preserve the old JSON normalization for escaped and non-ASCII values.
+			visible := text[:len(text)-keep]
+			if visible != delta.Str || len(delta.Raw) != len(delta.Str)+2 || utf8.RuneCountInString(visible) != len(visible) {
+				if next, err := sjson.SetBytes(clean, "delta", visible); err == nil {
+					clean = next
+				}
 			}
 		}
 	}
@@ -266,9 +276,12 @@ func (w *openAIRecoveryDisplayWriter) Write(p []byte) (int, error) {
 	// header's physical Write can fail before its body reaches the capture
 	// writer; buffering it would falsely promote unknown status to the body's
 	// status. Retain those boundaries while still filtering the JSON data line.
-	line := strings.TrimSuffix(strings.TrimSuffix(string(p), "\n"), "\r")
-	eventName := strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-	errorHeader := strings.HasPrefix(line, "event:") && (eventName == "response.failed" || eventName == "response.incomplete" || eventName == "error")
+	eventName, header := bytes.CutPrefix(p, []byte("event:"))
+	errorHeader := false
+	if header {
+		name := string(bytes.TrimSpace(eventName))
+		errorHeader = name == "response.failed" || name == "response.incomplete" || name == "error"
+	}
 	if len(w.pending) == 0 && errorHeader && bytes.HasSuffix(p, []byte("\n")) {
 		for _, frame := range w.filter.flushBeforeErrorHeader() {
 			w.writeRaw(append(append([]byte("data: "), frame...), '\n', '\n'))
@@ -302,7 +315,10 @@ func (w *openAIRecoveryDisplayWriter) Write(p []byte) (int, error) {
 			w.pending = nil
 		} else if bytes.HasSuffix(w.pending, []byte("\n\n")) || bytes.HasSuffix(w.pending, []byte("\r\n\r\n")) {
 			w.writeEvent(w.pending)
-			w.pending = nil
+			w.pending = w.pending[:0]
+			if cap(w.pending) > 64<<10 {
+				w.pending = nil
+			}
 			w.bypass = false
 		}
 	}
@@ -361,6 +377,16 @@ func (w *openAIRecoveryDisplayWriter) writeEvent(event []byte) {
 		w.writeRaw(event)
 		return
 	}
+	// Ordinary frames have one data line and at most one event header.
+	body := bytes.TrimSuffix(event, []byte("\n\n"))
+	if bytes.HasPrefix(body, []byte("event:")) {
+		_, body, _ = bytes.Cut(body, []byte("\n"))
+	}
+	if value, ok := bytes.CutPrefix(body, []byte("data:")); ok && !bytes.ContainsAny(value, "\r\n") && gjson.ValidBytes(value) {
+		value = bytes.TrimPrefix(value, []byte(" "))
+		w.writeFrames(event, value, nil)
+		return
+	}
 	var data, metadata []string
 	unknown := false
 	for _, line := range strings.Split(strings.ReplaceAll(string(event), "\r\n", "\n"), "\n") {
@@ -393,6 +419,10 @@ func (w *openAIRecoveryDisplayWriter) writeEvent(event []byte) {
 		w.writeRaw(event)
 		return
 	}
+	w.writeFrames(event, value, metadata)
+}
+
+func (w *openAIRecoveryDisplayWriter) writeFrames(event, value []byte, metadata []string) {
 	frames := w.filter.process(value)
 	if len(frames) == 1 && bytes.Equal(frames[0], value) {
 		w.writeRaw(event)

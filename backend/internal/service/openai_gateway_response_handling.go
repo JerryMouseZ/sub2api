@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -902,7 +903,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				}
 				streamDoneItems.Observe(dataBytes)
 			}
-			if responsesStreamEventMayContributeToOutput(eventType) {
+			originalData := data
+			var delta string
+			var ordinary bool
+			if eventType == "response.output_text.delta" {
+				delta, ordinary = ordinaryOpenAITextDelta(data)
+			}
+			if ordinary {
+				streamOutputAccumulator.ProcessEvent(&apicompat.ResponsesStreamEvent{Type: eventType, Delta: delta})
+			} else if responsesStreamEventMayContributeToOutput(eventType) {
 				var streamEvent apicompat.ResponsesStreamEvent
 				if err := json.Unmarshal(dataBytes, &streamEvent); err == nil {
 					streamOutputAccumulator.ProcessEvent(&streamEvent)
@@ -947,10 +956,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				data = string(stampedData)
 				line = "data: " + data
 			}
-			if err := observeOpenAIAgentRecoveryOutput(c, dataBytes, true); err != nil {
-				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
-				streamEarlyErr = err
-				return
+			if !ordinary || string(dataBytes) != originalData {
+				if err := observeOpenAIAgentRecoveryOutput(c, dataBytes, true); err != nil {
+					s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+					streamEarlyErr = err
+					return
+				}
 			}
 			// Replace model in response if needed.
 			if needModelReplace {
@@ -3009,6 +3020,42 @@ func normalizeResponsesStreamingTerminalOutput(data []byte, acc *apicompat.Buffe
 		return data, false
 	}
 	return updated, true
+}
+
+// Only a closed set of scalar fields proves that recovery has no item,
+// response or tool evidence to observe. Fall back on ambiguous encodings.
+func ordinaryOpenAITextDelta(data string) (string, bool) {
+	if !utf8.ValidString(data) || !gjson.Valid(data) {
+		return "", false
+	}
+	seen := map[string]bool{}
+	var delta string
+	valid := true
+	gjson.Parse(data).ForEach(func(k, v gjson.Result) bool {
+		if seen[k.Str] || strings.Contains(k.Raw, `\`) {
+			valid = false
+			return false
+		}
+		seen[k.Str] = true
+		switch k.Str {
+		case "type":
+			valid = v.Raw == `"response.output_text.delta"`
+		case "delta":
+			valid = v.Type == gjson.String && !strings.Contains(v.Raw, `\u`)
+			delta = v.Str
+		case "item_id":
+			valid = v.Type == gjson.String
+		case "sequence_number", "output_index", "content_index":
+			_, err := strconv.Atoi(v.Raw)
+			valid = err == nil
+		case "logprobs":
+			valid = v.Raw == "[]"
+		default:
+			valid = false
+		}
+		return valid
+	})
+	return delta, valid && seen["type"] && seen["delta"]
 }
 
 func responsesStreamEventMayContributeToOutput(eventType string) bool {

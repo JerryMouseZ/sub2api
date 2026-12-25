@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -215,5 +217,95 @@ func TestOpenAIRecoveryDisplayFailureHeaderWrite(t *testing.T) {
 		require.Equal(t, []string{header}, underlying.writes)
 		writer.finish()
 		require.Len(t, underlying.writes, 1, "cleanup cannot retry failed delivery")
+	}
+}
+
+type stream40Writer struct {
+	gin.ResponseWriter
+	writes, failAt int
+	checksum       uint32
+}
+
+func (w *stream40Writer) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == w.failAt {
+		return len(p) / 2, io.ErrClosedPipe
+	}
+	w.checksum = crc32.Update(w.checksum, crc32.IEEETable, p)
+	return len(p), nil
+}
+
+func BenchmarkOpenAIResponsesStream40Delta(b *testing.B) {
+	svc := newStreamLineageHTTPService(nil)
+	svc.toolCorrector = NewCodexToolCorrector()
+	for _, pass := range []bool{false, true} {
+		for _, mode := range []string{"plain", "notice", "disconnect"} {
+			b.Run(fmt.Sprintf("pass=%t/%s", pass, mode), func(b *testing.B) {
+				var wire strings.Builder
+				event := func(kind, fields string) {
+					fmt.Fprintf(&wire, "event: response.%s\ndata: {\"type\":\"response.%s\",%s}\n\n", kind, kind, fields)
+				}
+				event("created", `"response":{"id":"resp_40","created_at":1700000000}`)
+				event("in_progress", `"response":{"id":"resp_40"}`)
+				event("output_item.added", `"item":{"type":"message","role":"assistant","id":"msg_40"}`)
+				event("content_part.added", `"part":{"type":"output_text","text":""}`)
+				for i := 0; i < 40; i++ {
+					delta := "Hello, world! This is a streamed token chunk."
+					if mode == "notice" && i < 2 {
+						delta = []string{openAIRecoveryDisplayNotices[0][:30], openAIRecoveryDisplayNotices[0][30:]}[i]
+					}
+					event("output_text.delta", fmt.Sprintf(`"sequence_number":%d,"item_id":"msg_40","output_index":0,"content_index":0,"delta":%q`, i+4, delta))
+				}
+				event("output_text.done", `"text":"done"`)
+				event("content_part.done", `"part":{"type":"output_text","text":"done"}`)
+				event("completed", `"response":{"id":"resp_40","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":40}}`)
+				account := newStreamLineageHTTPAccount()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					c, _ := newStreamLineageTestContext("stream40")
+					w := &stream40Writer{ResponseWriter: c.Writer}
+					if mode == "disconnect" {
+						w.failAt = 12
+					}
+					c.Writer = w
+					r := &openAIAgentRecoveryRequest{}
+					ctx := context.WithValue(c.Request.Context(), openAIAgentRecoveryContextKey{}, r)
+					r.delivery = &openAIAgentRecoveryDelivery{ctx: ctx, request: r, service: svc}
+					c.Request = c.Request.WithContext(ctx)
+					resp := newStreamLineageSSEResponse(wire.String())
+					var usage *OpenAIUsage
+					var disconnected bool
+					if pass {
+						res, err := svc.handleStreamingResponsePassthrough(ctx, resp, c, account, time.Now(), "gpt-5.1", "gpt-5.1")
+						if err != nil {
+							b.Fatal(err)
+						}
+						usage, disconnected = res.usage, res.clientDisconnect
+					} else {
+						res, err := svc.handleStreamingResponse(ctx, resp, c, account, time.Now(), "gpt-5.1", "gpt-5.1")
+						if err != nil {
+							b.Fatal(err)
+						}
+						usage, disconnected = res.usage, res.clientDisconnect
+					}
+					if usage.InputTokens != 11 || usage.OutputTokens != 40 || disconnected != (w.failAt != 0) {
+						b.Fatalf("usage=%+v disconnected=%v", usage, disconnected)
+					}
+					b.ReportMetric(float64(w.checksum), "crc32")
+					b.ReportMetric(float64(w.writes), "writes/op")
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAIRecoveryDisplayOrdinaryDelta(t *testing.T) {
+	const fields = `"type":"response.output_text.delta","delta":"hello\n世界"`
+	text, ok := ordinaryOpenAITextDelta("{" + fields + "}")
+	require.True(t, ok)
+	require.Equal(t, "hello\n世界", text)
+	for _, extra := range []string{`"type":"error"`, `"delta":"duplicate"`, `"item":{}`, `"response":{}`, `"call_id":"tool"`, `"\u0069tem":{}`, `"output_index":1.5`, `"sequence_number":1e100`} {
+		_, ok := ordinaryOpenAITextDelta("{" + fields + "," + extra + "}")
+		require.False(t, ok, extra)
 	}
 }
