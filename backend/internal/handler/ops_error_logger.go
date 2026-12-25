@@ -95,8 +95,9 @@ type opsErrorLogJob struct {
 }
 
 var (
-	opsErrorLogOnce  sync.Once
-	opsErrorLogQueue chan opsErrorLogJob
+	opsErrorLogOnce       sync.Once
+	opsErrorLogQueue      chan opsErrorLogJob
+	opsErrorLogFlushSlots = make(chan struct{}, 2)
 
 	opsErrorLogStopOnce   sync.Once
 	opsErrorLogWorkersWg  sync.WaitGroup
@@ -129,51 +130,54 @@ func startOpsErrorLogWorkers() {
 	opsErrorLogQueueLen.Store(0)
 	opsErrorLogQueueBytes.Store(0)
 
-	opsErrorLogWorkersWg.Add(workerCount)
-	for i := 0; i < workerCount; i++ {
-		go func() {
-			defer opsErrorLogWorkersWg.Done()
-			for {
-				job, ok := <-opsErrorLogQueue
-				if !ok {
-					return
-				}
-				opsErrorLogQueueLen.Add(-1)
-				opsErrorLogQueueBytes.Add(-job.queuedBytes)
-				batch := make([]opsErrorLogJob, 0, opsErrorLogBatchSize)
-				batch = append(batch, job)
+	// Shutdown closes the channel and clears the global reference. Workers
+	// must keep draining the original channel, including their partial batch.
+	queue := opsErrorLogQueue
+	for range workerCount {
+		opsErrorLogWorkersWg.Go(func() { runOpsErrorLogWorker(queue) })
+	}
+}
 
-				timer := time.NewTimer(opsErrorLogBatchWindow)
-			batchLoop:
-				for len(batch) < opsErrorLogBatchSize {
-					select {
-					case nextJob, ok := <-opsErrorLogQueue:
-						if !ok {
-							if !timer.Stop() {
-								select {
-								case <-timer.C:
-								default:
-								}
-							}
-							flushOpsErrorLogBatch(batch)
-							return
-						}
-						opsErrorLogQueueLen.Add(-1)
-						opsErrorLogQueueBytes.Add(-nextJob.queuedBytes)
-						batch = append(batch, nextJob)
-					case <-timer.C:
-						break batchLoop
-					}
-				}
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				flushOpsErrorLogBatch(batch)
+func runOpsErrorLogWorker(queue <-chan opsErrorLogJob) {
+	for first := range queue {
+		batch := make([]opsErrorLogJob, 0, opsErrorLogBatchSize)
+		job := first
+		var timer *time.Timer
+	collect:
+		for {
+			opsErrorLogQueueLen.Add(-1)
+			opsErrorLogQueueBytes.Add(-job.queuedBytes)
+			batch = append(batch, job)
+			if len(batch) == opsErrorLogBatchSize {
+				break
 			}
-		}()
+
+			// A backlog can fill a batch without allocating a timer.
+			var ok bool
+			if timer == nil {
+				select {
+				case job, ok = <-queue:
+					if !ok {
+						break collect
+					}
+					continue
+				default:
+					timer = time.NewTimer(opsErrorLogBatchWindow)
+				}
+			}
+			select {
+			case job, ok = <-queue:
+				if !ok {
+					break collect
+				}
+			case <-timer.C:
+				break collect
+			}
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		flushOpsErrorLogBatch(batch)
 	}
 }
 
@@ -204,11 +208,17 @@ func flushOpsErrorLogBatch(batch []opsErrorLogJob) {
 		if opsSvc == nil || len(entries) == 0 {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), opsErrorLogTimeout)
-		_ = opsSvc.RecordErrorBatch(ctx, entries)
-		cancel()
+		recordOpsErrorLogBatch(opsSvc, entries)
 	}
 	opsErrorLogProcessed.Add(processed)
+}
+
+func recordOpsErrorLogBatch(ops *service.OpsService, entries []*service.OpsInsertErrorLogInput) {
+	opsErrorLogFlushSlots <- struct{}{}
+	defer func() { <-opsErrorLogFlushSlots }()
+	ctx, cancel := context.WithTimeout(context.Background(), opsErrorLogTimeout)
+	defer cancel()
+	_ = ops.RecordErrorBatch(ctx, entries)
 }
 
 func enqueueOpsErrorLog(ops *service.OpsService, entry *service.OpsInsertErrorLogInput) {
