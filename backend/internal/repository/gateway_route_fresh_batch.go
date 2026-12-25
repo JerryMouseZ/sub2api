@@ -41,12 +41,24 @@ type freshReadLanes[K comparable, V any] struct {
 
 type freshRouteSnapshotLanes struct {
 	freshReadLanes[freshRouteSnapshotKey, []*dbent.Account]
+	pauses  freshReadLanes[int64, bool]
+	runtime freshReadLanes[int64, optionalAIOpsRuntime]
+}
+
+type optionalAIOpsRuntime struct {
+	state service.AIOpsRuntime
+	found bool
+}
+
+// Never cross a transaction, scoped observer, non-primary Ent reader, or pool.
+func (r *accountRepository) canShareFreshAuthority(ctx context.Context) bool {
+	_, observer := service.ObserverGroupIDs(ctx)
+	db, primary := r.sql.(*sql.DB)
+	return r.routeSnapshots != nil && primary && db != nil && dbent.TxFromContext(ctx) == nil && !observer
 }
 
 func (r *accountRepository) readFreshRouteSnapshot(ctx context.Context, key freshRouteSnapshotKey, filter predicate.Account, policyID *int64) ([]*dbent.Account, error) {
-	_, observer := service.ObserverGroupIDs(ctx)
-	db, primary := r.sql.(*sql.DB)
-	if r.routeSnapshots == nil || !primary || db == nil || dbent.TxFromContext(ctx) != nil || observer {
+	if !r.canShareFreshAuthority(ctx) {
 		return r.readRouteEntities(ctx, filter, policyID)
 	}
 	return r.routeSnapshots.read(ctx, key, func(read context.Context) ([]*dbent.Account, error) {

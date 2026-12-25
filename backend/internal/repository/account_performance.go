@@ -217,6 +217,21 @@ func (r *accountPerformanceRepository) Paused(ctx context.Context, ids []int64) 
 	return performancePaused(ctx, r.db, ids)
 }
 func (r *accountRepository) PerformancePaused(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	if len(ids) == 1 && ids[0] > 0 && r.canShareFreshAuthority(ctx) {
+		id := ids[0]
+		paused, err := r.routeSnapshots.pauses.read(ctx, id, func(read context.Context) (bool, error) {
+			state, err := performancePaused(read, r.sql, []int64{id})
+			return state[id], err
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[int64]bool)
+		if paused {
+			out[id] = true
+		}
+		return out, nil
+	}
 	return performancePaused(ctx, r.sql, ids)
 }
 func (r *accountPerformanceRepository) Save(ctx context.Context, id int64, c service.PerformanceConfig, revision, actor int64) error {
