@@ -17,7 +17,7 @@ import (
 // the next cohort. Bound parallel cohorts to reduce hot-wallet stripe and
 // index contention without delaying traffic on other wallets.
 const (
-	walletReceiptBatchLimit       = 64
+	walletReceiptBatchLimit       = 128
 	walletReceiptPendingLimit     = 4096
 	walletReceiptTotalLimit       = 8192
 	walletReceiptOwnerParallelism = 2
@@ -141,13 +141,9 @@ func (b *walletSettlementBatches) submitWith(limit int, settle func([]*walletSet
 }
 
 func (b *walletSettlementBatches) scheduleLocked(owner *walletSettlementOwner) {
-	// Only merge-eligible wallets reach this scheduler. Leave room for
-	// other owners and widen only with two full cohorts waiting.
-	parallel := walletReceiptOwnerParallelism
-	if len(owner.queue) >= 2*walletReceiptBatchLimit {
-		parallel *= 2
-	}
-	if owner.ready || len(owner.queue) == 0 || owner.active >= parallel {
+	// Only merge-eligible wallets reach this scheduler. Strictly cap
+	// per-owner active cohorts to prevent B-tree latch and accounts lock convoys.
+	if owner.ready || len(owner.queue) == 0 || owner.active >= walletReceiptOwnerParallelism {
 		return
 	}
 	if owner.active > 0 && len(owner.queue) < walletReceiptBatchLimit {
@@ -317,12 +313,9 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 		}
 		out[i].Result = &service.UsageBillingApplyResult{Applied: true, BalanceQueued: true}
 	}
-	ids, err := input.enqueue(ctx, tx, user)
+	pending, err := input.enqueueAndQuote(ctx, tx, user)
 	if err != nil {
 		return service.AtBillingStage(service.BillingStageQueue, err)
-	}
-	if err := input.insertQuotes(ctx, tx); err != nil {
-		return service.AtBillingStage(service.BillingStageQuote, err)
 	}
 	if err := input.insertUsage(ctx, tx); err != nil {
 		return service.AtBillingStage(service.BillingStageUsage, err)
@@ -334,10 +327,9 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 	// Acquire pending stripes last, in a stable order. Non-contiguous IDs
 	// can collide on one stripe even in a small batch.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO billing_balance_pending AS p(user_id,stripe,amount_usd,event_count)
-		SELECT user_id,id%128,sum(amount_usd),count(*) FROM billing_balance_settlements
-		WHERE id=ANY($1::bigint[]) GROUP BY user_id,id%128 ORDER BY user_id,id%128
+		SELECT $1,s,amt,cnt FROM unnest($2::bigint[],$3::numeric[],$4::bigint[]) AS t(s,amt,cnt) ORDER BY s
 		ON CONFLICT(user_id,stripe) DO UPDATE SET amount_usd=p.amount_usd+EXCLUDED.amount_usd,
-		event_count=p.event_count+EXCLUDED.event_count`, ids); err != nil {
+		event_count=p.event_count+EXCLUDED.event_count`, user, pending.stripes, pending.amounts, pending.counts); err != nil {
 		return service.AtBillingStage(service.BillingStageQueue, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -402,35 +394,49 @@ func prepareWalletRows(calls []*walletSettlementCall) (*walletRows, error) {
 	return rows, nil
 }
 
-func (w *walletRows) enqueue(ctx context.Context, tx *sql.Tx, user int64) (pq.Int64Array, error) {
-	var ids pq.Int64Array
-	err := tx.QueryRowContext(ctx, `WITH queued AS (
-		INSERT INTO billing_balance_settlements(request_id,api_key_id,request_fingerprint,user_id,amount_usd)
-		SELECT t.req,t.key_id,t.fp,u.id,t.amount
-		FROM (SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL AND subsite_id IS NULL FOR KEY SHARE) u
-		CROSS JOIN unnest($2::text[],$3::bigint[],$4::text[],$5::numeric[]) AS t(req,key_id,fp,amount)
-		RETURNING id)
-		SELECT array_agg(id) FROM queued`, user, w.requests, w.keys, w.fingerprints, w.debits).Scan(&ids)
-	if err == nil && len(ids) != len(w.keys) {
-		return nil, errWalletSingles
-	}
-	return ids, err
+type walletPendingStripes struct {
+	stripes pq.Int64Array
+	amounts pq.StringArray
+	counts  pq.Int64Array
 }
 
-func (w *walletRows) insertQuotes(ctx context.Context, tx *sql.Tx) error {
+func (w *walletRows) enqueueAndQuote(ctx context.Context, tx *sql.Tx, user int64) (walletPendingStripes, error) {
+	var pending walletPendingStripes
+	var queuedCount, quotedCount int64
 	// Debit evidence stays NULL until FlushBalanceSettlements debits the wallet.
-	res, err := tx.ExecContext(ctx, `INSERT INTO usage_billing_quotes
+	err := tx.QueryRowContext(ctx, `WITH input AS MATERIALIZED (
+		SELECT req,key_id,fp,amount,quoted,canonical
+		FROM unnest($2::text[],$3::bigint[],$4::text[],$5::numeric[],$6::numeric[],$7::numeric[])
+		AS t(req,key_id,fp,amount,quoted,canonical)
+	), owner AS (
+		SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL AND subsite_id IS NULL FOR KEY SHARE
+	), queued AS (
+		INSERT INTO billing_balance_settlements(request_id,api_key_id,request_fingerprint,user_id,amount_usd)
+		SELECT i.req,i.key_id,i.fp,o.id,i.amount
+		FROM owner o CROSS JOIN input i
+		RETURNING id,amount_usd
+	), quoted AS (
+		INSERT INTO usage_billing_quotes
 		(request_id,api_key_id,request_fingerprint,quoted_actual_cost,canonical_actual_cost,quote_encoding_version)
-		SELECT req,key_id,fp,quoted,canonical,1 FROM unnest($1::text[],$2::bigint[],$3::text[],$4::numeric[],$5::numeric[])
-		AS t(req,key_id,fp,quoted,canonical)`, w.requests, w.keys, w.fingerprints, w.quotes, w.canonical)
-	if err != nil {
-		return err
+		SELECT i.req,i.key_id,i.fp,i.quoted,i.canonical,1
+		FROM owner o CROSS JOIN input i
+		RETURNING 1
+	), stripes AS (
+		SELECT id%128 AS stripe,sum(amount_usd)::text AS amount_usd,count(*)::bigint AS event_count
+		FROM queued GROUP BY id%128
+	)
+	SELECT (SELECT count(*) FROM queued),
+		(SELECT count(*) FROM quoted),
+		COALESCE(array_agg(stripe ORDER BY stripe),'{}'::bigint[]),
+		COALESCE(array_agg(amount_usd ORDER BY stripe),'{}'::text[]),
+		COALESCE(array_agg(event_count ORDER BY stripe),'{}'::bigint[])
+	FROM stripes`, user, w.requests, w.keys, w.fingerprints, w.debits, w.quotes, w.canonical).Scan(
+		&queuedCount, &quotedCount, &pending.stripes, &pending.amounts, &pending.counts,
+	)
+	if err == nil && (queuedCount != int64(len(w.keys)) || quotedCount != int64(len(w.keys))) {
+		return walletPendingStripes{}, errWalletSingles
 	}
-	count, err := res.RowsAffected()
-	if err == nil && count != int64(len(w.keys)) {
-		return errWalletSingles
-	}
-	return err
+	return pending, err
 }
 
 func (w *walletRows) insertUsage(ctx context.Context, tx *sql.Tx) error {

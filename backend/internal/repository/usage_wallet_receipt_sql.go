@@ -27,9 +27,146 @@ func walletUsageArrayArgs(prepared []usageLogInsertPrepared) ([]any, error) {
 			return nil, fmt.Errorf("incorrect wallet usage row width %d", len(r.args))
 		}
 	}
-	col := make([]any, len(prepared))
+	n := len(prepared)
+	col := make([]any, n)
 	args := make([]any, len(usageLogInsertArgTypes))
+	var (
+		ints   pq.Int64Array
+		floats pq.Float64Array
+		bools  pq.BoolArray
+		strs   pq.StringArray
+	)
 	for i := range args {
+		if n > 0 {
+			switch prepared[0].args[i].(type) {
+			case int64:
+				if ints == nil {
+					ints = make(pq.Int64Array, n)
+				}
+				homogeneous := true
+				for j := range prepared {
+					v, ok := prepared[j].args[i].(int64)
+					if !ok {
+						homogeneous = false
+						break
+					}
+					ints[j] = v
+				}
+				if homogeneous {
+					v, err := ints.Value()
+					if err != nil {
+						return nil, err
+					}
+					args[i] = v
+					continue
+				}
+			case int:
+				if ints == nil {
+					ints = make(pq.Int64Array, n)
+				}
+				homogeneous := true
+				for j := range prepared {
+					v, ok := prepared[j].args[i].(int)
+					if !ok {
+						homogeneous = false
+						break
+					}
+					ints[j] = int64(v)
+				}
+				if homogeneous {
+					v, err := ints.Value()
+					if err != nil {
+						return nil, err
+					}
+					args[i] = v
+					continue
+				}
+			case int16:
+				if ints == nil {
+					ints = make(pq.Int64Array, n)
+				}
+				homogeneous := true
+				for j := range prepared {
+					v, ok := prepared[j].args[i].(int16)
+					if !ok {
+						homogeneous = false
+						break
+					}
+					ints[j] = int64(v)
+				}
+				if homogeneous {
+					v, err := ints.Value()
+					if err != nil {
+						return nil, err
+					}
+					args[i] = v
+					continue
+				}
+			case float64:
+				if floats == nil {
+					floats = make(pq.Float64Array, n)
+				}
+				homogeneous := true
+				for j := range prepared {
+					v, ok := prepared[j].args[i].(float64)
+					if !ok {
+						homogeneous = false
+						break
+					}
+					floats[j] = v
+				}
+				if homogeneous {
+					v, err := floats.Value()
+					if err != nil {
+						return nil, err
+					}
+					args[i] = v
+					continue
+				}
+			case bool:
+				if bools == nil {
+					bools = make(pq.BoolArray, n)
+				}
+				homogeneous := true
+				for j := range prepared {
+					v, ok := prepared[j].args[i].(bool)
+					if !ok {
+						homogeneous = false
+						break
+					}
+					bools[j] = v
+				}
+				if homogeneous {
+					v, err := bools.Value()
+					if err != nil {
+						return nil, err
+					}
+					args[i] = v
+					continue
+				}
+			case string:
+				if strs == nil {
+					strs = make(pq.StringArray, n)
+				}
+				homogeneous := true
+				for j := range prepared {
+					v, ok := prepared[j].args[i].(string)
+					if !ok {
+						homogeneous = false
+						break
+					}
+					strs[j] = v
+				}
+				if homogeneous {
+					v, err := strs.Value()
+					if err != nil {
+						return nil, err
+					}
+					args[i] = v
+					continue
+				}
+			}
+		}
 		for j := range prepared {
 			col[j] = prepared[j].args[i]
 		}

@@ -34,10 +34,12 @@ func TestWalletJournalBatchCommitUnknownNeverSplits(t *testing.T) {
 	m.ExpectBegin()
 	m.ExpectQuery("INSERT INTO usage_billing_dedup").WillReturnRows(sqlmock.NewRows([]string{"id", "request_id", "api_key_id"}).AddRow(1, "a", 2).AddRow(2, "b", 2))
 	m.ExpectQuery("FROM usage_billing_dedup_archive").WillReturnRows(sqlmock.NewRows([]string{"request_id", "api_key_id", "request_fingerprint"}))
-	m.ExpectQuery("INSERT INTO billing_balance_settlements").WillReturnRows(sqlmock.NewRows([]string{"ids"}).AddRow("{1,2}"))
-	m.ExpectExec("INSERT INTO usage_billing_quotes").WillReturnResult(sqlmock.NewResult(0, 2))
+	m.ExpectQuery("WITH input AS MATERIALIZED.*INSERT INTO billing_balance_settlements.*INSERT INTO usage_billing_quotes").
+		WillReturnRows(sqlmock.NewRows([]string{"queued", "quoted", "stripes", "amounts", "counts"}).AddRow(2, 2, "{1,2}", "{0.25,0.25}", "{1,1}"))
 	m.ExpectQuery("INSERT INTO usage_logs").WillReturnRows(sqlmock.NewRows([]string{"request_id", "api_key_id", "id", "created_at"}).AddRow("a", 2, 10, time.Now()).AddRow("b", 2, 11, time.Now()))
-	m.ExpectExec("INSERT INTO billing_balance_pending").WillReturnResult(sqlmock.NewResult(0, 2))
+	m.ExpectExec("INSERT INTO billing_balance_pending.*ORDER BY s ON CONFLICT").
+		WithArgs(int64(1), pq.Int64Array{1, 2}, pq.StringArray{"0.25", "0.25"}, pq.Int64Array{1, 1}).
+		WillReturnResult(sqlmock.NewResult(0, 2))
 	m.ExpectCommit().WillReturnError(errors.New("connection lost"))
 	for _, exists := range []bool{true, false} {
 		m.ExpectQuery("SELECT EXISTS.*FROM usage_billing_dedup").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(exists))
@@ -114,7 +116,12 @@ func TestWalletReceiptCohortBacklogBound(t *testing.T) {
 		active, queued int
 		ready          bool
 	}{
-		{2, 127, false}, {2, 128, true}, {3, 128, true}, {4, 256, false},
+		{0, 1, true},
+		{1, walletReceiptBatchLimit - 1, false},
+		{1, walletReceiptBatchLimit, true},
+		{2, walletReceiptBatchLimit, false},
+		{2, 2 * walletReceiptBatchLimit, false},
+		{3, 2 * walletReceiptBatchLimit, false},
 	} {
 		var b walletSettlementBatches
 		owner := &walletSettlementOwner{active: tc.active, queue: make([]*walletSettlementCall, tc.queued)}
@@ -172,30 +179,32 @@ func TestWalletBatchQuotaLockOrder(t *testing.T) {
 	calls := walletQuotaCalls(t.Context())
 	claims := sqlmock.NewRows([]string{"id", "request_id", "api_key_id"})
 	logs := sqlmock.NewRows([]string{"request_id", "api_key_id", "id", "created_at"})
-	ids := make(pq.Int64Array, len(calls))
 	for i, c := range calls {
 		claims.AddRow(i+1, c.cmd.RequestID, c.cmd.APIKeyID)
-		ids[i] = int64(127 + i) // Stripe 127 followed by stripe 0.
 	}
 	for i := len(calls) - 1; i >= 0; i-- {
 		logs.AddRow(calls[i].cmd.RequestID, 2, i+1, time.Now())
 	}
+	stripes := pq.Int64Array{0, 127}
+	amounts := pq.StringArray{"31.75", "0.25"}
+	counts := pq.Int64Array{int64(len(calls) - 1), 1}
 	mock.ExpectBegin()
 	mock.ExpectQuery("INSERT INTO usage_billing_dedup").WillReturnRows(claims)
 	mock.ExpectQuery("FROM usage_billing_dedup_archive").WillReturnRows(sqlmock.NewRows([]string{"request_id", "api_key_id", "request_fingerprint"}))
-	mock.ExpectQuery("INSERT INTO billing_balance_settlements.*FOR KEY SHARE").WillReturnRows(sqlmock.NewRows([]string{"ids"}).AddRow(ids))
-	mock.ExpectExec("INSERT INTO usage_billing_quotes").WillReturnResult(sqlmock.NewResult(0, int64(len(calls))))
+	mock.ExpectQuery("WITH input AS MATERIALIZED.*FOR KEY SHARE.*INSERT INTO billing_balance_settlements.*INSERT INTO usage_billing_quotes").
+		WillReturnRows(sqlmock.NewRows([]string{"queued", "quoted", "stripes", "amounts", "counts"}).AddRow(len(calls), len(calls), stripes, amounts, counts))
 	mock.ExpectQuery("INSERT INTO usage_logs").WillReturnRows(logs)
-	mock.ExpectQuery(apiKeyQuotaIncrementSQL).WillReturnRows(sqlmock.NewRows([]string{"quota", "quota_used"}).AddRow(8, 16))
-	mock.ExpectExec(apiKeyRateLimitIncrementSQL).WithArgs(16.0, 2).WillReturnResult(sqlmock.NewResult(0, 1))
-	// All 64 receipts are unlimited. No per-receipt SQL may follow this lookup.
+	mock.ExpectQuery(apiKeyQuotaIncrementSQL).WillReturnRows(sqlmock.NewRows([]string{"quota", "quota_used"}).AddRow(8, 32))
+	mock.ExpectExec(apiKeyRateLimitIncrementSQL).WithArgs(32.0, 2).WillReturnResult(sqlmock.NewResult(0, 1))
+	// All 128 receipts are unlimited. No per-receipt SQL may follow this lookup.
 	mock.ExpectQuery(batchPlatformLockSQL).WithArgs(42).WillReturnRows(sqlmock.NewRows([]string{"platform", "id"}))
 	for _, id := range []int64{3, 4} {
-		mock.ExpectQuery(accountQuotaIncrementSQL).WithArgs("8", id).
-			WillReturnRows(sqlmock.NewRows(accountQuotaStateColumns).AddRow(8, 100, 0, 0, 0, 0))
+		mock.ExpectQuery(accountQuotaIncrementSQL).WithArgs("16", id).
+			WillReturnRows(sqlmock.NewRows(accountQuotaStateColumns).AddRow(16, 100, 0, 0, 0, 0))
 	}
-	mock.ExpectExec("INSERT INTO billing_balance_pending.*ORDER BY user_id,id%128 ON CONFLICT").WithArgs(ids).
-		WillReturnResult(sqlmock.NewResult(0, int64(len(calls))))
+	mock.ExpectExec("INSERT INTO billing_balance_pending.*ORDER BY s ON CONFLICT").
+		WithArgs(int64(42), stripes, amounts, counts).
+		WillReturnResult(sqlmock.NewResult(0, int64(len(stripes))))
 	mock.ExpectCommit()
 
 	require.NoError(t, (&usageBillingRepository{db: db}).commitWalletBatch(calls))
