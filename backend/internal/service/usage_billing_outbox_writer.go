@@ -13,6 +13,10 @@ import (
 const (
 	outboxBatchLimit = 128
 	outboxBatchWait  = 5 * time.Millisecond
+
+	pgWritersPerLane = 4
+	pgCoalesceLimit  = 32
+	pgBatchWait      = 500 * time.Microsecond
 )
 
 // Senders transfer immutable data, never pointers into the caller's usage log.
@@ -30,13 +34,27 @@ type outboxWrite struct {
 type outboxWriter struct {
 	mu                                sync.RWMutex
 	closed                            bool
-	in                                chan *outboxWrite
+	in                                chan *outboxWrite // SQLite writes or PostgreSQL intake
+	transitions                       chan *outboxWrite
+	pgWorkers                         sync.WaitGroup
+	pgActive                          atomic.Int32
 	stopped                           chan struct{}
+	closeOnce                         sync.Once
+	closeErr                          error
 	transactions, operations, largest atomic.Uint64
 }
 
 func (o *usageOutbox) startWriter() {
 	w := &o.writer
+	if o.pg != nil {
+		w.in = make(chan *outboxWrite, pgWritersPerLane*outboxBatchLimit)
+		w.transitions = make(chan *outboxWrite, pgWritersPerLane*outboxBatchLimit)
+		for range pgWritersPerLane {
+			w.pgWorkers.Go(func() { o.writePostgresLoop(w.in) })
+			w.pgWorkers.Go(func() { o.writePostgresLoop(w.transitions) })
+		}
+		return
+	}
 	w.in = make(chan *outboxWrite)
 	w.stopped = make(chan struct{})
 	go o.writeLoop()
@@ -51,10 +69,14 @@ func (o *usageOutbox) write(x *outboxWrite) error {
 		w.mu.RUnlock()
 		return sql.ErrConnDone
 	}
+	in := w.in
+	if x.insert == nil && w.transitions != nil {
+		in = w.transitions
+	}
 	x.done = make(chan struct{})
 	timer := time.NewTimer(outboxWriteTimeout)
 	select {
-	case w.in <- x:
+	case in <- x:
 		w.mu.RUnlock()
 		timer.Stop()
 	case <-timer.C:
@@ -63,6 +85,53 @@ func (o *usageOutbox) write(x *outboxWrite) error {
 	}
 	<-x.done
 	return x.err
+}
+
+// Only small bursts wait for more writes. Once we have enough for a bulk
+// statement, take everything immediately available up to the batch limit.
+func (o *usageOutbox) writePostgresLoop(in <-chan *outboxWrite) {
+	var buf [outboxBatchLimit]*outboxWrite
+	for first := range in {
+		active := o.writer.pgActive.Add(1)
+		batch := append(buf[:0], first)
+		if queued := len(in); queued < pgCoalesceLimit && (active > 1 || queued > 0) {
+			timer := time.NewTimer(pgBatchWait)
+		collect:
+			for len(batch) < pgCoalesceLimit {
+				select {
+				case x, ok := <-in:
+					if !ok {
+						break collect
+					}
+					batch = append(batch, x)
+				case <-timer.C:
+					break collect
+				}
+			}
+			timer.Stop()
+		}
+	drain:
+		for len(batch) < outboxBatchLimit {
+			select {
+			case x, ok := <-in:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, x)
+			default:
+				break drain
+			}
+		}
+		err := o.commitWrites(batch)
+		o.writer.pgActive.Add(-1)
+		for _, x := range batch {
+			if err != nil {
+				x.id, x.changed, x.err = 0, false, err
+			}
+			close(x.done)
+		}
+		clear(batch)
+	}
 }
 
 func (o *usageOutbox) writeLoop() {
@@ -99,17 +168,26 @@ func (o *usageOutbox) close() error {
 	currentUsageOutbox.CompareAndSwap(o, nil)
 	currentWalletJournal.CompareAndSwap(o, nil)
 	w := &o.writer
-	w.mu.Lock()
-	if !w.closed {
+	w.closeOnce.Do(func() {
+		w.mu.Lock()
 		w.closed = true
 		close(w.in)
-	}
-	w.mu.Unlock()
-	<-w.stopped
-	if o.pg != nil {
-		return o.pg.Close()
-	}
-	return o.db.Close()
+		if w.transitions != nil {
+			close(w.transitions)
+		}
+		w.mu.Unlock()
+		if w.stopped != nil {
+			<-w.stopped
+		} else {
+			w.pgWorkers.Wait()
+		}
+		if o.pg != nil {
+			w.closeErr = o.pg.Close()
+		} else {
+			w.closeErr = o.db.Close()
+		}
+	})
+	return w.closeErr
 }
 
 // SQL failures abort the entire transaction. A duplicate key is a logical

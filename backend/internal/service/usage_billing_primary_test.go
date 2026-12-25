@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -220,7 +221,7 @@ func BenchmarkWalletJournalPipeline(b *testing.B) {
 		for _, wallets := range []int{1, 8} {
 			b.Run(fmt.Sprintf("callers%d/wallets%d", callers, wallets), func(b *testing.B) {
 				var active, peak, batches atomic.Int64
-				var sequence int64
+				var sequence atomic.Int64
 				o, err := openWalletJournal(&walletJournalStub{persist: func(ops []WalletMutation) ([]WalletMutationResult, error) {
 					n := active.Add(1)
 					for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
@@ -232,8 +233,7 @@ func BenchmarkWalletJournalPipeline(b *testing.B) {
 					for i, op := range ops {
 						results[i].ID = op.ID
 						if op.Insert != nil {
-							sequence++
-							results[i].ID = sequence
+							results[i].ID = sequence.Add(1)
 						}
 					}
 					return results, nil
@@ -279,4 +279,209 @@ func BenchmarkWalletJournalPipeline(b *testing.B) {
 			})
 		}
 	}
+}
+
+// Run the same stage + ACK workload against the original serial writer and
+// the PostgreSQL lanes. The stub charges only for commits, even for mixed SQL.
+func runWalletJournalPairs(tb testing.TB, split bool, callers, rounds int) time.Duration {
+	tb.Helper()
+	var sequence, mixed atomic.Int64
+	store := &walletJournalStub{persist: func(ops []WalletMutation) ([]WalletMutationResult, error) {
+		time.Sleep(2 * time.Millisecond)
+		results := make([]WalletMutationResult, len(ops))
+		isMixed := false
+		for i, op := range ops {
+			if (op.Insert != nil) != (ops[0].Insert != nil) {
+				isMixed = true
+			}
+			id := op.ID
+			if op.Insert != nil {
+				id = sequence.Add(1)
+			}
+			results[i] = WalletMutationResult{ID: id, Changed: true}
+		}
+		if isMixed {
+			mixed.Add(1)
+		}
+		return results, nil
+	}}
+	o := &usageOutbox{pg: store}
+	if split {
+		o.startWriter()
+	} else {
+		o.writer.in = make(chan *outboxWrite)
+		o.writer.stopped = make(chan struct{})
+		go o.writeLoop()
+	}
+	defer o.close()
+
+	var ready, wg sync.WaitGroup
+	ready.Add(callers)
+	start := make(chan struct{})
+	for i := range callers {
+		wg.Go(func() {
+			ready.Done()
+			<-start
+			for j := range rounds {
+				c, u := outboxInput()
+				c.RequestID = fmt.Sprint(j*callers + i)
+				u.RequestID = c.RequestID
+				id, err := o.stage(tb.Context(), &c, &u)
+				if err != nil || id <= 0 || !o.update(id, outboxDone, 0) {
+					tb.Errorf("stage + ACK failed for ticket %d: %v", id, err)
+					return
+				}
+			}
+		})
+	}
+	ready.Wait()
+	b, benchmarking := tb.(*testing.B)
+	if benchmarking {
+		b.ResetTimer()
+	}
+	begin := time.Now()
+	close(start)
+	wg.Wait()
+	elapsed := time.Since(begin)
+	if benchmarking {
+		b.StopTimer()
+		b.ReportMetric(float64(callers*rounds)/b.Elapsed().Seconds(), "pairs/s")
+		b.ReportMetric(float64(mixed.Load()), "mixed-batches")
+	}
+	stats := o.stats()
+	require.EqualValues(tb, callers*rounds, stats.Staged)
+	require.EqualValues(tb, 2*callers*rounds, stats.WriteOperations)
+	require.Zero(tb, stats.Pending)
+	require.LessOrEqual(tb, stats.MaxBatchSize, uint64(outboxBatchLimit))
+	if split {
+		require.Zero(tb, mixed.Load())
+	}
+	return elapsed
+}
+
+func TestWalletJournalSplitLanes(t *testing.T) {
+	// Virtual time measures the commit schedule without host CPU or timer jitter.
+	for _, callers := range []int{1, 32, 256, 1024} {
+		t.Run(fmt.Sprintf("callers%d", callers), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				serial := runWalletJournalPairs(t, false, callers, 4)
+				split := runWalletJournalPairs(t, true, callers, 4)
+				require.GreaterOrEqual(t, float64(serial)/float64(split), 1.4)
+			})
+		})
+	}
+}
+
+// One iteration completes one durable stage + ACK pair per caller.
+func BenchmarkWalletJournalSplitLanes(b *testing.B) {
+	for _, callers := range []int{1, 32, 256, 1024} {
+		for _, mode := range []string{"serial", "split"} {
+			b.Run(fmt.Sprintf("callers%d/%s", callers, mode), func(b *testing.B) {
+				runWalletJournalPairs(b, mode == "split", callers, b.N)
+			})
+		}
+	}
+}
+
+func TestWalletJournalCloseDrainsBothLanes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var intake, transitions atomic.Int64
+		store := &walletJournalStub{}
+		store.persist = func(ops []WalletMutation) ([]WalletMutationResult, error) {
+			if ops[0].Insert != nil {
+				intake.Add(1)
+			} else {
+				transitions.Add(1)
+			}
+			<-release
+			if store.closed.Load() {
+				return nil, sql.ErrConnDone
+			}
+			results := make([]WalletMutationResult, len(ops))
+			for i, op := range ops {
+				results[i] = WalletMutationResult{ID: op.ID, Changed: true}
+			}
+			return results, nil
+		}
+		o, err := openWalletJournal(store)
+		require.NoError(t, err)
+		var wg sync.WaitGroup
+		// Occupy every worker, then leave one accepted write in each queue.
+		for i := range pgWritersPerLane + 1 {
+			wg.Go(func() {
+				c, u := outboxInput()
+				c.RequestID = fmt.Sprint(i)
+				u.RequestID = c.RequestID
+				if _, err := o.stage(t.Context(), &c, &u); err != nil {
+					t.Error(err)
+				}
+			})
+			wg.Go(func() {
+				if !o.update(int64(i+1), outboxDone, 0) {
+					t.Error("accepted ACK failed")
+				}
+			})
+			time.Sleep(pgBatchWait)
+			synctest.Wait()
+		}
+		require.EqualValues(t, pgWritersPerLane, intake.Load())
+		require.EqualValues(t, pgWritersPerLane, transitions.Load())
+		closeWriter := func() {
+			if err := o.close(); err != nil {
+				t.Error(err)
+			}
+		}
+		wg.Go(closeWriter)
+		synctest.Wait()
+		require.False(t, store.closed.Load())
+		require.ErrorIs(t, o.write(&outboxWrite{insert: &outboxTicket{}}), sql.ErrConnDone)
+		require.ErrorIs(t, o.write(outboxTransition(1, outboxDone, 0)), sql.ErrConnDone)
+		wg.Go(closeWriter)
+		close(release)
+		wg.Wait()
+		require.True(t, store.closed.Load())
+		require.EqualValues(t, 2*(pgWritersPerLane+1), o.stats().WriteOperations)
+		require.Zero(t, o.stats().Pending)
+	})
+}
+
+func TestWalletJournalCanceledRequestWaitsForStageAndAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var ticket, sequence atomic.Int64
+		store := &walletJournalStub{}
+		store.persist = func(ops []WalletMutation) ([]WalletMutationResult, error) {
+			time.Sleep(2 * time.Millisecond)
+			op := ops[0]
+			if op.Insert != nil {
+				id := sequence.Add(1)
+				if !ticket.CompareAndSwap(0, id) {
+					return []WalletMutationResult{{Err: ErrUsageBillingOutcomeUnknown}}, nil
+				}
+				return []WalletMutationResult{{ID: id, Changed: true}}, nil
+			}
+			removed := op.State == outboxDone && ticket.CompareAndSwap(op.ID, 0)
+			return []WalletMutationResult{{ID: op.ID, Changed: removed}}, nil
+		}
+		store.outboxApply = func(context.Context, *UsageBillingCommand, *UsageLog) (*UsageBillingRecovery, error) {
+			if ticket.Load() == 0 {
+				return nil, errors.New("apply before durable intake")
+			}
+			return &UsageBillingRecovery{Settled: true}, nil
+		}
+		o, err := openWalletJournal(store)
+		require.NoError(t, err)
+		defer o.close()
+		r := &upstreamUsageBillingLanes{primary: o}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for range 2 {
+			c, u := outboxInput()
+			_, err = r.ApplyUsage(ctx, &c, &u)
+			require.NoError(t, err)
+			require.Zero(t, ticket.Load(), "ACK must commit before a sequential replay")
+		}
+		require.EqualValues(t, 2, o.stats().Staged)
+		require.Zero(t, o.stats().Pending)
+	})
 }
