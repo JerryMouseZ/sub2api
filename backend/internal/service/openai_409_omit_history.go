@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
-	"time"
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -24,13 +23,11 @@ const openAIHistoricalCiphertextOmitted = "[Historical encrypted content omitted
 // This rare refusal path reads the persisted switch directly. A missing value,
 // unavailable store or canceled request never opts a request into data loss.
 func (s *SettingService) IsOpenAI409OmitEncryptedHistoryEnabled(ctx context.Context) bool {
-	if s == nil || s.settingRepo == nil || ctx.Err() != nil {
+	if s == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
-	return err == nil && strings.TrimSpace(value) == "true"
+	value := s.omitHistoryReads.read(ctx, s.settingRepo, SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
+	return strings.TrimSpace(value) == "true"
 }
 
 // TryOmitOpenAI409History retains the original pre-send compatibility API.

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 
@@ -25,8 +28,9 @@ type sqlExecutor interface {
 }
 
 type groupRepository struct {
-	client *dbent.Client
-	sql    sqlExecutor
+	client    *dbent.Client
+	sql       sqlExecutor
+	liteReads freshReadLanes[int64, *dbent.Group]
 }
 
 // lockLiveGroups makes account-group inserts participate in the same row-lock
@@ -282,13 +286,59 @@ func (r *groupRepository) GetByID(ctx context.Context, id int64) (*service.Group
 
 func (r *groupRepository) GetByIDLite(ctx context.Context, id int64) (*service.Group, error) {
 	// AccountCount is intentionally not loaded here; use GetByID when needed.
-	m, err := r.client.Group.Query().
-		Where(group.IDEQ(id)).
-		Only(ctx)
+	load := func(read context.Context) (*dbent.Group, error) {
+		return r.client.Group.Query().Where(group.IDEQ(id)).Only(read)
+	}
+	db, primary := r.sql.(*sql.DB)
+	_, observer := service.ObserverGroupIDs(ctx)
+	share := primary && db != nil && dbent.TxFromContext(ctx) == nil && !observer && !servertiming.Active(ctx)
+	var m *dbent.Group
+	var err error
+	if share {
+		m, err = r.liteReads.read(ctx, id, load)
+	} else {
+		m, err = load(ctx)
+	}
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrGroupNotFound, nil)
 	}
-	return groupEntityToService(m), nil
+	g := groupEntityToService(m)
+	if share {
+		detachSharedGroupFields(g)
+	}
+	return g, nil
+}
+
+// groupEntityToService builds a new Group and decodes model pricing per caller,
+// but forwards these references from the Ent row.
+func detachSharedGroupFields(g *service.Group) {
+	g.I18n = maps.Clone(g.I18n)
+	g.DailyLimitUSD = copyRoutePointer(g.DailyLimitUSD)
+	g.WeeklyLimitUSD = copyRoutePointer(g.WeeklyLimitUSD)
+	g.MonthlyLimitUSD = copyRoutePointer(g.MonthlyLimitUSD)
+	g.ImagePrice1K = copyRoutePointer(g.ImagePrice1K)
+	g.ImagePrice2K = copyRoutePointer(g.ImagePrice2K)
+	g.ImagePrice4K = copyRoutePointer(g.ImagePrice4K)
+	g.ImagePrice8K = copyRoutePointer(g.ImagePrice8K)
+	g.VideoPrice480P = copyRoutePointer(g.VideoPrice480P)
+	g.VideoPrice720P = copyRoutePointer(g.VideoPrice720P)
+	g.VideoPrice1080P = copyRoutePointer(g.VideoPrice1080P)
+	g.WebSearchPricePerCall = copyRoutePointer(g.WebSearchPricePerCall)
+	g.SearchPricePer1k = copyRoutePointer(g.SearchPricePer1k)
+	g.AudioRealtimePricePerMin = copyRoutePointer(g.AudioRealtimePricePerMin)
+	g.AudioTTSPricePerMillionChars = copyRoutePointer(g.AudioTTSPricePerMillionChars)
+	g.AudioSTTPricePerHour = copyRoutePointer(g.AudioSTTPricePerHour)
+	g.FallbackGroupID = copyRoutePointer(g.FallbackGroupID)
+	g.FallbackGroupIDOnInvalidRequest = copyRoutePointer(g.FallbackGroupIDOnInvalidRequest)
+	g.ModelRouting = maps.Clone(g.ModelRouting)
+	for model, ids := range g.ModelRouting {
+		g.ModelRouting[model] = slices.Clone(ids)
+	}
+	g.SupportedModelScopes = slices.Clone(g.SupportedModelScopes)
+	g.MessagesDispatchModelConfig.ExactModelMappings = maps.Clone(g.MessagesDispatchModelConfig.ExactModelMappings)
+	g.ModelAllowlist.Models = slices.Clone(g.ModelAllowlist.Models)
+	g.CodexModelsManifestConfig.AccountIDs = slices.Clone(g.CodexModelsManifestConfig.AccountIDs)
+	g.ReasoningEffortMappings = slices.Clone(g.ReasoningEffortMappings)
 }
 
 func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) error {

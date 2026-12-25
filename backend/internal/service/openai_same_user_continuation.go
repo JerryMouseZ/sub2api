@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -24,13 +23,10 @@ type sameUserDiscoveryRead struct {
 }
 
 func (s *SettingService) sameUserContinuationEnabled(ctx context.Context) bool {
-	if s == nil || s.settingRepo == nil || ctx.Err() != nil {
+	if s == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAISameUserContinuationEnabled)
-	return err == nil && value == "true"
+	return s.sameUserReads.read(ctx, s.settingRepo, SettingKeyOpenAISameUserContinuationEnabled) == "true"
 }
 
 // Use the authenticated principal, not a body-supplied user or the sticky

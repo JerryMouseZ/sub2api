@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"github.com/Wei-Shaw/sub2api/internal/serverless"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/iprisk"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"golang.org/x/sync/singleflight"
 	"sync"
@@ -223,8 +225,95 @@ func (c *ingressCache[K, V]) get(ctx context.Context, key K, load func(context.C
 	return zero, ErrServiceUnavailable
 }
 
+// Each switch has one independent reader. Only callers already waiting at
+// dispatch may share a result, even within a single HTTP request.
+type openAISettingReader struct {
+	mu      sync.Mutex
+	running bool
+	pending *openAISettingRead
+}
+
+type openAISettingRead struct {
+	done    chan struct{}
+	waiters int
+	value   string
+}
+
+func (r *openAISettingReader) read(ctx context.Context, repo SettingRepository, key string) string {
+	if repo == nil || ctx.Err() != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if servertiming.Active(ctx) {
+		return readOpenAISwitch(ctx, repo, key)
+	}
+
+	r.mu.Lock()
+	if r.pending == nil {
+		r.pending = &openAISettingRead{done: make(chan struct{})}
+	}
+	batch := r.pending
+	batch.waiters++
+	if !r.running {
+		r.running = true
+		go r.drain(repo, key)
+	}
+	r.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		r.mu.Lock()
+		batch.waiters--
+		r.mu.Unlock()
+	case <-batch.done:
+		if ctx.Err() == nil {
+			return batch.value
+		}
+	}
+	return ""
+}
+
+func (r *openAISettingReader) drain(repo SettingRepository, key string) {
+	for {
+		r.mu.Lock()
+		batch := r.pending
+		if batch == nil || batch.waiters == 0 {
+			r.pending = nil
+			r.running = false
+			r.mu.Unlock()
+			return
+		}
+		// Seal before GetValue. Arrivals during SQL form the next batch.
+		r.pending = nil
+		r.mu.Unlock()
+
+		// A single canceled waiter must not cancel another request's read.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		batch.value = readOpenAISwitch(ctx, repo, key)
+		cancel()
+		close(batch.done)
+	}
+}
+
+func readOpenAISwitch(ctx context.Context, repo SettingRepository, key string) string {
+	// The shared worker runs outside the request's panic recovery boundary.
+	defer func() {
+		if v := recover(); v != nil {
+			slog.Error("OpenAI setting read panicked", "key", key, "type", fmt.Sprintf("%T", v))
+		}
+	}()
+	value, err := repo.GetValue(ctx, key)
+	if err != nil || ctx.Err() != nil {
+		return ""
+	}
+	return value
+}
+
 // SettingService 系统设置服务
 type SettingService struct {
+	omitHistoryReads                   openAISettingReader
+	sameUserReads                      openAISettingReader
 	retry429                           retry429Cache
 	groupQualityPolicyCache            groupQualityPolicyCache
 	scopedAdminKeyRepo                 ScopedAdminKeyRepository
