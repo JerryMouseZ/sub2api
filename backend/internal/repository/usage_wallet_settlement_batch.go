@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,70 +12,175 @@ import (
 	"github.com/lib/pq"
 )
 
-// This window starts AFTER durable intake. No additional worker or unbounded
-// mailbox: the first caller leads, all callers wait for their own receipt.
-const walletReceiptBatchLimit = 64
-const walletReceiptWait = time.Millisecond
+// A receipt arrives here only AFTER durable journal intake. Settle the
+// first request immediately; arrivals during the current transaction form
+// the next cohort. Bound parallel cohorts to reduce hot-wallet stripe and
+// index contention without delaying traffic on other wallets.
+const (
+	walletReceiptBatchLimit       = 64
+	walletReceiptPendingLimit     = 4096
+	walletReceiptTotalLimit       = 8192
+	walletReceiptOwnerParallelism = 2
+)
 
 type walletSettlementBatches struct {
-	mu   sync.Mutex
-	open map[int64]*walletSettlementBatch
+	mu             sync.Mutex
+	owners         map[int64]*walletSettlementOwner
+	ready          []*walletSettlementOwner
+	workers, total int
 }
 
-type walletSettlementBatch struct {
-	calls      []*walletSettlementCall
-	full, done chan struct{}
+type walletSettlementOwner struct {
+	id     int64
+	queue  []*walletSettlementCall
+	active int
+	ready  bool
 }
 
 type walletSettlementCall struct {
 	ctx     context.Context
 	cmd     *service.UsageBillingCommand
 	usage   *service.UsageLog
+	done    chan struct{}
 	receipt *service.UsageBillingRecovery
 	err     error
 }
 
 func (b *walletSettlementBatches) submit(r *usageBillingRepository, call *walletSettlementCall) {
-	user := call.cmd.UserID
-	b.mu.Lock()
-	if b.open == nil {
-		b.open = make(map[int64]*walletSettlementBatch)
-	}
-	group := b.open[user]
-	leader := group == nil
-	if leader {
-		group = &walletSettlementBatch{full: make(chan struct{}), done: make(chan struct{})}
-		b.open[user] = group
-	}
-	group.calls = append(group.calls, call)
-	if len(group.calls) == walletReceiptBatchLimit {
-		delete(b.open, user)
-		close(group.full)
-	}
-	b.mu.Unlock()
-	if !leader {
-		// Never release the caller's input while the leader still owns it.
-		<-group.done
+	b.submitWith(billingSQLLimit(r.db.Stats().MaxOpenConnections), r.settleWalletCalls, call)
+}
+
+func (b *walletSettlementBatches) submitWith(limit int, settle func([]*walletSettlementCall), call *walletSettlementCall) {
+	if call.err = call.ctx.Err(); call.err != nil {
 		return
 	}
-	defer close(group.done)
-	select {
-	case <-time.After(walletReceiptWait):
-	case <-group.full:
-	}
+	call.done = make(chan struct{})
 	b.mu.Lock()
-	if b.open[user] == group {
-		delete(b.open, user)
+	if b.owners == nil {
+		b.owners = make(map[int64]*walletSettlementOwner)
 	}
+	user := call.cmd.UserID
+	owner := b.owners[user]
+	if b.total >= walletReceiptTotalLimit || (owner != nil && len(owner.queue) >= walletReceiptPendingLimit) {
+		b.mu.Unlock()
+		// The journal ticket remains available for durable recovery.
+		call.err = service.AtBillingStage(service.BillingStageAdmission, errStagedBillingQueueFull)
+		return
+	}
+	if owner == nil {
+		owner = &walletSettlementOwner{id: user}
+		b.owners[user] = owner
+	}
+	owner.queue = append(owner.queue, call)
+	b.total++
+	b.scheduleLocked(owner)
+	b.startLocked(limit, settle)
 	b.mu.Unlock()
 
-	ready := group.calls[:0]
-	for _, c := range group.calls {
+	select {
+	case <-call.done:
+		return
+	case <-call.ctx.Done():
+		b.mu.Lock()
+		if i := slices.Index(owner.queue, call); i >= 0 {
+			owner.queue = slices.Delete(owner.queue, i, i+1)
+			b.total--
+			if len(owner.queue) == 0 && owner.ready {
+				// Do not retain empty ready entries under canceled fan-out.
+				idx := slices.Index(b.ready, owner)
+				b.ready = slices.Delete(b.ready, idx, idx+1)
+				owner.ready = false
+			}
+			b.removeEmptyLocked(owner)
+			b.mu.Unlock()
+			call.err = call.ctx.Err()
+			return
+		}
+		b.mu.Unlock()
+	}
+	// A claimed cohort owns the original command and usage pointers. Join
+	// the transaction, even after cancellation, to avoid an ambiguous retry.
+	<-call.done
+}
+
+func (b *walletSettlementBatches) scheduleLocked(owner *walletSettlementOwner) {
+	if owner.ready || len(owner.queue) == 0 || owner.active >= walletReceiptOwnerParallelism {
+		return
+	}
+	if owner.active > 0 && len(owner.queue) < walletReceiptBatchLimit {
+		return
+	}
+	owner.ready = true
+	b.ready = append(b.ready, owner)
+}
+
+func (b *walletSettlementBatches) removeEmptyLocked(owner *walletSettlementOwner) {
+	if !owner.ready && owner.active == 0 && len(owner.queue) == 0 {
+		delete(b.owners, owner.id)
+	}
+}
+
+func (b *walletSettlementBatches) startLocked(limit int, settle func([]*walletSettlementCall)) {
+	// One shared worker budget (the same limit as the SQL admission
+	// budget). Idle workers exit; sustained work is round-robin by owner.
+	for n := 0; n < len(b.ready) && b.workers < max(1, limit); n++ {
+		b.workers++
+		go b.drain(limit, settle)
+	}
+}
+
+func (b *walletSettlementBatches) drain(limit int, settle func([]*walletSettlementCall)) {
+	for {
+		b.mu.Lock()
+		if len(b.ready) == 0 {
+			b.workers--
+			b.mu.Unlock()
+			return
+		}
+		owner := b.ready[0]
+		b.ready[0] = nil
+		b.ready = b.ready[1:]
+		owner.ready = false
+		n := min(len(owner.queue), walletReceiptBatchLimit)
+		batch := owner.queue[:n:n]
+		owner.queue = owner.queue[n:]
+		owner.active++
+		b.scheduleLocked(owner)
+		b.startLocked(limit, settle)
+		b.mu.Unlock()
+
+		finishWalletSettlementCohort(settle, batch)
+
+		b.mu.Lock()
+		b.total -= len(batch)
+		owner.active--
+		b.scheduleLocked(owner)
+		b.removeEmptyLocked(owner)
+		b.mu.Unlock()
+		clear(batch)
+	}
+}
+
+func finishWalletSettlementCohort(settle func([]*walletSettlementCall), batch []*walletSettlementCall) {
+	defer func() {
+		if recover() != nil {
+			for _, c := range batch {
+				if c.err == nil && c.receipt == nil {
+					c.err = service.ErrUsageBillingOutcomeUnknown
+				}
+			}
+		}
+		for _, c := range batch {
+			close(c.done)
+		}
+	}()
+	ready := make([]*walletSettlementCall, 0, len(batch))
+	for _, c := range batch {
 		if c.err = c.ctx.Err(); c.err == nil {
 			ready = append(ready, c)
 		}
 	}
-	r.settleWalletCalls(ready)
+	settle(ready)
 }
 
 // Only split on a known pre-commit rejection. A database outage must not
