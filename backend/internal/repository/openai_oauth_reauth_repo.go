@@ -18,6 +18,7 @@ import (
 type openAIOAuthReauthRepository struct {
 	db                        *sql.DB
 	nextAffinityPruneUnixNano atomic.Int64
+	legacyEgress              freshReadLanes[int64, legacyEgressDecision]
 }
 
 func NewOpenAIOAuthReauthRepository(db *sql.DB) service.OpenAIOAuthReauthRepository {

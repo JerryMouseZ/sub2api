@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -88,24 +89,67 @@ const authEgressEligible = `a.id=$1 AND a.deleted_at IS NULL AND a.status='activ
 		AND (parent.temp_unschedulable_until IS NULL OR parent.temp_unschedulable_until<=clock_timestamp())
 	))`
 
+// The final physical-send check is a primary read, not a cacheable grant.
+// Only already waiting, unscoped sends to the same legacy account can share
+// its exact SQL statement. A retry which arrives after the read started must
+// observe a newer statement. Transactional/observer and managed grants keep
+// their original path. A verdict, not a mutable application error, is shared.
 func (r *openAIOAuthReauthRepository) CheckLegacyAuthConnectionEgress(ctx context.Context, accountID int64) error {
-	return checkLegacyAuthConnectionEgress(ctx, r.authReader(ctx), accountID)
-}
-
-func checkLegacyAuthConnectionEgress(ctx context.Context, reader sqlQueryer, accountID int64) error {
-	var managed bool
-	err := scanSingleRow(ctx, reader, `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id IN (a.id,a.parent_account_id) AND p.enabled)
-		FROM accounts a WHERE `+authEgressEligible, []any{accountID}, &managed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return &service.OpenAITurnAdmissionError{Reason: "account_ineligible"}
+	reader := r.authReader(ctx)
+	_, scoped := service.ObserverGroupIDs(ctx)
+	if r.db == nil || reader != r.db || dbent.TxFromContext(ctx) != nil || scoped {
+		return checkLegacyAuthConnectionEgress(ctx, reader, accountID)
 	}
+	verdict, err := r.legacyEgress.read(ctx, accountID, func(read context.Context) (legacyEgressDecision, error) {
+		return readLegacyAuthConnectionEgress(read, r.db, accountID)
+	})
 	if err != nil {
 		return err
 	}
-	if managed {
+	return verdict.err()
+}
+
+type legacyEgressDecision uint8
+
+const (
+	legacyEgressIneligible legacyEgressDecision = iota
+	legacyEgressAllowed
+	legacyEgressManaged
+)
+
+func (v legacyEgressDecision) err() error {
+	switch v {
+	case legacyEgressAllowed:
+		return nil
+	case legacyEgressManaged:
 		return infraerrors.Conflict("OPENAI_CONNECTION_SELECTION_CHANGED", "Account authorization selection changed; retry with the current connection")
+	default:
+		return &service.OpenAITurnAdmissionError{Reason: "account_ineligible"}
 	}
-	return nil
+}
+
+func checkLegacyAuthConnectionEgress(ctx context.Context, reader sqlQueryer, accountID int64) error {
+	verdict, err := readLegacyAuthConnectionEgress(ctx, reader, accountID)
+	if err != nil {
+		return err
+	}
+	return verdict.err()
+}
+
+func readLegacyAuthConnectionEgress(ctx context.Context, reader sqlQueryer, accountID int64) (legacyEgressDecision, error) {
+	var managed bool
+	err := scanSingleRow(ctx, reader, `SELECT EXISTS(SELECT 1 FROM openai_auth_connection_policies p WHERE p.account_id IN (a.id,a.parent_account_id) AND p.enabled)
+		FROM accounts a WHERE `+authEgressEligible, []any{accountID}, &managed)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return legacyEgressIneligible, nil
+	case err != nil:
+		return legacyEgressIneligible, err
+	case managed:
+		return legacyEgressManaged, nil
+	default:
+		return legacyEgressAllowed, nil
+	}
 }
 
 func (r *openAIOAuthReauthRepository) ValidateManagedAuthConnectionSend(ctx context.Context, accountID int64, id string, revision int64) error {
