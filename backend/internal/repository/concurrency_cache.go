@@ -875,16 +875,15 @@ func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int
 	return result == 1, nil
 }
 
-// Only regular slots and waiters participate in this index. Bound cleanup
-// even after an expiry burst and exclude any remaining stale scores from load.
+// Only regular slots and waiters participate in this index. Prune all expired
+// members so Live ownership and capacity checks never observe stale regular slots.
 var releaseSlotScript = redis.NewScript(`
 redis.call('ZREM', KEYS[1], ARGV[1])
 local now = tonumber(redis.call('TIME')[1])
 local cutoff = now - tonumber(ARGV[3])
-local stale = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', cutoff, 'LIMIT', 0, 128)
-if #stale > 0 then redis.call('ZREM', KEYS[1], unpack(stale)) end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cutoff)
 local ttl = 0
-if redis.call('ZCOUNT', KEYS[1], '(' .. cutoff, '+inf') > 0 then ttl = tonumber(ARGV[3]) end
+if redis.call('ZCARD', KEYS[1]) > 0 then ttl = tonumber(ARGV[3]) end
 local wait = redis.pcall('GET', KEYS[2])
 if type(wait) == 'table' then return 0 end
 if (tonumber(wait) or 0) > 0 then ttl = math.max(ttl, tonumber(ARGV[4])) end

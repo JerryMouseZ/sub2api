@@ -28,6 +28,41 @@ type walletSettlementBatches struct {
 	owners         map[int64]*walletSettlementOwner
 	ready          []*walletSettlementOwner
 	workers, total int
+	fallbackMu     sync.Mutex
+	fallbackLocks  map[int64]*walletFallbackLock
+}
+
+type walletFallbackLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockDirectFallback serializes per-wallet direct ApplyUsage fallback calls so
+// disabling merge mid-flight with multiple active cohorts never executes >1
+// concurrent direct-settlement transaction for the same wallet.
+func (b *walletSettlementBatches) lockDirectFallback(userID int64) func() {
+	b.fallbackMu.Lock()
+	if b.fallbackLocks == nil {
+		b.fallbackLocks = make(map[int64]*walletFallbackLock)
+	}
+	entry := b.fallbackLocks[userID]
+	if entry == nil {
+		entry = &walletFallbackLock{}
+		b.fallbackLocks[userID] = entry
+	}
+	entry.refs++
+	b.fallbackMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		b.fallbackMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(b.fallbackLocks, userID)
+		}
+		b.fallbackMu.Unlock()
+	}
 }
 
 type walletSettlementOwner struct {
@@ -47,7 +82,9 @@ type walletSettlementCall struct {
 }
 
 func (b *walletSettlementBatches) submit(r *usageBillingRepository, call *walletSettlementCall) {
-	b.submitWith(billingSQLLimit(r.db.Stats().MaxOpenConnections), r.settleWalletCalls, call)
+	b.submitWith(billingSQLLimit(r.db.Stats().MaxOpenConnections), func(calls []*walletSettlementCall) {
+		r.settleWalletCallsWithBatches(b, calls)
+	}, call)
 }
 
 func (b *walletSettlementBatches) submitWith(limit int, settle func([]*walletSettlementCall), call *walletSettlementCall) {
@@ -203,6 +240,10 @@ func finishWalletSettlementCohort(settle func([]*walletSettlementCall), batch []
 var errWalletSingles = errors.New("wallet batch needs individual settlement")
 
 func (r *usageBillingRepository) settleWalletCalls(calls []*walletSettlementCall) {
+	r.settleWalletCallsWithBatches(nil, calls)
+}
+
+func (r *usageBillingRepository) settleWalletCallsWithBatches(b *walletSettlementBatches, calls []*walletSettlementCall) {
 	if len(calls) == 0 {
 		return
 	}
@@ -220,8 +261,13 @@ func (r *usageBillingRepository) settleWalletCalls(calls []*walletSettlementCall
 			return
 		}
 	}
-	// Both rollback and SQL permit release have completed. Use the original
-	// per-request semantics for duplicates, subsite wallets or malformed rows.
+	// Both rollback and SQL permit release have completed. Serialize direct
+	// fallback per wallet so merge-disable transitions never execute >1 active
+	// direct-settlement transaction for the same user.
+	if b != nil {
+		unlock := b.lockDirectFallback(calls[0].cmd.UserID)
+		defer unlock()
+	}
 	for _, c := range calls {
 		c.receipt, c.err = r.ApplyUsage(c.ctx, c.cmd, c.usage)
 	}
