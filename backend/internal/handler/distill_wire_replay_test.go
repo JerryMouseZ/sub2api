@@ -45,7 +45,15 @@ type distillConfig struct {
 	drainOnly                                      bool
 	wireLimit                                      float64
 	memory                                         bool // separate contract test only
+	sharedW2                                       bool // opt in to contention across workers during timed replay
 }
+
+// W2 expects a deterministic number of switches. Keep cooldown state local
+// to each sequential worker unless explicitly measuring shared-pool contention.
+func (c distillConfig) isolateWorkers() bool {
+	return c.regime == "W2" && !c.sharedW2
+}
+
 type distillFixture struct {
 	body               []byte
 	stream, compressed bool
@@ -487,7 +495,7 @@ func (d *distillReplay) request(t *testing.T, client *http.Client, url string, i
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Fixture-ID", id)
-	if d.duration == 0 && d.regime == "W2" {
+	if d.isolateWorkers() {
 		req.Header.Set("X-Fixture-Lane", strconv.Itoa(lane))
 	}
 	req.Header.Set("X-Timezone", "Asia/Singapore")
@@ -623,6 +631,15 @@ func TestDistillW2Contract(t *testing.T) {
 	}
 }
 
+func TestDistillReplayWorkerIsolation(t *testing.T) {
+	c := distillConfig{regime: "W1", duration: time.Second}
+	require.False(t, c.isolateWorkers())
+	c.regime = "W2"
+	require.True(t, c.isolateWorkers())
+	c.sharedW2 = true
+	require.False(t, c.isolateWorkers())
+}
+
 func TestDistillWireReplay(t *testing.T) {
 	if os.Getenv("DISTILL_REPLAY_ENABLE") != "1" {
 		t.Skip("set DISTILL_REPLAY_ENABLE=1")
@@ -640,6 +657,12 @@ func TestDistillWireReplay(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, n)
 	c := distillConfig{bind: env("BIND_ADDR", "127.0.0.1:0"), upstream: env("UPSTREAM_ADDR", "127.0.0.1:0"), profile: env("PPROF_ADDR", ""), mode: env("MODE", "A"), regime: env("REGIME", "W1"), account: env("ACCOUNT_TYPE", "oauth"), duration: dur, concurrency: n}
+	// Shared mode deliberately keeps the same strict checks so contention
+	// remains visible as failed switches rather than being counted as success.
+	shared := env("SHARED_W2", "0")
+	require.Contains(t, []string{"0", "1"}, shared)
+	c.sharedW2 = shared == "1"
+	require.False(t, c.sharedW2 && c.regime != "W2", "SHARED_W2 requires W2")
 	c.drainOnly = os.Getenv("DISTILL_REPLAY_VALIDATE_UPSTREAM") != "1"
 	c.wireLimit, err = strconv.ParseFloat(env("WIRE_LIMIT_MBPS", "0"), 64)
 	require.NoError(t, err)
@@ -657,12 +680,10 @@ func distillRun(t *testing.T, c distillConfig) {
 	d.upstreamHost, d.upstreamClient = d.serve(t, c.upstream, http.HandlerFunc(d.fixture), false)
 	d.billing.records = make(map[string]int)
 	handler := d.router(t)
-	if c.duration == 0 && c.regime == "W2" {
-		// Each contract worker needs an independent pool for the exact
-		// 38 switches/6 limits expectation. A quota 429 on a shared account
-		// legitimately changes eligibility for the other workers. Timed
-		// TCP replays below always use one shared pool. See also
-		// TestInitialAdmissionCooldownAfter429KeepsRateLimit.
+	if c.isolateWorkers() {
+		// Use the same isolation for contract and timed runs. A quota 429
+		// can otherwise block a different worker between selection and send.
+		// See TestInitialAdmissionCooldownAfter429KeepsRateLimit.
 		workers := make([]http.Handler, c.concurrency)
 		workers[0] = handler
 		for i := 1; i < len(workers); i++ {
@@ -741,7 +762,8 @@ func distillRun(t *testing.T, c distillConfig) {
 		metrics := map[string]any{
 			"cpu_cores_utilized": cores, "cpu_pct_of_host": cores / float64(runtime.NumCPU()) * 100,
 			"wire_limit_mbps": c.wireLimit, "validate_upstream": !c.drainOnly,
-			"mode": c.mode, "regime": c.regime, "account_type": c.account, "duration_sec": elapsed, "total_requests": n, "ok_200": ok, "status_429": s.limited, "status_other": s.other, "errors": s.errors,
+			"isolated_worker_pools": c.isolateWorkers(),
+			"mode":                  c.mode, "regime": c.regime, "account_type": c.account, "duration_sec": elapsed, "total_requests": n, "ok_200": ok, "status_429": s.limited, "status_other": s.other, "errors": s.errors,
 			"upstream_429": d.limited.Load(), "failovers": d.switched.Load(), "client_499": d.canceled.Load(),
 			"success_tps": float64(ok) / elapsed, "unexpected_status": s.unexpected, "tps": float64(n) / elapsed, "rx_mb_per_sec": rx, "tx_mb_per_sec": tx, "total_wire_mb_per_sec": rx + tx,
 			"latency_p50_ms": pct(50), "latency_p95_ms": pct(95), "latency_p99_ms": pct(99),
