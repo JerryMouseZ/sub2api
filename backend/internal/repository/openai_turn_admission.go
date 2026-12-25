@@ -105,7 +105,8 @@ func (r *accountRepository) GetOpenAITurnAdmissionSnapshotWithAffinity(ctx conte
 		}
 		// Only native OpenAI parents can own managed connections. A gateway
 		// with a conflicting policy must never fall back to its relay key.
-		snapshot.Account, snapshot.LiveGroup, snapshot.RequiresIndependentPauseCheck, err = r.readSchedulingAccountWhere(ctx, accountID, gatewayGroupID, func(s *entsql.Selector) {
+		key := freshRouteSnapshotKey{kind: "gateway-exclude-managed", id: accountID, groupID: gatewayGroupID}
+		snapshot.Account, snapshot.LiveGroup, snapshot.RequiresIndependentPauseCheck, err = r.readSchedulingAccountWhere(ctx, key, func(s *entsql.Selector) {
 			dbaccount.IDEQ(accountID)(s)
 			policy := entsql.Dialect(s.Dialect()).Table("openai_auth_connection_policies").As("policy")
 			enabled := entsql.Dialect(s.Dialect()).Select(policy.C("account_id")).From(policy).
@@ -151,7 +152,9 @@ func (r *accountRepository) readOpenAITurnAdmission(ctx context.Context, id int6
 	}
 	var entities []*dbent.Account
 	var err error
-	if snapshot == nil || !r.canShareFreshAuthority(ctx) {
+	if snapshot == nil {
+		entities, err = r.readFreshRouteSnapshot(ctx, freshRouteSnapshotKey{kind: "openai-turn-membership", id: id}, projection(0, ""), nil)
+	} else if !r.canShareFreshAuthority(ctx) {
 		entities, err = r.readRouteEntities(ctx, projection(apiKeyID, sessionHash), nil)
 	} else {
 		entities, err = r.readFreshRouteSnapshot(ctx, freshRouteSnapshotKey{kind: "openai-turn", id: id}, projection(0, ""), nil)

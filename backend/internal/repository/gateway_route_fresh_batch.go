@@ -17,9 +17,10 @@ import (
 // for the SAME request-independent projection. No TTL, no reuse of started or
 // completed reads. Scoped/transactional readers keep their original semantics.
 type freshRouteSnapshotKey struct {
-	kind   string
-	id     int64
-	target string
+	kind    string
+	id      int64
+	groupID int64
+	target  string
 }
 
 // freshReadLanes groups identical, committed, read-only projections. It does
