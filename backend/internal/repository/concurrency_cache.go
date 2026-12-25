@@ -875,14 +875,44 @@ func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int
 	return result == 1, nil
 }
 
-func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {
-	key := accountSlotKey(accountID)
-	if err := c.rdb.ZRem(ctx, key, requestID).Err(); err != nil {
+// Only regular slots and waiters participate in this index. Bound cleanup
+// even after an expiry burst and exclude any remaining stale scores from load.
+var releaseSlotScript = redis.NewScript(`
+redis.call('ZREM', KEYS[1], ARGV[1])
+local now = tonumber(redis.call('TIME')[1])
+local cutoff = now - tonumber(ARGV[3])
+local stale = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', cutoff, 'LIMIT', 0, 128)
+if #stale > 0 then redis.call('ZREM', KEYS[1], unpack(stale)) end
+local ttl = 0
+if redis.call('ZCOUNT', KEYS[1], '(' .. cutoff, '+inf') > 0 then ttl = tonumber(ARGV[3]) end
+local wait = redis.pcall('GET', KEYS[2])
+if type(wait) == 'table' then return 0 end
+if (tonumber(wait) or 0) > 0 then ttl = math.max(ttl, tonumber(ARGV[4])) end
+if ttl > 0 then redis.pcall('ZADD', KEYS[3], now + ttl, ARGV[2])
+else redis.pcall('ZREM', KEYS[3], ARGV[2]) end
+return 1
+`)
+
+func (c *concurrencyCache) releaseSlot(ctx context.Context, spec slotIndexSpec, id int64, requestID string) error {
+	slot := spec.slotKey(id)
+	if id <= 0 {
+		return c.rdb.ZRem(ctx, slot, requestID).Err()
+	}
+	wait := spec.waitKey(id)
+	err := releaseSlotScript.Run(ctx, c.rdb, []string{slot, wait, spec.indexKey}, requestID, id, c.slotTTLSeconds, c.waitQueueTTLSeconds).Err()
+	if !redis.HasErrorPrefix(err, "CROSSSLOT") {
 		return err
 	}
-	// 释放后用真实负载刷新索引；若没有槽位和等待计数，会移除索引 member。
-	c.refreshAccountActiveIndex(ctx, accountID)
+	// Global indexes cannot share a cluster slot with every per-ID key.
+	if err := c.rdb.ZRem(ctx, slot, requestID).Err(); err != nil {
+		return err
+	}
+	c.refreshActiveIndex(ctx, spec.indexKey, id, slot, wait)
 	return nil
+}
+
+func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {
+	return c.releaseSlot(ctx, accountSlotIndex, accountID, requestID)
 }
 
 func (c *concurrencyCache) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
@@ -966,13 +996,7 @@ func (c *concurrencyCache) AcquireUserSlot(ctx context.Context, userID int64, ma
 }
 
 func (c *concurrencyCache) ReleaseUserSlot(ctx context.Context, userID int64, requestID string) error {
-	key := userSlotKey(userID)
-	if err := c.rdb.ZRem(ctx, key, requestID).Err(); err != nil {
-		return err
-	}
-	// 释放后按 Redis 中剩余负载修正索引状态。
-	c.refreshUserActiveIndex(ctx, userID)
-	return nil
+	return c.releaseSlot(ctx, userSlotIndex, userID, requestID)
 }
 
 func (c *concurrencyCache) GetUserConcurrency(ctx context.Context, userID int64) (int, error) {
