@@ -27,3 +27,10 @@ func putSSEScannerBuf64K(buf *sseScannerBuf64K) {
 	}
 	sseScannerBuf64KPool.Put(buf)
 }
+
+// Large scanner lines still grow to the configured upstream limit. The Chat
+// bridge owns an ordinary-size read window, not 64 KiB per in-flight stream.
+// Never put a dynamically grown buffer (potentially many MiB) in this pool.
+type chatSSEStartBuffer [4096]byte
+
+var chatSSEStartBuffers = sync.Pool{New: func() any { return new(chatSSEStartBuffer) }}

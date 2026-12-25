@@ -249,16 +249,27 @@ func FinalizeResponsesChatStream(state *ResponsesEventToChatState) []ChatComplet
 
 // ChatChunkToSSE formats a ChatCompletionsChunk as an SSE data line.
 func ChatChunkToSSE(chunk ChatCompletionsChunk) (string, error) {
-	data, err := json.Marshal(chunk)
+	buf, err := ChatChunkToSSEBytes(chunk)
 	if err != nil {
 		return "", err
+	}
+	// The frame owns this fresh buffer. No mutable alias escapes or is pooled.
+	return unsafe.String(unsafe.SliceData(buf), len(buf)), nil
+}
+
+// ChatChunkToSSEBytes returns an owned ready-to-write wire frame. Senders
+// which use http.ResponseWriter.Write need not pass it through fmt or copy
+// it back from a string. The string API above has identical wire encoding.
+func ChatChunkToSSEBytes(chunk ChatCompletionsChunk) ([]byte, error) {
+	data, err := json.Marshal(chunk)
+	if err != nil {
+		return nil, err
 	}
 	buf := make([]byte, 0, len(data)+8)
 	buf = append(buf, "data: "...)
 	buf = append(buf, data...)
 	buf = append(buf, '\n', '\n')
-	// The frame owns this fresh buffer. No mutable alias escapes or is pooled.
-	return unsafe.String(unsafe.SliceData(buf), len(buf)), nil
+	return buf, nil
 }
 
 // --- internal handlers ---

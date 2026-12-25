@@ -1457,7 +1457,9 @@ type openAICompatSSEFrame struct {
 
 type openAICompatSSEFrameParser struct {
 	eventType string
-	dataLines []string
+	firstData string
+	hasData   bool
+	extraData []string
 }
 
 func (p *openAICompatSSEFrameParser) AddLine(line string) (openAICompatSSEFrame, bool) {
@@ -1472,7 +1474,16 @@ func (p *openAICompatSSEFrameParser) AddLine(line string) (openAICompatSSEFrame,
 		return openAICompatSSEFrame{}, false
 	}
 	if data, ok := extractOpenAISSEDataLine(line); ok {
-		p.dataLines = append(p.dataLines, data)
+		if !p.hasData {
+			p.firstData, p.hasData = data, true
+		} else {
+			// Multiline is uncommon. The typical single data field needs
+			// neither a one-element allocation nor strings.Join.
+			if p.extraData == nil {
+				p.extraData = []string{p.firstData}
+			}
+			p.extraData = append(p.extraData, data)
+		}
 	}
 	return openAICompatSSEFrame{}, false
 }
@@ -1482,12 +1493,11 @@ func (p *openAICompatSSEFrameParser) Finish() (openAICompatSSEFrame, bool) {
 }
 
 func (p *openAICompatSSEFrameParser) dispatch() (openAICompatSSEFrame, bool) {
-	frame := openAICompatSSEFrame{
-		EventType: p.eventType,
-		Data:      strings.Join(p.dataLines, "\n"),
+	frame := openAICompatSSEFrame{EventType: p.eventType, Data: p.firstData}
+	if p.extraData != nil {
+		frame.Data = strings.Join(p.extraData, "\n")
 	}
-	p.eventType = ""
-	p.dataLines = nil
+	*p = openAICompatSSEFrameParser{}
 	return frame, frame.Data != ""
 }
 
@@ -1644,7 +1654,6 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 	if usage == nil || len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		return
 	}
-	terminalType := effectiveOpenAISSEEventType(data, eventType)
 	usage.CacheReadKnown = false
 	// Usage is absent from nearly every delta event. Avoid full JSON validation
 	// and four gjson path scans on that hot path while retaining progressive
@@ -1657,6 +1666,7 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 		return
 	}
 	mergeOpenAIProtectionUsageEvidence(*usage, &parsedUsage)
+	terminalType := effectiveOpenAISSEEventType(data, eventType)
 	if openAIStreamEventTypeIsTerminal(terminalType) {
 		if terminalType != "response.completed" && terminalType != "response.done" {
 			parsedUsage.CacheReadKnown = false

@@ -59,7 +59,10 @@ func (s *OpenAIGatewayService) newUpstreamSSEScannerWithBuffer(r io.Reader, init
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
-	scanner.Buffer(initial, maxLineSize)
+	// The historical initial 64 KiB array set an effective floor even when
+	// the configured maximum was smaller. Preserve that accepted line size
+	// when a streaming caller provides a smaller initial read window.
+	scanner.Buffer(initial, max(maxLineSize, sseScannerBuf64KSize))
 	return scanner
 }
 
