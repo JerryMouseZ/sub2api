@@ -28,6 +28,24 @@ func scanModerationUser(row moderationScanner) (*service.ModerationUserState, er
 	return s, err
 }
 
+// GetModerationUserVersion reads just the mutation fence used at request start.
+// An existing user without moderation state has version zero. A missing or
+// deleted user (or any read error) must never be treated as version zero.
+func (r *contentModerationRepository) GetModerationUserVersion(ctx context.Context, id int64) (int64, error) {
+	return r.versions.read(ctx, id, r.readModerationUserVersion)
+}
+
+func (r *contentModerationRepository) readModerationUserVersion(ctx context.Context, id int64) (int64, error) {
+	var version int64
+	err := r.db.QueryRowContext(ctx, `SELECT COALESCE(s.version,0) FROM users u
+		LEFT JOIN content_moderation_user_state s ON s.user_id=u.id
+		WHERE u.id=$1 AND u.deleted_at IS NULL`, id).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, service.ErrUserNotFound
+	}
+	return version, err
+}
+
 func (r *contentModerationRepository) GetModerationUser(ctx context.Context, id int64, since time.Time, exclude bool) (*service.ModerationUserState, error) {
 	s, err := scanModerationUser(r.db.QueryRowContext(ctx, moderationUserProjection+`WHERE u.id=$3 AND u.deleted_at IS NULL`, since, exclude, id))
 	if errors.Is(err, sql.ErrNoRows) {

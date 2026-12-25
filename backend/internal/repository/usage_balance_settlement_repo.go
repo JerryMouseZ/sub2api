@@ -67,6 +67,12 @@ var lastBalanceLagWarning atomic.Int64
 // Both terms use one MVCC snapshot, including rows in retry backoff. A pending
 // credit receivable has already increased users.balance, so never add it again.
 func (r *usageBillingRepository) EffectiveBillingBalance(ctx context.Context, userID int64) (float64, error) {
+	// Eligibility and reservation are separate reads. A debit committed in
+	// between must be visible: never reuse an earlier request/status result.
+	return r.balances.read(ctx, userID, r.readEffectiveBillingBalance)
+}
+
+func (r *usageBillingRepository) readEffectiveBillingBalance(ctx context.Context, userID int64) (float64, error) {
 	start := time.Now()
 	var balance float64
 	var pending int64

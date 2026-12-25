@@ -13,7 +13,8 @@ import (
 )
 
 type contentModerationRepository struct {
-	db *sql.DB
+	db       *sql.DB
+	versions freshPreflightReads[int64]
 }
 
 func NewContentModerationRepository(db *sql.DB) service.ContentModerationRepository {
