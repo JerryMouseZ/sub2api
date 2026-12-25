@@ -260,7 +260,7 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 	if err != nil {
 		return service.AtBillingStage(service.BillingStageQueue, err)
 	}
-	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, out); err != nil {
+	if err := applyWalletReceiptQuotas(ctx, tx, user, cmds, applied, out); err != nil {
 		return service.AtBillingStage(service.BillingStageEffects, err)
 	}
 	if err := input.insertQuotes(ctx, tx); err != nil {
@@ -303,7 +303,6 @@ type walletRows struct {
 	debits, canonical              pq.Float64Array
 	logs                           []service.UsageLog
 	positions                      map[usageBillingRequestKey]int
-	query                          string
 	args                           []any
 }
 
@@ -331,9 +330,13 @@ func prepareWalletRows(calls []*walletSettlementCall) (*walletRows, error) {
 		rows.logs[i].RateMultiplier = prepared[i].rateMultiplier
 		rows.positions[usageBillingRequestKey{requestID: cmd.RequestID, apiKeyID: cmd.APIKeyID}] = i
 	}
-	// Reuse only the column/cast builder, never the best-effort writer.
-	// Every expected key must be returned by this same settlement transaction.
-	rows.query, rows.args = buildUsageLogBestEffortInsertQuery(prepared)
+	// Encode before taking the SQL permit. The financial write is still
+	// performed and checked against every expected key inside this transaction.
+	var err error
+	rows.args, err = walletUsageArrayArgs(prepared)
+	if err != nil {
+		return nil, err
+	}
 	return rows, nil
 }
 
@@ -369,7 +372,7 @@ func (w *walletRows) insertQuotes(ctx context.Context, tx *sql.Tx) error {
 }
 
 func (w *walletRows) insertUsage(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, w.query+" RETURNING request_id,api_key_id,id,created_at", w.args...)
+	rows, err := tx.QueryContext(ctx, walletUsageArrayInsertSQL, w.args...)
 	if err != nil {
 		return err
 	}
