@@ -3,19 +3,15 @@ package service
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
 func (s *SettingService) IsOpenAI400OmitEncryptedHistoryEnabled(ctx context.Context) bool {
-	if s == nil || s.settingRepo == nil || ctx.Err() != nil {
+	if s == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAI400OmitEncryptedHistoryEnabled)
-	return err == nil && strings.TrimSpace(value) == "true"
+	return strings.TrimSpace(s.omit400HistoryReads.read(ctx, s.settingRepo, SettingKeyOpenAI400OmitEncryptedHistoryEnabled)) == "true"
 }
 
 // Called only for an explicit native HTTP 400 encryption rejection, after the

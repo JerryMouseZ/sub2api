@@ -1102,7 +1102,10 @@ func (s *SettingService) SetBetaPolicySettings(ctx context.Context, settings *Be
 
 // GetOpenAIFastPolicySettings 获取 OpenAI fast 策略配置
 func (s *SettingService) GetOpenAIFastPolicySettings(ctx context.Context) (*OpenAIFastPolicySettings, error) {
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAIFastPolicySettings)
+	if s == nil {
+		return DefaultOpenAIFastPolicySettings(), nil
+	}
+	value, err := s.fastPolicyReads.readErr(ctx, s.settingRepo, SettingKeyOpenAIFastPolicySettings)
 	if err != nil {
 		if errors.Is(err, ErrSettingNotFound) {
 			return DefaultOpenAIFastPolicySettings(), nil

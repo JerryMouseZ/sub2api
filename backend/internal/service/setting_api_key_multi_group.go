@@ -12,7 +12,7 @@ func (s *SettingService) APIKeyMultiGroupEnabled(ctx context.Context) (bool, err
 	if s == nil || s.settingRepo == nil {
 		return false, ErrAPIKeyGroupPolicyUnavailable
 	}
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyAPIKeyMultiGroupEnabled)
+	value, err := s.multiGroupReads.readErr(ctx, s.settingRepo, SettingKeyAPIKeyMultiGroupEnabled)
 	if errors.Is(err, ErrSettingNotFound) {
 		return true, nil
 	}

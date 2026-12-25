@@ -243,6 +243,230 @@ func TestOpenAIControlPlaneGroupRepoBypass(t *testing.T) {
 	})
 }
 
+type keyedControlPlaneSettings struct {
+	service.SettingRepository
+	wantKey string
+	reads   atomic.Int64
+	load    func(context.Context, int64) (string, error)
+}
+
+func (r *keyedControlPlaneSettings) GetValue(ctx context.Context, key string) (string, error) {
+	if key != r.wantKey {
+		return "", fmt.Errorf("unexpected switch %q (want %q)", key, r.wantKey)
+	}
+	return r.load(ctx, r.reads.Add(1))
+}
+
+func TestOpenAIControlPlaneFastPolicySettings(t *testing.T) {
+	const (
+		policyA = `{"rules":[{"service_tier":"priority","action":"pass","scope":"all","user_ids":[1],"model_whitelist":["gpt-5"]}]}`
+		policyB = `{"rules":[{"service_tier":"priority","action":"block","scope":"all","user_ids":[2],"model_whitelist":["gpt-5.4"]}]}`
+	)
+
+	t.Run("sequential_flip_not_found_and_db_error", func(t *testing.T) {
+		dbErr := errors.New("db unavailable")
+		repo := &keyedControlPlaneSettings{
+			wantKey: service.SettingKeyOpenAIFastPolicySettings,
+			load: func(_ context.Context, n int64) (string, error) {
+				switch n {
+				case 1:
+					return policyA, nil
+				case 2:
+					return policyB, nil
+				case 3:
+					return "", service.ErrSettingNotFound
+				default:
+					return "", dbErr
+				}
+			},
+		}
+		s := service.NewSettingService(repo, nil)
+
+		got1, err := s.GetOpenAIFastPolicySettings(t.Context())
+		require.NoError(t, err)
+		require.Len(t, got1.Rules, 1)
+		require.Equal(t, service.BetaPolicyActionPass, got1.Rules[0].Action)
+		require.Equal(t, int64(1), repo.reads.Load())
+
+		got2, err := s.GetOpenAIFastPolicySettings(t.Context())
+		require.NoError(t, err)
+		require.Len(t, got2.Rules, 1)
+		require.Equal(t, service.BetaPolicyActionBlock, got2.Rules[0].Action)
+		require.Equal(t, int64(2), repo.reads.Load())
+
+		got3, err := s.GetOpenAIFastPolicySettings(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, service.DefaultOpenAIFastPolicySettings(), got3)
+		require.Equal(t, int64(3), repo.reads.Load())
+
+		got4, err := s.GetOpenAIFastPolicySettings(t.Context())
+		require.Nil(t, got4)
+		require.ErrorIs(t, err, dbErr)
+		require.Equal(t, int64(4), repo.reads.Load())
+	})
+
+	t.Run("concurrent_64_coalesce_non_aliasing_and_servertiming_bypass", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			repo := &keyedControlPlaneSettings{
+				wantKey: service.SettingKeyOpenAIFastPolicySettings,
+				load: func(ctx context.Context, n int64) (string, error) {
+					if servertiming.Active(ctx) {
+						return policyA, nil
+					}
+					if n == 1 {
+						<-release
+						return policyA, nil
+					}
+					return policyB, nil
+				},
+			}
+			s := service.NewSettingService(repo, nil)
+
+			var first *service.OpenAIFastPolicySettings
+			var firstErr error
+			go func() { first, firstErr = s.GetOpenAIFastPolicySettings(t.Context()) }()
+			synctest.Wait()
+
+			const waiters = 64
+			results := make([]*service.OpenAIFastPolicySettings, waiters)
+			errs := make([]error, waiters)
+			for i := range waiters {
+				go func() {
+					results[i], errs[i] = s.GetOpenAIFastPolicySettings(t.Context())
+				}()
+			}
+			synctest.Wait()
+			require.Equal(t, int64(1), repo.reads.Load())
+
+			// servertiming.Active(ctx) bypasses the in-flight cohort immediately.
+			bypass, err := s.GetOpenAIFastPolicySettings(servertiming.WithCollector(t.Context(), servertiming.New(time.Now())))
+			require.NoError(t, err)
+			require.Len(t, bypass.Rules, 1)
+			require.Equal(t, service.BetaPolicyActionPass, bypass.Rules[0].Action)
+			require.Equal(t, int64(2), repo.reads.Load())
+
+			close(release)
+			synctest.Wait()
+
+			require.NoError(t, firstErr)
+			require.Len(t, first.Rules, 1)
+			require.Equal(t, service.BetaPolicyActionPass, first.Rules[0].Action)
+			// 1 initial read + 1 servertiming bypass + 1 coalesced batch for all 64 waiters.
+			require.Equal(t, int64(3), repo.reads.Load())
+
+			for i := range waiters {
+				require.NoError(t, errs[i])
+				require.Len(t, results[i].Rules, 1)
+				require.Equal(t, service.BetaPolicyActionBlock, results[i].Rules[0].Action)
+			}
+
+			// Mutating one waiter's result must not alias any other waiter's slices or structs.
+			results[0].Rules[0].Action = "mutated"
+			results[0].Rules[0].UserIDs[0] = 999
+			results[0].Rules[0].ModelWhitelist[0] = "mutated-model"
+			results[0].Rules = append(results[0].Rules, service.OpenAIFastPolicyRule{Action: "extra"})
+			require.Len(t, results[1].Rules, 1)
+			require.Equal(t, service.BetaPolicyActionBlock, results[1].Rules[0].Action)
+			require.Equal(t, []int64{2}, results[1].Rules[0].UserIDs)
+			require.Equal(t, []string{"gpt-5.4"}, results[1].Rules[0].ModelWhitelist)
+		})
+	})
+}
+
+func TestOpenAIControlPlaneAPIKeyMultiGroupSettings(t *testing.T) {
+	t.Run("sequential_flip_not_found_and_db_error", func(t *testing.T) {
+		repo := &keyedControlPlaneSettings{
+			wantKey: service.SettingKeyAPIKeyMultiGroupEnabled,
+			load: func(_ context.Context, n int64) (string, error) {
+				switch n {
+				case 1:
+					return "true", nil
+				case 2:
+					return "false", nil
+				case 3:
+					return "", service.ErrSettingNotFound
+				default:
+					return "", errors.New("db unavailable")
+				}
+			},
+		}
+		s := service.NewSettingService(repo, nil)
+
+		got1, err := s.APIKeyMultiGroupEnabled(t.Context())
+		require.NoError(t, err)
+		require.True(t, got1)
+		require.Equal(t, int64(1), repo.reads.Load())
+
+		got2, err := s.APIKeyMultiGroupEnabled(t.Context())
+		require.NoError(t, err)
+		require.False(t, got2)
+		require.Equal(t, int64(2), repo.reads.Load())
+
+		got3, err := s.APIKeyMultiGroupEnabled(t.Context())
+		require.NoError(t, err)
+		require.True(t, got3)
+		require.Equal(t, int64(3), repo.reads.Load())
+
+		got4, err := s.APIKeyMultiGroupEnabled(t.Context())
+		require.False(t, got4)
+		require.ErrorIs(t, err, service.ErrAPIKeyGroupPolicyUnavailable)
+		require.Equal(t, int64(4), repo.reads.Load())
+	})
+
+	t.Run("concurrent_64_coalesce_and_servertiming_bypass", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			repo := &keyedControlPlaneSettings{
+				wantKey: service.SettingKeyAPIKeyMultiGroupEnabled,
+				load: func(ctx context.Context, n int64) (string, error) {
+					if servertiming.Active(ctx) {
+						return "false", nil
+					}
+					if n == 1 {
+						<-release
+						return "false", nil
+					}
+					return "true", nil
+				},
+			}
+			s := service.NewSettingService(repo, nil)
+
+			var first bool
+			var firstErr error
+			go func() { first, firstErr = s.APIKeyMultiGroupEnabled(t.Context()) }()
+			synctest.Wait()
+
+			const waiters = 64
+			results := make([]bool, waiters)
+			errs := make([]error, waiters)
+			for i := range waiters {
+				go func() {
+					results[i], errs[i] = s.APIKeyMultiGroupEnabled(t.Context())
+				}()
+			}
+			synctest.Wait()
+			require.Equal(t, int64(1), repo.reads.Load())
+
+			bypass, err := s.APIKeyMultiGroupEnabled(servertiming.WithCollector(t.Context(), servertiming.New(time.Now())))
+			require.NoError(t, err)
+			require.False(t, bypass)
+			require.Equal(t, int64(2), repo.reads.Load())
+
+			close(release)
+			synctest.Wait()
+
+			require.NoError(t, firstErr)
+			require.False(t, first)
+			require.Equal(t, int64(3), repo.reads.Load())
+			for i := range waiters {
+				require.NoError(t, errs[i])
+				require.True(t, results[i])
+			}
+		})
+	})
+}
+
 func BenchmarkOpenAIControlPlaneSettings(b *testing.B) {
 	for _, callers := range []int{1, 32, 256} {
 		b.Run(fmt.Sprint(callers), func(b *testing.B) {

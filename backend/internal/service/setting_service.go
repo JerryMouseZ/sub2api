@@ -237,16 +237,28 @@ type openAISettingRead struct {
 	done    chan struct{}
 	waiters int
 	value   string
+	err     error
 }
 
 func (r *openAISettingReader) read(ctx context.Context, repo SettingRepository, key string) string {
-	if repo == nil || ctx.Err() != nil {
+	value, err := r.readErr(ctx, repo, key)
+	if err != nil {
 		return ""
+	}
+	return value
+}
+
+func (r *openAISettingReader) readErr(ctx context.Context, repo SettingRepository, key string) (string, error) {
+	if repo == nil {
+		return "", errors.New("setting repository unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if servertiming.Active(ctx) {
-		return readOpenAISwitch(ctx, repo, key)
+		return readOpenAISwitchErr(ctx, repo, key)
 	}
 
 	r.mu.Lock()
@@ -266,12 +278,13 @@ func (r *openAISettingReader) read(ctx context.Context, repo SettingRepository, 
 		r.mu.Lock()
 		batch.waiters--
 		r.mu.Unlock()
+		return "", ctx.Err()
 	case <-batch.done:
-		if ctx.Err() == nil {
-			return batch.value
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
+		return batch.value, batch.err
 	}
-	return ""
 }
 
 func (r *openAISettingReader) drain(repo SettingRepository, key string) {
@@ -289,31 +302,39 @@ func (r *openAISettingReader) drain(repo SettingRepository, key string) {
 		r.mu.Unlock()
 
 		// A single canceled waiter must not cancel another request's read.
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		batch.value = readOpenAISwitch(ctx, repo, key)
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		batch.value, batch.err = readOpenAISwitchErr(fetchCtx, repo, key)
 		cancel()
 		close(batch.done)
 	}
 }
 
-func readOpenAISwitch(ctx context.Context, repo SettingRepository, key string) string {
+func readOpenAISwitchErr(ctx context.Context, repo SettingRepository, key string) (value string, err error) {
 	// The shared worker runs outside the request's panic recovery boundary.
 	defer func() {
 		if v := recover(); v != nil {
 			slog.Error("OpenAI setting read panicked", "key", key, "type", fmt.Sprintf("%T", v))
+			value = ""
+			err = fmt.Errorf("setting read panicked: %T", v)
 		}
 	}()
-	value, err := repo.GetValue(ctx, key)
-	if err != nil || ctx.Err() != nil {
-		return ""
+	value, err = repo.GetValue(ctx, key)
+	if err != nil {
+		return "", err
 	}
-	return value
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	return value, nil
 }
 
 // SettingService 系统设置服务
 type SettingService struct {
 	omitHistoryReads                   openAISettingReader
 	sameUserReads                      openAISettingReader
+	omit400HistoryReads                openAISettingReader
+	fastPolicyReads                    openAISettingReader
+	multiGroupReads                    openAISettingReader
 	retry429                           retry429Cache
 	groupQualityPolicyCache            groupQualityPolicyCache
 	scopedAdminKeyRepo                 ScopedAdminKeyRepository
