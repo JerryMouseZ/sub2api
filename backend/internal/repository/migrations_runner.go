@@ -68,6 +68,7 @@ const usageLogsAPIKeyCostIndexMigration = "249_add_usage_logs_api_key_cost_index
 const usageLogsAPIKeyCostIndex = "idx_usage_logs_api_key_created_cost"
 const usageLogsPlatformIndexMigration = "344_usage_log_platform_index_notx.sql"
 const usageLogsPlatformIndex = "idx_usage_logs_platform_created"
+const accountExtraIndexesMigration = "448_account_extra_indexes_notx.sql"
 const balanceForecastHotMigration = "441_balance_forecast_hot_notx.sql"
 const balanceForecastNotifyIndex = "balance_forecast_notify_users"
 
@@ -487,6 +488,17 @@ func prepareNonTransactionalMigration(ctx context.Context, db migrationConnectio
 		return nil
 	case usageLogsUpstreamRequestIDIndexMigration:
 		return dropInvalidIndexIfPresent(ctx, db, usageLogsUpstreamRequestIDIndex)
+	case accountExtraIndexesMigration:
+		for _, indexName := range []string{
+			"idx_accounts_upstream_cost_guard_scan_v2",
+			"idx_accounts_upstream_pool_v2",
+			"accounts_domestic_route_probe_due_v2",
+		} {
+			if err := dropInvalidIndexIfPresent(ctx, db, indexName); err != nil {
+				return err
+			}
+		}
+		return nil
 	case balanceForecastHotMigration:
 		return dropInvalidIndexIfPresent(ctx, db, balanceForecastNotifyIndex)
 	case usageLogsPlatformIndexMigration:

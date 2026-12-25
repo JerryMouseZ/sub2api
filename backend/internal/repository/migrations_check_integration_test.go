@@ -45,7 +45,7 @@ func TestMigrationCheckCompleteCombinedSchema(t *testing.T) {
 	require.NoError(t, integrationDB.QueryRow(journal).Scan(&after))
 	require.Equal(t, before, after)
 	var indexExists bool
-	require.NoError(t, integrationDB.QueryRow("SELECT to_regclass('idx_accounts_upstream_cost_guard_scan') IS NOT NULL").Scan(&indexExists))
+	require.NoError(t, integrationDB.QueryRow("SELECT to_regclass('idx_accounts_upstream_cost_guard_scan_v2') IS NOT NULL").Scan(&indexExists))
 	require.True(t, indexExists)
 }
 

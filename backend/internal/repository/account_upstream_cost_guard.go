@@ -86,7 +86,7 @@ func (r *accountRepository) ListUpstreamCostGuardAccounts(ctx context.Context, a
 	}
 	rows, err := r.sql.QueryContext(ctx, `SELECT id,platform,type,extra,updated_at FROM accounts
  WHERE id>$1 AND deleted_at IS NULL AND status='active'
- AND (extra#>>'{upstream_cost_guard,enabled}'='true' OR extra#>>'{upstream_cost_guard_state,held}'='true')
+ AND upstream_cost_guard_scan_due
  ORDER BY id LIMIT $2`, afterID, limit)
 	if err != nil {
 		return nil, err
