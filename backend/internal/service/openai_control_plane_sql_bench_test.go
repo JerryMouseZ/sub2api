@@ -162,18 +162,12 @@ func controlPlaneSelection(ctx context.Context, gateway *service.OpenAIGatewaySe
 func TestOpenAIControlPlaneGroupContext(t *testing.T) {
 	snapshot := &controlPlaneSnapshot{requirePrivacy: true}
 	gateway := controlPlaneGateway(snapshot)
-	group := &service.Group{ID: 42, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RequirePrivacySet: true}
-	require.ErrorContains(t, controlPlaneSelection(t.Context(), gateway, group), "privacy_not_set")
-	require.Zero(t, snapshot.reads)
-	group.RequirePrivacySet = false
-	require.ErrorContains(t, controlPlaneSelection(t.Context(), gateway, group), "transport_incompatible")
-	require.Zero(t, snapshot.reads)
-	group.ID = 43
+	// Stale or unpopulated ctxkey.Group.RequirePrivacySet=false must NEVER
+	// bypass an authoritative RequirePrivacySet=true from GetGroupByIDLite.
+	group := &service.Group{ID: 42, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RequirePrivacySet: false}
 	require.ErrorContains(t, controlPlaneSelection(t.Context(), gateway, group), "privacy_not_set")
 	require.Equal(t, 1, snapshot.reads)
-	group.ID = 42
-	group.Hydrated = false
-	group.RequirePrivacySet = true
+	// Authoritative false allows selection to proceed past privacy check.
 	snapshot.requirePrivacy = false
 	require.ErrorContains(t, controlPlaneSelection(t.Context(), gateway, group), "transport_incompatible")
 	require.Equal(t, 2, snapshot.reads)

@@ -97,6 +97,22 @@ func (r *usageBillingRepository) applyStagedUsageBillingBatch(ctx context.Contex
 			if exists {
 				return nil, service.ErrUsageBillingRequestConflict
 			}
+		}
+		// Match applyWithUsage/commitWalletBatch lock order: insert immutable
+		// quotes and usage_logs (including financial-rollup trigger) BEFORE
+		// acquiring mutable wallet/key/account/platform row locks.
+		for i, row := range pending {
+			if !applied[i] {
+				continue
+			}
+			if err := insertUsageBillingQuote(ctx, tx, cmds[i]); err != nil {
+				return nil, err
+			}
+			if err := execUsageLogInsertNoResult(ctx, tx, prepareUsageLogInsert(&row.recovered.Event.Usage)); err != nil {
+				return nil, err
+			}
+		}
+		if len(fresh) > 0 {
 			if err := r.applyStagedBatchEffects(ctx, tx, user, cmds, applied, outcomes); err != nil {
 				return nil, err
 			}
@@ -107,13 +123,6 @@ func (r *usageBillingRepository) applyStagedUsageBillingBatch(ctx context.Contex
 				row.state = "legacy"
 				updates = append(updates, stagedBillingUpdate{RequestID: row.key.RequestID, APIKeyID: row.key.APIKeyID, State: "legacy", Result: json.RawMessage(`{}`)})
 				continue
-			}
-			cmd := cmds[i]
-			if err := insertUsageBillingQuote(ctx, tx, cmd); err != nil {
-				return nil, err
-			}
-			if err := execUsageLogInsertNoResult(ctx, tx, prepareUsageLogInsert(&row.recovered.Event.Usage)); err != nil {
-				return nil, err
 			}
 			row.recovered.Result = *outcomes[i].Result
 			row.recovered.Settled, row.recovered.NeedsCache = true, true

@@ -166,7 +166,11 @@ func (r *accountRepository) UpdateCodexUsageSnapshot(ctx context.Context, id int
 			return false, err
 		}
 	}
-	if (applied || len(display) != 0) && dbent.TxFromContext(ctx) == nil {
+	// Always publish after a non-transactional UpdateCodexUsageSnapshot: mixed-version
+	// partial updates can accept one window while returning applied=false. Per-account
+	// singleflight+trailing-rerun coalescing in publishSchedulerAccountSnapshot avoids
+	// redundant advisory locks without leaving Redis stale.
+	if dbent.TxFromContext(ctx) == nil {
 		if err := r.publishSchedulerAccountSnapshot(ctx, id); err != nil {
 			return applied, fmt.Errorf("codex snapshot cache publication failed: %w", err)
 		}
@@ -324,7 +328,13 @@ func (r *accountRepository) publishSchedulerAccountSnapshot(ctx context.Context,
 	if entTx || sqlTx || dbent.TxFromContext(ctx) != nil || !reflect.ValueOf(key).Comparable() {
 		return r.publishSchedulerAccountOnce(ctx, id)
 	}
-	return key.publish(ctx, func() error { return r.publishSchedulerAccountOnce(ctx, id) })
+	return key.publish(ctx, func() error {
+		// Detach from leader request cancellation so a disconnected caller never
+		// aborts a shared publication flight for live co-waiting callers.
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		return r.publishSchedulerAccountOnce(pubCtx, id)
+	})
 }
 
 func (key schedulerPublicationKey) publish(ctx context.Context, publish func() error) error {

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
@@ -3090,13 +3089,11 @@ func (s *OpenAIGatewayService) loadOpenAIGroupRequiresPrivacySet(ctx context.Con
 	if s == nil || groupID == nil {
 		return false
 	}
-	if ctxGroup, ok := ctx.Value(ctxkey.Group).(*Group); ok && IsGroupContextValid(ctxGroup) && ctxGroup.ID == *groupID {
-		return ctxGroup.RequirePrivacySet
-	}
 	if s.schedulerSnapshot == nil {
 		return false
 	}
-	// GetByID 会聚合账号计数；隐私开关只在分组行上。
+	// GetByID 会聚合账号计数；隐私开关只在分组行上，且 GetGroupByIDLite 已在 repository 层零 TTL 合并。
+	// 不信任 auth 缓存投影的 ctxkey.Group（可能缺少或滞后 RequirePrivacySet），避免放过隐私校验。
 	group, err := s.schedulerSnapshot.GetGroupByIDLite(ctx, *groupID)
 	if err != nil {
 		return true

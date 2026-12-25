@@ -8,6 +8,29 @@ CREATE TABLE IF NOT EXISTS account_admission_config (
     deleted_at TIMESTAMPTZ NULL
 );
 
+CREATE OR REPLACE FUNCTION account_admission_parse_bigint(raw TEXT)
+RETURNS BIGINT
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+    trimmed TEXT;
+BEGIN
+    IF raw IS NULL THEN
+        RETURN 0;
+    END IF;
+    trimmed := BTRIM(raw);
+    IF trimmed = '' OR trimmed !~ '^[+-]?[0-9]+$' THEN
+        RETURN 0;
+    END IF;
+    BEGIN
+        RETURN trimmed::bigint;
+    EXCEPTION WHEN numeric_value_out_of_range OR invalid_text_representation THEN
+        RETURN 0;
+    END;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION sync_account_admission_config()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -27,8 +50,8 @@ BEGIN
     INSERT INTO account_admission_config
         (account_id, concurrency, upstream_pool_id, upstream_pool_concurrency, deleted_at)
     VALUES (NEW.id, NEW.concurrency,
-            COALESCE(NULLIF(NEW.extra->>'upstream_pool_id', ''), '0')::bigint,
-            COALESCE(NULLIF(NEW.extra->>'upstream_pool_concurrency', ''), '0')::bigint,
+            account_admission_parse_bigint(NEW.extra->>'upstream_pool_id'),
+            account_admission_parse_bigint(NEW.extra->>'upstream_pool_concurrency'),
             NEW.deleted_at)
     ON CONFLICT (account_id) DO UPDATE SET
         concurrency = EXCLUDED.concurrency,
@@ -48,8 +71,8 @@ FOR EACH ROW EXECUTE FUNCTION sync_account_admission_config();
 INSERT INTO account_admission_config
     (account_id, concurrency, upstream_pool_id, upstream_pool_concurrency, deleted_at)
 SELECT id, concurrency,
-       COALESCE(NULLIF(extra->>'upstream_pool_id', ''), '0')::bigint,
-       COALESCE(NULLIF(extra->>'upstream_pool_concurrency', ''), '0')::bigint,
+       account_admission_parse_bigint(extra->>'upstream_pool_id'),
+       account_admission_parse_bigint(extra->>'upstream_pool_concurrency'),
        deleted_at
 FROM accounts
 ON CONFLICT (account_id) DO UPDATE SET

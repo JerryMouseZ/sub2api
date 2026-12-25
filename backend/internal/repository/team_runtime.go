@@ -405,6 +405,18 @@ func (r *teamRepository) drainPersonalLeases(user int64, batch []*personalLeaseC
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		ok, err := r.insertPersonalLeaseBatch(ctx, user, batch)
 		cancel()
+		if err != nil {
+			// Ambiguous insert outcome (e.g. lost response after PG commit):
+			// reconcile by deleting the exact generated lease IDs for this cohort
+			// under a bounded independent context so no orphaned leases remain.
+			ids := make([]string, len(batch))
+			for i, c := range batch {
+				ids[i] = c.id
+			}
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = r.db.ExecContext(cleanCtx, `DELETE FROM personal_transfer_leases WHERE user_id=$1 AND id=ANY($2::text[])`, user, pq.Array(ids))
+			cleanCancel()
+		}
 		next := r.takePersonalLeases(user)
 		for _, c := range batch {
 			c.acquired, c.err = ok, err

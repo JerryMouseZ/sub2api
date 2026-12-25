@@ -84,26 +84,26 @@ func TestCodexSnapshotCoalescesAfterLockedRead(t *testing.T) {
 	})
 }
 
-func TestCodexSnapshotSkipUnappliedWithoutDisplay(t *testing.T) {
+func TestCodexSnapshotPublishesMixedVersionUnapplied(t *testing.T) {
 	var writes []string
 	repo, mock := codexSnapshotRepo(t, &codexSnapshotCache{publish: func(name string) error {
 		writes = append(writes, name)
 		return nil
 	}})
 	updates := map[string]any{"codex_5h_used_percent": 20, "codex_usage_updated_at": "2026-01-01T00:00:00Z"}
-	for _, display := range []bool{false, true} {
+	for _, label := range []string{"partial", "credits"} {
 		mock.ExpectBegin()
 		mock.ExpectQuery("UPDATE accounts AS a").WillReturnRows(sqlmock.NewRows([]string{"applied"}).AddRow(false))
 		mock.ExpectCommit()
-		if display {
+		if label == "credits" {
 			updates["codex_credits_snapshot"] = 123
-			expectCodexPublication(mock, "credits")
 		}
+		expectCodexPublication(mock, label)
 		applied, err := repo.UpdateCodexUsageSnapshot(t.Context(), 17, updates)
 		require.NoError(t, err)
 		require.False(t, applied)
 	}
-	require.Equal(t, []string{"credits"}, writes)
+	require.Equal(t, []string{"partial", "credits"}, writes)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

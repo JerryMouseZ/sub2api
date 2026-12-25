@@ -364,8 +364,8 @@ func TestWalletJournalSplitLanes(t *testing.T) {
 	for _, callers := range []int{1, 32, 256, 1024} {
 		t.Run(fmt.Sprintf("callers%d", callers), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				serial := runWalletJournalPairs(t, false, callers, 4)
-				split := runWalletJournalPairs(t, true, callers, 4)
+				serial := runWalletJournalPairs(t, false, callers, 8)
+				split := runWalletJournalPairs(t, true, callers, 8)
 				require.GreaterOrEqual(t, float64(serial)/float64(split), 1.4)
 			})
 		})
