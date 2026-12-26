@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -13,8 +14,9 @@ const (
 	openAIGatewayAIMDWindow            = 15 * time.Second
 	openAIGatewayAIMDMinThrottleCount  = 3
 	openAIGatewayAIMDDecreaseCooldown  = 10 * time.Second
-	openAIGatewayAIMDIncreaseInterval  = 15 * time.Second
-	openAIGatewayAIMDSuccessesPerStep  = 20
+	openAIGatewayAIMDRecoveryCooldown  = 30 * time.Second
+	openAIGatewayAIMDIncreaseInterval  = 30 * time.Second
+	openAIGatewayAIMDSuccessesPerStep  = 50
 	openAIGatewayAIMDMinHighCapFloor   = 10
 	openAIGatewayAIMDHighCapThreshold  = 20
 	openAIGatewayAIMDFloorDivisor      = 20
@@ -133,6 +135,10 @@ func classifyOpenAIGatewayOverloadError(err error) (string, bool) {
 		return "", false
 	}
 
+	// Chat completions can flatten the stream error into plain text.
+	if strings.Contains(strings.ToLower(err.Error()), "upstream http/2 stream failed") {
+		return OpenAIUpstreamHTTP2StreamErrorCode, true
+	}
 	if code, _ := classifyOpenAIUpstreamStreamReadError(err); code == OpenAIUpstreamHTTP2StreamErrorCode {
 		return code, true
 	}
@@ -211,30 +217,40 @@ func (s *openAIGatewayAIMDState) recordOverload(accountID int64, configured int,
 		s.evictOldestLocked()
 	}
 
-	if entry.windowStart.IsZero() || now.Before(entry.windowStart) || now.Sub(entry.windowStart) >= openAIGatewayAIMDWindow {
+	if (!entry.windowStart.IsZero() && now.Before(entry.windowStart)) ||
+		(!entry.lastDecreaseAt.IsZero() && now.Before(entry.lastDecreaseAt)) {
+		return openAIGatewayAIMDDecision{}
+	}
+	if entry.windowStart.IsZero() || now.Sub(entry.windowStart) >= openAIGatewayAIMDWindow {
 		entry.windowStart = now
 		entry.windowCount = 0
 	}
 	entry.windowCount++
 	entry.successStreak = 0
-	entry.lastTouched = now
+	if now.After(entry.lastTouched) {
+		entry.lastTouched = now
+	}
 
 	var decision openAIGatewayAIMDDecision
 	if entry.windowCount >= openAIGatewayAIMDMinThrottleCount {
+		eventTime := now
+		if !entry.lastTouched.IsZero() && eventTime.Before(entry.lastTouched) {
+			eventTime = entry.lastTouched
+		}
 		currentCap := configured
 		if entry.cap > 0 && entry.cap < configured {
 			currentCap = entry.cap
 		}
 		floor, _ := openAIGatewayAIMDFloorAndStep(configured)
 		if currentCap > floor {
-			if entry.lastDecreaseAt.IsZero() || now.Before(entry.lastDecreaseAt) || now.Sub(entry.lastDecreaseAt) >= openAIGatewayAIMDDecreaseCooldown {
+			if entry.lastDecreaseAt.IsZero() || eventTime.Sub(entry.lastDecreaseAt) >= openAIGatewayAIMDDecreaseCooldown {
 				newCap := currentCap / 2
 				if newCap < floor {
 					newCap = floor
 				}
 				entry.cap = newCap
-				entry.lastDecreaseAt = now
-				entry.windowStart = now
+				entry.lastDecreaseAt = eventTime
+				entry.windowStart = eventTime
 				entry.windowCount = 0
 				if newCap < currentCap {
 					decision.CapChanged = true
@@ -243,9 +259,12 @@ func (s *openAIGatewayAIMDState) recordOverload(accountID int64, configured int,
 				}
 			}
 		} else {
-			// Already at floor; reset window so future bursts stay bounded.
+			// A burst at the floor still restarts the recovery cooldown.
 			entry.cap = floor
-			entry.windowStart = now
+			if entry.lastDecreaseAt.IsZero() || !eventTime.Before(entry.lastDecreaseAt) {
+				entry.lastDecreaseAt = eventTime
+			}
+			entry.windowStart = eventTime
 			entry.windowCount = 0
 		}
 	}
@@ -273,19 +292,34 @@ func (s *openAIGatewayAIMDState) recordSuccess(accountID int64, configured int, 
 		return openAIGatewayAIMDDecision{}
 	}
 
-	entry.windowCount = 0
-	entry.windowStart = time.Time{}
+	// A success timestamped before locking can arrive after a newer overload or
+	// cap transition; ignore stale successes predating the latest cap change.
+	if (!entry.lastDecreaseAt.IsZero() && now.Before(entry.lastDecreaseAt)) ||
+		(!entry.lastIncreaseAt.IsZero() && now.Before(entry.lastIncreaseAt)) {
+		return openAIGatewayAIMDDecision{}
+	}
+	if !entry.windowStart.IsZero() && now.Sub(entry.windowStart) >= openAIGatewayAIMDWindow {
+		entry.windowCount = 0
+		entry.windowStart = time.Time{}
+	}
 	entry.successStreak++
-	entry.lastTouched = now
+	if now.After(entry.lastTouched) {
+		entry.lastTouched = now
+	}
 
 	var decision openAIGatewayAIMDDecision
+	if entry.windowCount > 0 {
+		s.entries[accountID] = entry
+		return decision
+	}
 	if entry.cap <= 0 || (configured > 0 && entry.cap >= configured) {
 		delete(s.entries, accountID)
 		return decision
 	}
 
 	if entry.successStreak >= openAIGatewayAIMDSuccessesPerStep &&
-		(entry.lastIncreaseAt.IsZero() || now.Before(entry.lastIncreaseAt) || now.Sub(entry.lastIncreaseAt) >= openAIGatewayAIMDIncreaseInterval) {
+		(entry.lastDecreaseAt.IsZero() || now.Sub(entry.lastDecreaseAt) >= openAIGatewayAIMDRecoveryCooldown) &&
+		(entry.lastIncreaseAt.IsZero() || now.Sub(entry.lastIncreaseAt) >= openAIGatewayAIMDIncreaseInterval) {
 		_, step := openAIGatewayAIMDFloorAndStep(configured)
 		oldCap := entry.cap
 		newCap := entry.cap + step
