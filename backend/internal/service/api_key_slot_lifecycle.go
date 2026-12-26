@@ -16,6 +16,52 @@ type APIKeySlotRefreshCache interface {
 	RefreshAPIKeySlot(context.Context, int64, string) (bool, error)
 }
 
+// apiKeySlotRenewal mirrors inflightHoldRenewal: short requests finish before
+// the first refresh interval and cancel the timer in-place without spawning a
+// goroutine, allocating channels, or attaching to parent ctx.
+type apiKeySlotRenewal struct {
+	mu         sync.Mutex
+	timer      *time.Timer
+	stopped    bool
+	stop, done chan struct{}
+	deleted    atomic.Bool
+	cache      APIKeyConcurrencyCache
+	apiKeyID   int64
+	requestID  string
+}
+
+func (h *apiKeySlotRenewal) deleteOnce() {
+	if h.deleted.CompareAndSwap(false, true) {
+		releaseAPIKeySlot(h.cache, h.apiKeyID, h.requestID)
+	}
+}
+
+func (h *apiKeySlotRenewal) stopRenewal() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if !h.stopped {
+		h.stopped = true
+		if h.timer != nil {
+			h.timer.Stop()
+		}
+		if h.stop != nil {
+			close(h.stop)
+		}
+	}
+	done := h.done
+	h.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func (h *apiKeySlotRenewal) release() {
+	h.stopRenewal()
+	h.deleteOnce()
+}
+
 // keepAPIKeySlotState returns the full stop+delete release and a stop-only
 // pause used by the Live transfer: the stats-only member becomes the Live
 // member atomically, so the worker must be joined without deleting the
@@ -25,50 +71,65 @@ func keepAPIKeySlotState(ctx context.Context, cache APIKeyConcurrencyCache, apiK
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	var deleted atomic.Bool
-	deleteOnce := func() {
-		if deleted.CompareAndSwap(false, true) {
-			releaseAPIKeySlot(cache, apiKeyID, requestID)
-		}
+	h := &apiKeySlotRenewal{
+		cache:     cache,
+		apiKeyID:  apiKeyID,
+		requestID: requestID,
 	}
-	go func() {
-		defer close(done)
-		var ticks <-chan time.Time
-		refresh, ok := cache.(APIKeySlotRefreshCache)
-		if ok && refresh.APIKeySlotRefreshInterval() > 0 {
-			ticker := time.NewTicker(refresh.APIKeySlotRefreshInterval())
-			defer ticker.Stop()
-			ticks = ticker.C
+
+	refresh, ok := cache.(APIKeySlotRefreshCache)
+	if !ok {
+		return h.deleteOnce, noopRelease
+	}
+	interval := refresh.APIKeySlotRefreshInterval()
+	if interval <= 0 || ctx.Err() != nil {
+		return h.deleteOnce, noopRelease
+	}
+
+	h.mu.Lock()
+	h.timer = time.AfterFunc(interval, func() {
+		h.mu.Lock()
+		if h.stopped || ctx.Err() != nil {
+			h.mu.Unlock()
+			return
 		}
+		stop, done := make(chan struct{}), make(chan struct{})
+		h.stop, h.done = stop, done
+		h.mu.Unlock()
+		defer close(done)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
 		for {
 			select {
+			case <-stop:
+				return
 			case <-ctx.Done():
 				return
-			case <-ticks:
-				opCtx, stop := context.WithTimeout(ctx, 2*time.Second)
-				exists, err := refresh.RefreshAPIKeySlot(opCtx, apiKeyID, requestID)
-				stop()
-				if err != nil {
-					logger.LegacyPrintf("service.concurrency", "Warning: failed to refresh api key slot for %d (req=%s): %v", apiKeyID, requestID, err)
-				} else if !exists {
-					// A manually removed or expired member must never be recreated.
-					deleteOnce()
-					return
-				}
+			default:
+			}
+			opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			exists, err := refresh.RefreshAPIKeySlot(opCtx, apiKeyID, requestID)
+			cancel()
+			if err != nil {
+				logger.LegacyPrintf("service.concurrency", "Warning: failed to refresh api key slot for %d (req=%s): %v", apiKeyID, requestID, err)
+			} else if !exists {
+				// A manually removed or expired member must never be recreated.
+				h.deleteOnce()
+				return
+			}
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
 			}
 		}
-	}()
-	stopRenewal := sync.OnceFunc(func() {
-		cancel()
-		<-done
 	})
-	release = sync.OnceFunc(func() {
-		stopRenewal()
-		deleteOnce()
-	})
-	return release, stopRenewal
+	h.mu.Unlock()
+
+	return h.release, h.stopRenewal
 }
 
 func releaseAPIKeySlot(cache APIKeyConcurrencyCache, apiKeyID int64, requestID string) {

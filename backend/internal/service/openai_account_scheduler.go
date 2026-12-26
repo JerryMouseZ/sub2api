@@ -939,10 +939,17 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		}
 	}
 	if accountID <= 0 {
-		var err error
-		accountID, err = s.service.getStickySessionAccountID(ctx, req.GroupID, sessionHash)
-		observeOpenAIStickyBinding(ctx, req.GroupID, sessionHash, accountID, err)
-		if err != nil || accountID <= 0 {
+		if snapshot := openAIStickyBindingSnapshotFromContext(ctx, req.GroupID, sessionHash); snapshot != nil && snapshot.known {
+			accountID = snapshot.accountID
+		} else {
+			var err error
+			accountID, err = s.service.getStickySessionAccountID(ctx, req.GroupID, sessionHash)
+			observeOpenAIStickyBinding(ctx, req.GroupID, sessionHash, accountID, err)
+			if err != nil {
+				return nil, false, nil
+			}
+		}
+		if accountID <= 0 {
 			return nil, false, nil
 		}
 	}
@@ -985,7 +992,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	// A sticky binding created before BPS was enabled may still point at a
 	// native account. Do not let that old binding bypass the explicit BPS route
 	// while an eligible BPS account is available for this model.
-	if !openAIAgentRecoveryBound(ctx) && req.Platform == PlatformOpenAI && strings.TrimSpace(req.RequestedModel) != "" && !account.IsExcelBPSEnabledForModel(req.RequestedModel) && !s.service.balancesPriorityProtocols(req) {
+	if !openAIAgentRecoveryBound(ctx) && req.Platform == PlatformOpenAI && strings.TrimSpace(req.RequestedModel) != "" && !account.IsExcelBPSEnabledForModel(req.RequestedModel) && !s.service.balancesPriorityProtocols(req) && s.service.excelBPSGloballyEnabled(ctx) {
 		if candidates, listErr := s.service.listSchedulableAccountsForRequest(ctx, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.ExcludedIDs); listErr == nil {
 			for i := range candidates {
 				if candidates[i].ID != account.ID && candidates[i].IsExcelBPSEnabledForModel(req.RequestedModel) {
@@ -1006,22 +1013,22 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 			return nil, false, nil
 		}
 	}
-	// Free-tier soft gate: sticky session must not pin an over-quota free OAuth account.
-	// Admin QueryQuota / import probes do not use this path.
-	if account != nil && len(s.filterGrokFreeQuotaAccounts(ctx, []Account{*account})) == 0 {
-		clearBinding()
-		return nil, false, nil
-	}
-	// Team+model cool: sticky must not pin a sibling under the same team 429 window.
-	now := time.Now()
-	upstreamModel := canonicalOpenAIAccountSchedulingModel(account, req.RequestedModel)
-	if account != nil && isGrokTeamModelRateLimited(account, upstreamModel, now) {
-		clearBinding()
-		return nil, false, nil
-	}
-	if account != nil && isGrokModelQuotaBlocked(account.ID, upstreamModel, now) {
-		clearBinding()
-		return nil, false, nil
+	// Free-tier soft gate & Grok team/model cooldowns only apply to Grok accounts.
+	if account != nil && account.IsGrok() {
+		if len(s.filterGrokFreeQuotaAccounts(ctx, []Account{*account})) == 0 {
+			clearBinding()
+			return nil, false, nil
+		}
+		now := time.Now()
+		upstreamModel := canonicalOpenAIAccountSchedulingModel(account, req.RequestedModel)
+		if isGrokTeamModelRateLimited(account, upstreamModel, now) {
+			clearBinding()
+			return nil, false, nil
+		}
+		if isGrokModelQuotaBlocked(account.ID, upstreamModel, now) {
+			clearBinding()
+			return nil, false, nil
+		}
 	}
 	if !req.PreserveStickyBinding && s.service.openAICodexTicketShouldYieldSticky(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.ExcludedIDs) {
 		clearBinding()

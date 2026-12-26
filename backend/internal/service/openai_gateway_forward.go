@@ -144,7 +144,23 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if err := s.checkDeepSeekChatBridge(ctx, c, account, body, APIProtocolResponses, ""); err != nil {
 		return nil, rejectGatewayRequest(c, writeResponsesError, err.Error(), err)
 	}
-	ctx = s.withOAuth429Routing(ctx, gjson.GetBytes(body, "model").String(), IsOpenAIResponsesCompactPath(c))
+	var cachedModelBody []byte
+	var cachedBodyModel string
+	var cachedTicketModel string
+	bodyModel := func(b []byte) string {
+		if len(b) == len(cachedModelBody) && (len(b) == 0 || &b[0] == &cachedModelBody[0]) {
+			return cachedBodyModel
+		}
+		cachedModelBody = b
+		cachedBodyModel = gjson.GetBytes(b, "model").String()
+		cachedTicketModel = normalizeOpenAICodexTicketModel(cachedBodyModel)
+		return cachedBodyModel
+	}
+	bodyTicketModel := func(b []byte) string {
+		_ = bodyModel(b)
+		return cachedTicketModel
+	}
+	ctx = s.withOAuth429Routing(ctx, bodyModel(body), IsOpenAIResponsesCompactPath(c))
 	preparedCtx, preparedBody, prepareErr := s.prepareOpenAIAgentOAuthReplayForTransport(ctx, account, body, GetOpenAIClientTransport(c) != OpenAIClientTransportWS)
 	if prepareErr != nil {
 		return nil, prepareErr
@@ -157,7 +173,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			s.attributeRegionalConnectionResult(ctx, c, account, result)
 		}
 	}()
-	admittedCtx, admissionErr := s.beginPriorityLatencyTurn(ctx, c, account, gjson.GetBytes(body, "model").String())
+	admittedCtx, admissionErr := s.beginPriorityLatencyTurn(ctx, c, account, bodyModel(body))
 	if admissionErr != nil {
 		return nil, admissionErr
 	}
@@ -167,7 +183,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		endpoint += "/compact"
 	}
 	ctx = WithObservationRequestEffort(ctx, body)
-	ctx, errorScope := withPriorityAttemptScope(ctx, gjson.GetBytes(body, "model").String(), endpoint)
+	ctx, errorScope := withPriorityAttemptScope(ctx, bodyModel(body), endpoint)
 	defer func() { errorScope.finish(result) }()
 	ctx = s.withOpenAIHTTPBudget(ctx, c)
 	var finishMeter func(*OpenAIForwardResult, error) error
@@ -184,7 +200,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if r := openAIAgentRecoveryFromContext(ctx); r == nil || !r.omittedHistory {
 		body = s.normalizeRequestTimezone(ctx, account, body, "http")
 	}
-	if astraSchedulingAppliesToRequest(s.cfg.AstraRouting(ctx), account, gjson.GetBytes(body, "model").String(), getOpenAIGroupIDFromContext(c)) {
+	if astraSchedulingAppliesToRequest(s.cfg.AstraRouting(ctx), account, bodyModel(body), getOpenAIGroupIDFromContext(c)) {
 		if err := s.checkAstraSchedulingRoute(ctx, account); err != nil {
 			return nil, err
 		}
@@ -205,9 +221,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// Apply account admission here and check the actual per-turn payload below.
 	var latest *Account
 	if openaivideo.File(ctx) != nil {
-		latest, admissionErr = s.admitOpenAITurn(ctx, c, account, extractOpenAICodexTicketModel(body))
+		latest, admissionErr = s.admitOpenAITurn(ctx, c, account, bodyTicketModel(body))
 	} else {
-		latest, admissionErr = s.admitOpenAITurn(ctx, c, account, extractOpenAICodexTicketModel(body), body)
+		latest, admissionErr = s.admitOpenAITurn(ctx, c, account, bodyTicketModel(body), body)
 	}
 	if admissionErr != nil {
 		if errors.Is(admissionErr, errExcelOAuthRouteUnavailable) {
@@ -215,7 +231,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		return nil, markOpenAIInitialAdmissionError(admissionErr)
 	}
-	account = openAIAccountForModelProtocol(latest, gjson.GetBytes(body, "model").String())
+	account = openAIAccountForModelProtocol(latest, bodyModel(body))
 	body = normalizeQwenRequestEffort(account, body, "", "reasoning.effort")
 	if err := CheckUpstreamModeration(ctx, c, account); err != nil {
 		return nil, err
@@ -249,7 +265,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		body = filtered
 	}
 	if account.IsOpenAI() {
-		requested := gjson.GetBytes(body, "model").String()
+		requested := bodyModel(body)
 		compact := isOpenAIResponsesCompactPath(c) && !shouldForwardOpenAIResponsesViaRawChatCompletions(account)
 		model := resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
 		if compact {
@@ -311,16 +327,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	restrictionResult := s.detectCodexClientRestriction(c, account, body)
 	apiKeyID := getAPIKeyIDFromContext(c)
-	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
+	rawWSDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
 	// 仅允许 WS 入站请求走 WS 上游，避免出现 HTTP -> WS 协议混用。
-	wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
+	wsDecision := resolveOpenAIWSDecisionByClientTransport(rawWSDecision, GetOpenAIClientTransport(c))
 	// 执行作用域必须取自客户端原始身份：后面的账号 namespace 改写与指纹收敛会改掉
 	// 请求体里的 client_metadata / prompt_cache_key，用改写后的值取键会让不同会话
 	// 落到同一个键，也会与 WS 接入路径按原始报文算出的键对不上。
 	// 仅在真正走 WSv2 上游时解析作用域，避免 HTTP 路径反复扫描大请求体。
 	var wsExecutionScope string
 	if wsDecision.Transport == OpenAIUpstreamTransportResponsesWebsocketV2 ||
-		s.resolveOpenAIHTTPWSSSEDecision(c, account, body, s.getOpenAIWSProtocolResolver().Resolve(account)).Transport == OpenAIUpstreamTransportResponsesWebsocketV2 {
+		s.resolveOpenAIHTTPWSSSEDecision(c, account, body, rawWSDecision).Transport == OpenAIUpstreamTransportResponsesWebsocketV2 {
 		wsExecutionScope, _ = resolveOpenAIWSExecutionScope(c, body, apiKeyID)
 	}
 	logCodexCLIOnlyDetection(ctx, c, account, apiKeyID, restrictionResult, body)
@@ -335,7 +351,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, errors.New("codex_cli_only restriction: only codex official clients are allowed")
 	}
 
-	modelForBPS := gjson.GetBytes(body, "model").String()
+	modelForBPS := bodyModel(body)
 	if err := s.checkControlledRoute(ctx, c, account, modelForBPS); err != nil {
 		return nil, err
 	}
@@ -1613,7 +1629,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// Preparation can outlive a pause, group revocation or credential
 		// change. Admit the actual outbound payload anew on every attempt.
 		var attempt openAIForwardAttempt
-		latest, admissionErr := s.admitOpenAIForwardTurn(ctx, c, account, extractOpenAICodexTicketModel(body), &attempt, body)
+		latest, admissionErr := s.admitOpenAIForwardTurn(ctx, c, account, bodyTicketModel(body), &attempt, body)
 		if admissionErr != nil {
 			return nil, admissionErr
 		}
@@ -1652,7 +1668,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 
 		// Send request
-		if err := s.applyOpenAICodexTicket(ctx, account, extractOpenAICodexTicketModel(body), upstreamReq.Header); err != nil {
+		if err := s.applyOpenAICodexTicket(ctx, account, bodyTicketModel(body), upstreamReq.Header); err != nil {
 			if headerGuard != nil {
 				headerGuard.close()
 			}
