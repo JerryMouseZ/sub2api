@@ -570,6 +570,7 @@ func usageRecordContext(parent context.Context, base context.Context) context.Co
 	if requestID, _ := parent.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 		base = context.WithValue(base, ctxkey.RequestID, strings.TrimSpace(requestID))
 	}
+	base = service.WithInflightReservation(base, service.InflightReservationFromContext(parent))
 	return service.CopyTeamRequestContext(parent, requesttiming.With(base, requesttiming.From(parent)))
 }
 
@@ -1642,8 +1643,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 			sessionID := service.ExtractOpenAIClientSessionID(c, sessionHashBody)
 			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
+			usageFields := clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, res.UpstreamModel)
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
-				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
+				if err := h.gatewayService.RecordUsage(service.WithAsyncDurableWalletSettlement(ctx), &service.OpenAIRecordUsageInput{
 					Result:             res,
 					APIKey:             apiKey,
 					User:               apiKey.User,
@@ -1657,7 +1659,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					APIKeyService:      h.apiKeyService,
 					QuotaPlatform:      quotaPlatform,
 					SessionID:          sessionID,
-					ChannelUsageFields: clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, res.UpstreamModel),
+					ChannelUsageFields: usageFields,
 					PricingAt:          pricingAt,
 					CyberBlocked:       cyberBlocked,
 					NativeCompactionV2: nativeV2,
@@ -1876,6 +1878,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 		h.gatewayService.ObserveGroupAntiDistillationUsage(c.Request.Context(), apiKey, account, result, time.Time{}, sessionHashBody)
 
+		// Upstream response is already delivered; release user/key/image slots
+		// before staging durable usage so billing I/O never extends slot hold time.
+		if imageReleaseFunc != nil {
+			imageReleaseFunc()
+		}
+		if userReleaseFunc != nil {
+			userReleaseFunc()
+		}
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
 		submitResponsesUsage(result)
 		reqLog.Debug("openai.request_completed",

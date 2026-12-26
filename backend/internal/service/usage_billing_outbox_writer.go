@@ -17,6 +17,11 @@ const (
 	pgWritersPerLane = 2
 	pgCoalesceLimit  = outboxBatchLimit
 	pgBatchWait      = 2 * time.Millisecond
+
+	pgAsyncSettleWorkers     = 128
+	pgAsyncSettleQueueSize   = 8192
+	sqliteAsyncSettleWorkers = 8
+	sqliteAsyncSettleQueue   = 512
 )
 
 // Senders transfer immutable data, never pointers into the caller's usage log.
@@ -40,6 +45,10 @@ type outboxWriter struct {
 	inCollectSem                      chan struct{}
 	transCollectSem                   chan struct{}
 	stopped                           chan struct{}
+	settleMu                          sync.RWMutex
+	settleClosed                      bool
+	settleCh                          chan func()
+	settleWg                          sync.WaitGroup
 	closeOnce                         sync.Once
 	closeErr                          error
 	transactions, operations, largest atomic.Uint64
@@ -58,11 +67,47 @@ func (o *usageOutbox) startWriter() {
 			w.pgWorkers.Go(func() { o.writePostgresLoop(w.in, w.inCollectSem) })
 			w.pgWorkers.Go(func() { o.writePostgresLoop(w.transitions, w.transCollectSem) })
 		}
+		w.startSettleWorkers(pgAsyncSettleWorkers, pgAsyncSettleQueueSize)
 		return
 	}
 	w.in = make(chan *outboxWrite)
 	w.stopped = make(chan struct{})
 	go o.writeLoop()
+	w.startSettleWorkers(sqliteAsyncSettleWorkers, sqliteAsyncSettleQueue)
+}
+
+func (w *outboxWriter) startSettleWorkers(workers, queueSize int) {
+	if workers <= 0 || queueSize <= 0 {
+		return
+	}
+	w.settleCh = make(chan func(), queueSize)
+	for range workers {
+		w.settleWg.Go(func() {
+			for fn := range w.settleCh {
+				fn()
+			}
+		})
+	}
+}
+
+func (o *usageOutbox) enqueueSettlement(fn func()) bool {
+	if o == nil || fn == nil {
+		return false
+	}
+	w := &o.writer
+	w.settleMu.RLock()
+	if w.settleClosed || w.settleCh == nil {
+		w.settleMu.RUnlock()
+		return false
+	}
+	select {
+	case w.settleCh <- fn:
+		w.settleMu.RUnlock()
+		return true
+	default:
+		w.settleMu.RUnlock()
+		return false
+	}
 }
 
 // No unbounded in-memory queue. Before handoff the caller can time out; after
@@ -199,6 +244,14 @@ func (o *usageOutbox) close() error {
 	currentWalletJournal.CompareAndSwap(o, nil)
 	w := &o.writer
 	w.closeOnce.Do(func() {
+		w.settleMu.Lock()
+		if !w.settleClosed && w.settleCh != nil {
+			w.settleClosed = true
+			close(w.settleCh)
+		}
+		w.settleMu.Unlock()
+		w.settleWg.Wait()
+
 		w.mu.Lock()
 		w.closed = true
 		close(w.in)

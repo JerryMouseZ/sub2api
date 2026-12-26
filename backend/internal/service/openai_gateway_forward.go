@@ -1641,6 +1641,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return nil, err
 		}
+		if latest != nil {
+			upstreamReq = upstreamReq.WithContext(withPreSendGatewayAdmitted(upstreamReq.Context(), account.ID))
+		}
 
 		// Get proxy URL
 		proxyURL := ""

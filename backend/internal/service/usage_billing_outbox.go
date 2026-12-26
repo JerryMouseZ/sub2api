@@ -320,6 +320,114 @@ func (r *upstreamUsageBillingLanes) ApplyUsage(ctx context.Context, cmd *UsageBi
 	return rec, nil
 }
 
+type asyncDurableWalletSettlementKey struct{}
+
+// WithAsyncDurableWalletSettlement opts an HTTP handler call into synchronous
+// durable journal staging (~2-5ms) followed by bounded asynchronous settlement
+// so chunked HTTP EOF and concurrency slots do not wait on wallet batch commits.
+func WithAsyncDurableWalletSettlement(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, asyncDurableWalletSettlementKey{}, true)
+}
+
+func asyncDurableWalletSettlementEnabled(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, _ := ctx.Value(asyncDurableWalletSettlementKey{}).(bool)
+	return enabled
+}
+
+// ApplyUsageAsync synchronously commits the durable journal ticket (PG primary
+// or SQLite fallback) and then hands settlement to the bounded outbox worker
+// pool. If the pool is full or closing, it settles inline before returning.
+func (r *upstreamUsageBillingLanes) ApplyUsageAsync(
+	ctx context.Context,
+	cmd *UsageBillingCommand,
+	u *UsageLog,
+	onSettled func(context.Context, *UsageBillingRecovery, error),
+) (*UsageBillingRecovery, bool, error) {
+	if !asyncDurableWalletSettlementEnabled(ctx) || !ordinaryWalletUsage(cmd, u) || (r.primary == nil && r.outbox == nil) {
+		rec, err := r.ApplyUsage(ctx, cmd, u)
+		return rec, false, err
+	}
+	var storageErr error
+	if pg := r.primary; pg != nil {
+		id, err := pg.stage(ctx, cmd, u)
+		if err == nil {
+			return dispatchOrSettleJournalTicket(ctx, pg.pg, pg, id, cmd, u, onSettled)
+		}
+		if isTicketConflict(err) {
+			return nil, false, AtBillingStage(BillingStageOutbox, err)
+		}
+		pg.storageError(err)
+		storageErr = err
+	}
+	if local := r.outbox; local != nil {
+		id, err := local.stage(ctx, cmd, u)
+		if err == nil {
+			if r.primary != nil {
+				r.primary.fallbacks.Add(1)
+			}
+			return dispatchOrSettleJournalTicket(ctx, r.UsageSettlementRepository, local, id, cmd, u, onSettled)
+		}
+		if isTicketConflict(err) {
+			return nil, false, AtBillingStage(BillingStageOutbox, err)
+		}
+		local.storageError(err)
+		storageErr = errors.Join(storageErr, err)
+	}
+	rec, err := r.UsageSettlementRepository.ApplyUsage(ctx, cmd, u)
+	if err != nil {
+		return nil, false, errors.Join(err, AtBillingStage(BillingStageOutbox, storageErr))
+	}
+	return rec, false, nil
+}
+
+func dispatchOrSettleJournalTicket(
+	ctx context.Context,
+	repo UsageSettlementRepository,
+	o *usageOutbox,
+	id int64,
+	cmd *UsageBillingCommand,
+	u *UsageLog,
+	onSettled func(context.Context, *UsageBillingRecovery, error),
+) (*UsageBillingRecovery, bool, error) {
+	// Keep the inflight balance reservation alive until the settlement commit
+	// replaces it with billing_balance_pending / users.balance.
+	inflight := InflightReservationFromContext(ctx)
+	holdInflight := inflight.Acquire()
+	cmdCopy := *cmd
+	usageCopy := *u
+	queued := o.enqueueSettlement(func() {
+		settled := false
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				inflight.HoldUntilExpiry()
+				logger.LegacyPrintf("usage_billing.outbox", "async wallet settlement panic recovered (ticket=%d): %v", id, recovered)
+			} else if !settled {
+				inflight.HoldUntilExpiry()
+			}
+			holdInflight()
+		}()
+		settleCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		rec, err := settleJournalTicket(settleCtx, repo, o, id, &cmdCopy, &usageCopy)
+		settled = err == nil && rec != nil && rec.Settled
+		if onSettled != nil {
+			onSettled(settleCtx, rec, err)
+		}
+	})
+	if queued {
+		return nil, true, nil
+	}
+	holdInflight()
+	rec, err := settleJournalTicket(ctx, repo, o, id, cmd, u)
+	return rec, false, err
+}
+
 func isTicketConflict(err error) bool {
 	return errors.Is(err, ErrUsageBillingRequestConflict) || errors.Is(err, ErrUsageBillingOutcomeUnknown)
 }

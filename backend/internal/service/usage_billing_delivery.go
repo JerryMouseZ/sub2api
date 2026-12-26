@@ -7,6 +7,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"go.uber.org/zap"
 )
 
 var ErrUsageBillingOutcomeUnknown = errors.New("usage billing outcome is unknown; durable state must be checked")
@@ -105,6 +106,10 @@ func invalidateDurableUsageBilling(ctx context.Context, recovered *UsageBillingR
 	return err
 }
 
+type asyncWalletSettlementRepository interface {
+	ApplyUsageAsync(context.Context, *UsageBillingCommand, *UsageLog, func(context.Context, *UsageBillingRecovery, error)) (*UsageBillingRecovery, bool, error)
+}
+
 func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepository, cmd *UsageBillingCommand, usage *UsageLog, p *postUsageBillingParams, deps *billingDeps) (bool, error) {
 	receipt, _ := ctx.Value(imageBillingReceiptKey{}).(*ImageBillingReceipt)
 	var recovered *UsageBillingRecovery
@@ -113,8 +118,44 @@ func applyDurableUsageBilling(ctx context.Context, repo DurableUsageBillingRepos
 	key := UsageBillingEventKey{RequestID: cmd.RequestID, APIKeyID: cmd.APIKeyID}
 	direct, upstream := repo.(UsageSettlementRepository)
 	if upstream {
-		recovered, err = direct.ApplyUsage(ctx, cmd, usage)
-		created = recovered != nil && recovered.Result.Applied
+		if receipt == nil && ctx.Value(probePenaltyResultKey{}) == nil && asyncDurableWalletSettlementEnabled(ctx) {
+			if asyncRepo, ok := repo.(asyncWalletSettlementRepository); ok {
+				postParams := *p
+				var queued bool
+				recovered, queued, err = asyncRepo.ApplyUsageAsync(ctx, cmd, usage, func(settleCtx context.Context, rec *UsageBillingRecovery, settleErr error) {
+					if settleErr != nil {
+						logger.L().With(
+							zap.String("component", "service.usage_billing.async"),
+							zap.Int64("user_id", cmd.UserID),
+							zap.Int64("api_key_id", cmd.APIKeyID),
+							zap.Int64("account_id", cmd.AccountID),
+						).With(UsageBillingFailureFields(settleCtx, settleErr)...).Error("usage_billing.async_settlement_failed", zap.Error(settleErr))
+						return
+					}
+					if rec != nil && rec.Result.Applied {
+						if rec.Result.APIKeyQuotaExhausted && postParams.APIKey != nil {
+							if auth, ok := postParams.APIKeyService.(apiKeyAuthCacheInvalidator); ok {
+								auth.InvalidateAuthCacheByKey(settleCtx, postParams.APIKey.Key)
+							}
+						}
+						finalizePostUsageBilling(settleCtx, &postParams, deps, &rec.Result)
+					}
+				})
+				if err != nil {
+					return false, err
+				}
+				if queued {
+					return true, nil
+				}
+				created = recovered != nil && recovered.Result.Applied
+			} else {
+				recovered, err = direct.ApplyUsage(ctx, cmd, usage)
+				created = recovered != nil && recovered.Result.Applied
+			}
+		} else {
+			recovered, err = direct.ApplyUsage(ctx, cmd, usage)
+			created = recovered != nil && recovered.Result.Applied
+		}
 	} else {
 		if stager, ok := repo.(imageBillingStageRepository); receipt != nil && ok {
 			created, err = stager.StageUsageBillingForReceipt(ctx, cmd, usage)
