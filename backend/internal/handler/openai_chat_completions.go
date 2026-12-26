@@ -461,7 +461,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			// provenance before the worker path takes ownership of the task.
 			usageFields := clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, res.UpstreamModel)
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
-				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
+				if err := h.gatewayService.RecordUsage(service.WithAsyncDurableWalletSettlement(ctx), &service.OpenAIRecordUsageInput{
 					Result:             res,
 					APIKey:             apiKey,
 					User:               apiKey.User,
