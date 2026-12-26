@@ -3571,9 +3571,13 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 		}
 	}
 	if success {
+		now := time.Now()
 		s.openaiOAuth429RetryStartedAt.Delete(accountID)
 		s.clearOpenAIAccountModelTransientState(accountID, normalizeOpenAIAccountModelTransientModel(model))
-		s.recordOpenAIOAuth429AIMDSuccess(account, time.Now())
+		s.recordOpenAIOAuth429AIMDSuccess(account, now)
+		s.recordOpenAIGatewayAIMDSuccess(account, now)
+	} else if len(observedErr) > 0 && observedErr[0] != nil {
+		s.recordOpenAIGatewayAIMDFailure(account, observedErr[0], time.Now())
 	}
 	scheduler := s.getOpenAIAccountScheduler(context.Background(), s.prioritySchedulingRuntimeConfig().Enabled)
 	if scheduler == nil {
@@ -3586,7 +3590,11 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 // ObserveOpenAIAccountHealthFailure records failures that cannot reach the
 // scheduler-result path, for example after semantic response bytes were sent.
 func (s *OpenAIGatewayService) ObserveOpenAIAccountHealthFailure(ctx context.Context, account *Account, observedErr error) bool {
-	if s == nil || s.rateLimitService == nil || account == nil || observedErr == nil || errors.Is(observedErr, ErrOpenAIWSModelUnavailable) || isGrokRequestScopedFailure(observedErr) || IsUpstreamModerationDenied(observedErr) {
+	if s == nil || account == nil || observedErr == nil || errors.Is(observedErr, ErrOpenAIWSModelUnavailable) || isGrokRequestScopedFailure(observedErr) || IsUpstreamModerationDenied(observedErr) {
+		return false
+	}
+	s.recordOpenAIGatewayAIMDFailure(account, observedErr, time.Now())
+	if s.rateLimitService == nil {
 		return false
 	}
 	return s.rateLimitService.ObserveOpenAIAPIKeyHealthFailure(ctx, account, observedErr)

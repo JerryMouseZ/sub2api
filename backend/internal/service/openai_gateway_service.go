@@ -631,6 +631,7 @@ type OpenAIGatewayService struct {
 	openaiWSPassthroughDialerOnce  sync.Once
 	openaiModelTransientOnce       sync.Once
 	openaiOAuth429AIMDOnce         sync.Once
+	openaiGatewayAIMDOnce          sync.Once
 	agentIdentityTaskMu            sync.Mutex
 	openaiWSPool                   *openAIWSConnPool
 	openaiWSStateStore             OpenAIWSStateStore
@@ -640,6 +641,7 @@ type OpenAIGatewayService struct {
 	openaiAccountStats             *openAIAccountRuntimeStats
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiOAuth429AIMD             *openAIOAuth429AIMDState
+	openaiGatewayAIMD              *openAIGatewayAIMDState
 	openaiVideoStore               *openaivideo.Store
 	openaiVideoOptInCache          openAIVideoGroupOptInCache
 	mediaCapabilities              openAIMediaCapabilityCache

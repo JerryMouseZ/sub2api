@@ -542,6 +542,7 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
 	s.clearOpenAIOAuth429AIMD(accountID)
+	s.clearOpenAIGatewayAIMD(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
@@ -582,9 +583,22 @@ func (s *OpenAIGatewayService) getOpenAIOAuth429AIMDState() *openAIOAuth429AIMDS
 	return s.openaiOAuth429AIMD
 }
 
+func (s *OpenAIGatewayService) getOpenAIGatewayAIMDState() *openAIGatewayAIMDState {
+	if s == nil {
+		return nil
+	}
+	s.openaiGatewayAIMDOnce.Do(func() {
+		if s.openaiGatewayAIMD == nil {
+			s.openaiGatewayAIMD = newOpenAIGatewayAIMDState(openAIGatewayAIMDDefaultMaxEntries)
+		}
+	})
+	return s.openaiGatewayAIMD
+}
+
 // EffectiveOpenAIAccountConcurrency returns the runtime concurrency cap for
 // account after applying in-memory AIMD throttling for OpenAI OAuth transient
-// 429 bursts. Non-OAuth or unthrottled accounts return account.Concurrency.
+// 429 bursts and gateway/apikey/upstream overload storms. Unthrottled accounts
+// return account.Concurrency.
 func (s *OpenAIGatewayService) EffectiveOpenAIAccountConcurrency(account *Account) int {
 	return s.effectiveOpenAIAccountConcurrency(account)
 }
@@ -593,14 +607,81 @@ func (s *OpenAIGatewayService) effectiveOpenAIAccountConcurrency(account *Accoun
 	if account == nil {
 		return 0
 	}
-	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() || account.Concurrency <= openAIOAuth429AIMDMinConcurrency {
+	if s == nil || account.IsShadow() || account.Concurrency <= openAIOAuth429AIMDMinConcurrency {
 		return account.Concurrency
 	}
-	state := s.getOpenAIOAuth429AIMDState()
+	if isOpenAIOAuthAccount(account) {
+		state := s.getOpenAIOAuth429AIMDState()
+		if state == nil {
+			return account.Concurrency
+		}
+		return state.effectiveConcurrency(account.ID, account.Concurrency, time.Now())
+	}
+	if isOpenAIGatewayAdaptiveConcurrencyAccount(account) {
+		state := s.getOpenAIGatewayAIMDState()
+		if state == nil {
+			return account.Concurrency
+		}
+		return state.effectiveConcurrency(account.ID, account.Concurrency, time.Now())
+	}
+	return account.Concurrency
+}
+
+func (s *OpenAIGatewayService) recordOpenAIGatewayAIMDFailure(account *Account, observedErr error, now time.Time) openAIGatewayAIMDDecision {
+	if s == nil || !isOpenAIGatewayAdaptiveConcurrencyAccount(account) || account.Concurrency <= openAIGatewayAIMDMinConcurrency {
+		return openAIGatewayAIMDDecision{}
+	}
+	reason, ok := classifyOpenAIGatewayOverloadError(observedErr)
+	if !ok {
+		return openAIGatewayAIMDDecision{}
+	}
+	state := s.getOpenAIGatewayAIMDState()
 	if state == nil {
-		return account.Concurrency
+		return openAIGatewayAIMDDecision{}
 	}
-	return state.effectiveConcurrency(account.ID, account.Concurrency, time.Now())
+	decision := state.recordOverload(account.ID, account.Concurrency, now)
+	if decision.CapChanged {
+		slog.Warn("openai_gateway_aimd_throttled",
+			"account_id", account.ID,
+			"account_type", account.Type,
+			"reason", reason,
+			"configured_concurrency", account.Concurrency,
+			"old_cap", decision.OldCap,
+			"new_cap", decision.NewCap,
+		)
+	}
+	return decision
+}
+
+func (s *OpenAIGatewayService) recordOpenAIGatewayAIMDSuccess(account *Account, now time.Time) {
+	if s == nil || !isOpenAIGatewayAdaptiveConcurrencyAccount(account) || account.Concurrency <= openAIGatewayAIMDMinConcurrency {
+		return
+	}
+	state := s.getOpenAIGatewayAIMDState()
+	if state == nil {
+		return
+	}
+	decision := state.recordSuccess(account.ID, account.Concurrency, now)
+	if decision.CapChanged {
+		slog.Info("openai_gateway_aimd_recovered",
+			"account_id", account.ID,
+			"account_type", account.Type,
+			"configured_concurrency", account.Concurrency,
+			"old_cap", decision.OldCap,
+			"new_cap", decision.NewCap,
+		)
+	}
+}
+
+func (s *OpenAIGatewayService) clearOpenAIGatewayAIMD(accountID int64) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	state := s.getOpenAIGatewayAIMDState()
+	if state == nil {
+		return
+	}
+	state.clear(accountID)
 }
 
 func (s *OpenAIGatewayService) recordOpenAIOAuth429AIMDFailure(account *Account, now time.Time) openAIOAuth429AIMDDecision {
@@ -801,6 +882,7 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
 	s.clearOpenAIOAuth429AIMD(accountID)
+	s.clearOpenAIGatewayAIMD(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
