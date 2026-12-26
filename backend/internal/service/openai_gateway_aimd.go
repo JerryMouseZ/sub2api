@@ -12,14 +12,20 @@ import (
 
 const (
 	openAIGatewayAIMDWindow            = 15 * time.Second
-	openAIGatewayAIMDMinThrottleCount  = 3
+	openAIGatewayAIMDMinThrottleCount  = 5
+	openAIGatewayAIMDMinErrorRatePct   = 15
+	openAIGatewayAIMDRecoveryMaxErrPct = 5
+	openAIGatewayAIMDDecreaseNum       = 7
+	openAIGatewayAIMDDecreaseDen       = 10
 	openAIGatewayAIMDDecreaseCooldown  = 10 * time.Second
 	openAIGatewayAIMDRecoveryCooldown  = 30 * time.Second
 	openAIGatewayAIMDIncreaseInterval  = 30 * time.Second
 	openAIGatewayAIMDSuccessesPerStep  = 50
-	openAIGatewayAIMDMinHighCapFloor   = 10
-	openAIGatewayAIMDHighCapThreshold  = 20
-	openAIGatewayAIMDFloorDivisor      = 20
+	openAIGatewayAIMDMinHighCapFloor   = 20
+	openAIGatewayAIMDHighCapThreshold  = 40
+	openAIGatewayAIMDFloorDivisor      = 5
+	openAIGatewayAIMDStepDivisor       = 10
+	openAIGatewayAIMDMinHighCapStep    = 10
 	openAIGatewayAIMDMinConcurrency    = 1
 	openAIGatewayAIMDIdleTTL           = 30 * time.Minute
 	openAIGatewayAIMDDefaultMaxEntries = 4096
@@ -29,6 +35,7 @@ type openAIGatewayAIMDEntry struct {
 	cap            int // 0 means not throttled (use configured concurrency)
 	windowStart    time.Time
 	windowCount    int
+	windowSuccess  int
 	lastDecreaseAt time.Time
 	lastIncreaseAt time.Time
 	successStreak  int
@@ -157,7 +164,14 @@ func openAIGatewayAIMDFloorAndStep(configured int) (floor, step int) {
 		if floor > configured {
 			floor = configured
 		}
-		return floor, floor
+		step = configured / openAIGatewayAIMDStepDivisor
+		if step < openAIGatewayAIMDMinHighCapStep {
+			step = openAIGatewayAIMDMinHighCapStep
+		}
+		if step > configured {
+			step = configured
+		}
+		return floor, step
 	}
 	floor = configured / 4
 	if floor < openAIGatewayAIMDMinConcurrency {
@@ -224,6 +238,7 @@ func (s *openAIGatewayAIMDState) recordOverload(accountID int64, configured int,
 	if entry.windowStart.IsZero() || now.Sub(entry.windowStart) >= openAIGatewayAIMDWindow {
 		entry.windowStart = now
 		entry.windowCount = 0
+		entry.windowSuccess = 0
 	}
 	entry.windowCount++
 	entry.successStreak = 0
@@ -232,7 +247,10 @@ func (s *openAIGatewayAIMDState) recordOverload(accountID int64, configured int,
 	}
 
 	var decision openAIGatewayAIMDDecision
-	if entry.windowCount >= openAIGatewayAIMDMinThrottleCount {
+	windowTotal := entry.windowCount + entry.windowSuccess
+	overloadRateExceeded := entry.windowCount >= openAIGatewayAIMDMinThrottleCount &&
+		entry.windowCount*100 >= windowTotal*openAIGatewayAIMDMinErrorRatePct
+	if overloadRateExceeded {
 		eventTime := now
 		if !entry.lastTouched.IsZero() && eventTime.Before(entry.lastTouched) {
 			eventTime = entry.lastTouched
@@ -244,7 +262,10 @@ func (s *openAIGatewayAIMDState) recordOverload(accountID int64, configured int,
 		floor, _ := openAIGatewayAIMDFloorAndStep(configured)
 		if currentCap > floor {
 			if entry.lastDecreaseAt.IsZero() || eventTime.Sub(entry.lastDecreaseAt) >= openAIGatewayAIMDDecreaseCooldown {
-				newCap := currentCap / 2
+				newCap := (currentCap * openAIGatewayAIMDDecreaseNum) / openAIGatewayAIMDDecreaseDen
+				if newCap >= currentCap {
+					newCap = currentCap - 1
+				}
 				if newCap < floor {
 					newCap = floor
 				}
@@ -252,6 +273,7 @@ func (s *openAIGatewayAIMDState) recordOverload(accountID int64, configured int,
 				entry.lastDecreaseAt = eventTime
 				entry.windowStart = eventTime
 				entry.windowCount = 0
+				entry.windowSuccess = 0
 				if newCap < currentCap {
 					decision.CapChanged = true
 					decision.OldCap = currentCap
@@ -266,6 +288,7 @@ func (s *openAIGatewayAIMDState) recordOverload(accountID int64, configured int,
 			}
 			entry.windowStart = eventTime
 			entry.windowCount = 0
+			entry.windowSuccess = 0
 		}
 	}
 
@@ -300,7 +323,10 @@ func (s *openAIGatewayAIMDState) recordSuccess(accountID int64, configured int, 
 	}
 	if !entry.windowStart.IsZero() && now.Sub(entry.windowStart) >= openAIGatewayAIMDWindow {
 		entry.windowCount = 0
+		entry.windowSuccess = 0
 		entry.windowStart = time.Time{}
+	} else if !entry.windowStart.IsZero() && !now.Before(entry.windowStart) {
+		entry.windowSuccess++
 	}
 	entry.successStreak++
 	if now.After(entry.lastTouched) {
@@ -308,12 +334,18 @@ func (s *openAIGatewayAIMDState) recordSuccess(accountID int64, configured int, 
 	}
 
 	var decision openAIGatewayAIMDDecision
-	if entry.windowCount > 0 {
+	windowTotal := entry.windowCount + entry.windowSuccess
+	activeWindowElevated := entry.windowCount > 0 && entry.windowCount*100 >= windowTotal*openAIGatewayAIMDRecoveryMaxErrPct
+	if activeWindowElevated {
 		s.entries[accountID] = entry
 		return decision
 	}
 	if entry.cap <= 0 || (configured > 0 && entry.cap >= configured) {
-		delete(s.entries, accountID)
+		if entry.windowCount > 0 {
+			s.entries[accountID] = entry
+		} else {
+			delete(s.entries, accountID)
+		}
 		return decision
 	}
 

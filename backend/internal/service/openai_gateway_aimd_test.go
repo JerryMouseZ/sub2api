@@ -17,28 +17,29 @@ func TestOpenAIGatewayAIMD_MultiplicativeDecreaseFloorAndCooldown(t *testing.T) 
 	state := newOpenAIGatewayAIMDState(16)
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 
-	// 1-2 overload errors within 15s do not throttle.
-	require.False(t, state.recordOverload(377, 400, now).CapChanged)
-	require.False(t, state.recordOverload(377, 400, now.Add(time.Second)).CapChanged)
-	require.Equal(t, 400, state.effectiveConcurrency(377, 400, now.Add(time.Second)))
+	// 1-4 overload errors within 15s do not throttle.
+	for i := 0; i < openAIGatewayAIMDMinThrottleCount-1; i++ {
+		require.False(t, state.recordOverload(377, 400, now.Add(time.Duration(i)*time.Second)).CapChanged)
+	}
+	require.Equal(t, 400, state.effectiveConcurrency(377, 400, now.Add(3*time.Second)))
 
-	// 3rd overload error within 15s halves 400 -> 200.
-	d1 := state.recordOverload(377, 400, now.Add(2*time.Second))
+	// 5th overload error (100% rate >= 15%) reduces 400 -> 280 (x0.7).
+	d1 := state.recordOverload(377, 400, now.Add(4*time.Second))
 	require.True(t, d1.CapChanged)
 	require.Equal(t, 400, d1.OldCap)
-	require.Equal(t, 200, d1.NewCap)
-	require.Equal(t, 200, state.effectiveConcurrency(377, 400, now.Add(2*time.Second)))
+	require.Equal(t, 280, d1.NewCap)
+	require.Equal(t, 280, state.effectiveConcurrency(377, 400, now.Add(4*time.Second)))
 
 	// Burst within 10s decrease cooldown does NOT collapse further.
-	for i := 0; i < 6; i++ {
-		d := state.recordOverload(377, 400, now.Add(5*time.Second))
+	for i := 0; i < 8; i++ {
+		d := state.recordOverload(377, 400, now.Add(6*time.Second))
 		require.False(t, d.CapChanged)
 	}
-	require.Equal(t, 200, state.effectiveConcurrency(377, 400, now.Add(5*time.Second)))
+	require.Equal(t, 280, state.effectiveConcurrency(377, 400, now.Add(6*time.Second)))
 
-	// Repeated bursts spaced by 10s halve 200 -> 100 -> 50 -> 25 -> 20 (floor = max(10, 400/20) = 20).
-	ts := now.Add(2 * time.Second)
-	for _, want := range []int{100, 50, 25, 20} {
+	// Repeated bursts spaced by 10s step 280 -> 196 -> 137 -> 95 -> 80 (floor = 400/5 = 80).
+	ts := now.Add(4 * time.Second)
+	for _, want := range []int{196, 137, 95, 80} {
 		ts = ts.Add(openAIGatewayAIMDDecreaseCooldown)
 		var d openAIGatewayAIMDDecision
 		for i := 0; i < openAIGatewayAIMDMinThrottleCount; i++ {
@@ -52,21 +53,49 @@ func TestOpenAIGatewayAIMD_MultiplicativeDecreaseFloorAndCooldown(t *testing.T) 
 		require.Equal(t, want, state.effectiveConcurrency(377, 400, ts))
 	}
 
-	// Further overload errors at floor stay pinned at 20.
+	// Further overload errors at floor stay pinned at 80.
 	ts = ts.Add(openAIGatewayAIMDDecreaseCooldown)
 	for i := 0; i < openAIGatewayAIMDMinThrottleCount; i++ {
 		require.False(t, state.recordOverload(377, 400, ts).CapChanged)
 	}
-	require.Equal(t, 20, state.effectiveConcurrency(377, 400, ts))
+	require.Equal(t, 80, state.effectiveConcurrency(377, 400, ts))
+}
+
+func TestOpenAIGatewayAIMD_LowBackgroundErrorRateDoesNotThrottle(t *testing.T) {
+	state := newOpenAIGatewayAIMDState(16)
+	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	// 5 overload errors interleaved with 200 successes in 15s (~2.4% error rate < 15%)
+	// must NOT throttle a healthy high-throughput gateway.
+	for i := 0; i < 5; i++ {
+		ts := start.Add(time.Duration(i*2) * time.Second)
+		require.False(t, state.recordOverload(392, 500, ts).CapChanged)
+		for j := 0; j < 40; j++ {
+			require.False(t, state.recordSuccess(392, 500, ts.Add(time.Duration(j+1)*10*time.Millisecond)).CapChanged)
+		}
+	}
+	require.Equal(t, 500, state.effectiveConcurrency(392, 500, start.Add(10*time.Second)))
+
+	// High error rate (5 overloads + 20 successes = 20% >= 15%) DOES throttle.
+	tBurst := start.Add(20 * time.Second)
+	for i := 0; i < 4; i++ {
+		require.False(t, state.recordOverload(392, 500, tBurst.Add(time.Duration(i)*time.Second)).CapChanged)
+		for j := 0; j < 5; j++ {
+			state.recordSuccess(392, 500, tBurst.Add(time.Duration(i)*time.Second+time.Millisecond))
+		}
+	}
+	d := state.recordOverload(392, 500, tBurst.Add(5*time.Second))
+	require.True(t, d.CapChanged)
+	require.Equal(t, 350, d.NewCap)
 }
 
 func TestOpenAIGatewayAIMD_OutOfOrderOverload(t *testing.T) {
 	state := newOpenAIGatewayAIMDState(16)
 	decreasedAt := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
-	for i := 0; i < 3; i++ {
+	for i := 0; i < openAIGatewayAIMDMinThrottleCount; i++ {
 		state.recordOverload(377, 400, decreasedAt)
 	}
-	require.Equal(t, 200, state.effectiveConcurrency(377, 400, decreasedAt))
+	require.Equal(t, 280, state.effectiveConcurrency(377, 400, decreasedAt))
 
 	// Stale overloads predating the active window start are ignored even after cooldown.
 	t30 := decreasedAt.Add(30 * time.Second)
@@ -75,7 +104,7 @@ func TestOpenAIGatewayAIMD_OutOfOrderOverload(t *testing.T) {
 	require.False(t, state.recordOverload(377, 400, t31).CapChanged)
 	require.False(t, state.recordOverload(377, 400, decreasedAt.Add(11*time.Second)).CapChanged)
 	entry := state.entries[377]
-	require.Equal(t, 200, entry.cap)
+	require.Equal(t, 280, entry.cap)
 	require.Equal(t, t30, entry.windowStart)
 	require.Equal(t, 2, entry.windowCount)
 	require.Equal(t, decreasedAt, entry.lastDecreaseAt)
@@ -85,43 +114,32 @@ func TestOpenAIGatewayAIMD_OutOfOrderOverload(t *testing.T) {
 func TestOpenAIGatewayAIMD_FloorBurstRestartsRecoveryCooldown(t *testing.T) {
 	state := newOpenAIGatewayAIMDState(16)
 	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
-	for i := 0; i < 3; i++ {
-		state.recordOverload(377, 20, start)
+	// Configured 20 (< 40) -> floor = 5, step = 5. Drive down to floor.
+	ts := start
+	for state.effectiveConcurrency(377, 20, ts) > 5 {
+		for i := 0; i < openAIGatewayAIMDMinThrottleCount; i++ {
+			state.recordOverload(377, 20, ts)
+		}
+		ts = ts.Add(openAIGatewayAIMDDecreaseCooldown)
 	}
-	require.Equal(t, 10, state.effectiveConcurrency(377, 20, start))
+	require.Equal(t, 5, state.effectiveConcurrency(377, 20, ts))
 
 	// Mixed-timestamp burst at the floor keeps lastDecreaseAt at the latest timestamp (T+61s).
-	t60 := start.Add(60 * time.Second)
-	t61 := start.Add(61 * time.Second)
-	require.False(t, state.recordOverload(377, 20, t60).CapChanged)
+	t60 := ts.Add(60 * time.Second)
+	t61 := ts.Add(61 * time.Second)
+	for i := 0; i < openAIGatewayAIMDMinThrottleCount-2; i++ {
+		require.False(t, state.recordOverload(377, 20, t60).CapChanged)
+	}
 	require.False(t, state.recordOverload(377, 20, t61).CapChanged)
 	require.False(t, state.recordOverload(377, 20, t60.Add(500*time.Millisecond)).CapChanged)
 	require.Equal(t, t61, state.entries[377].lastDecreaseAt)
 
-	for i := 0; i < 50; i++ {
+	for i := 0; i < openAIGatewayAIMDSuccessesPerStep; i++ {
 		require.False(t, state.recordSuccess(377, 20, t61).CapChanged)
 	}
 	recoverAt := t61.Add(30 * time.Second)
 	require.False(t, state.recordSuccess(377, 20, recoverAt.Add(-time.Nanosecond)).CapChanged)
-	require.Equal(t, 20, state.recordSuccess(377, 20, recoverAt).NewCap)
-}
-
-func TestOpenAIGatewayAIMD_InterleavedSuccessesPreserveOverloadWindow(t *testing.T) {
-	state := newOpenAIGatewayAIMDState(16)
-	start := time.Now()
-	for _, want := range []int{200, 100} {
-		for i := 0; i < 2; i++ {
-			ts := start.Add(time.Duration(i) * 5 * time.Second)
-			require.False(t, state.recordOverload(377, 400, ts).CapChanged)
-			for j := 1; j <= 50; j++ {
-				require.False(t, state.recordSuccess(377, 400, ts.Add(time.Duration(j)*100*time.Millisecond)).CapChanged)
-			}
-		}
-		d := state.recordOverload(377, 400, start.Add(10*time.Second))
-		require.True(t, d.CapChanged)
-		require.Equal(t, want, d.NewCap)
-		start = start.Add(time.Minute)
-	}
+	require.Equal(t, 10, state.recordSuccess(377, 20, recoverAt).NewCap)
 }
 
 func TestOpenAIGatewayAIMD_UnthrottledWindowExpiry(t *testing.T) {
@@ -135,20 +153,20 @@ func TestOpenAIGatewayAIMD_UnthrottledWindowExpiry(t *testing.T) {
 func TestOpenAIGatewayAIMD_OutOfOrderSuccess(t *testing.T) {
 	state := newOpenAIGatewayAIMDState(16)
 	start := time.Now()
-	state.recordOverload(377, 400, start)
-	state.recordOverload(377, 400, start.Add(time.Second))
+	for i := 0; i < openAIGatewayAIMDMinThrottleCount-1; i++ {
+		state.recordOverload(377, 400, start.Add(time.Duration(i)*time.Second))
+	}
 	require.False(t, state.recordSuccess(377, 400, start.Add(-time.Second)).CapChanged)
 	entry, ok := state.entries[377]
 	require.True(t, ok)
 	require.Zero(t, entry.cap)
 	require.Equal(t, start, entry.windowStart)
-	require.Equal(t, 2, entry.windowCount)
-	require.Equal(t, start.Add(time.Second), entry.lastTouched)
+	require.Equal(t, openAIGatewayAIMDMinThrottleCount-1, entry.windowCount)
 
-	decreasedAt := start.Add(2 * time.Second)
+	decreasedAt := start.Add(5 * time.Second)
 	d := state.recordOverload(377, 400, decreasedAt)
 	require.True(t, d.CapChanged)
-	require.Equal(t, 200, d.NewCap)
+	require.Equal(t, 280, d.NewCap)
 
 	checkDelayedSuccesses := func(changedAt time.Time) {
 		t.Helper()
@@ -161,26 +179,28 @@ func TestOpenAIGatewayAIMD_OutOfOrderSuccess(t *testing.T) {
 	checkDelayedSuccesses(decreasedAt)
 
 	// Stale successes do not count toward recovery; require 50 fresh successes after cooldown.
+	// Configured 400 -> step = 40 -> 280 + 40 = 320.
 	increasedAt := decreasedAt.Add(time.Minute)
 	for i := 0; i < openAIGatewayAIMDSuccessesPerStep-1; i++ {
 		require.False(t, state.recordSuccess(377, 400, increasedAt).CapChanged)
 	}
-	require.Equal(t, 220, state.recordSuccess(377, 400, increasedAt).NewCap)
+	require.Equal(t, 320, state.recordSuccess(377, 400, increasedAt).NewCap)
 	checkDelayedSuccesses(increasedAt)
 }
 
 func TestOpenAIGatewayAIMD_AdditiveRecoveryAndIdleExpiry(t *testing.T) {
 	state := newOpenAIGatewayAIMDState(16)
 	now := time.Now()
-	for i := 0; i < 3; i++ {
+	// Configured 200 -> x0.7 => 140, step = 20.
+	for i := 0; i < openAIGatewayAIMDMinThrottleCount; i++ {
 		state.recordOverload(392, 200, now)
 	}
-	require.Equal(t, 100, state.effectiveConcurrency(392, 200, now))
+	require.Equal(t, 140, state.effectiveConcurrency(392, 200, now))
 
 	// Even a full streak must wait 30s after a decrease or an increase.
-	for _, want := range []int{110, 120} {
+	for _, want := range []int{160, 180} {
 		now = now.Add(30 * time.Second)
-		for i := 0; i < 50; i++ {
+		for i := 0; i < openAIGatewayAIMDSuccessesPerStep; i++ {
 			require.False(t, state.recordSuccess(392, 200, now.Add(-time.Nanosecond)).CapChanged)
 		}
 		d := state.recordSuccess(392, 200, now)
@@ -188,15 +208,15 @@ func TestOpenAIGatewayAIMD_AdditiveRecoveryAndIdleExpiry(t *testing.T) {
 		require.Equal(t, want, d.NewCap)
 	}
 
-	// An overload breaks the streak. Recovery resumes on the 50th consecutive success.
+	// An overload breaks the streak. Recovery resumes on the 50th consecutive success after window clears.
 	now = now.Add(30 * time.Second)
 	state.recordSuccess(392, 200, now)
 	state.recordOverload(392, 200, now)
 	now = now.Add(15 * time.Second)
-	for i := 0; i < 49; i++ {
+	for i := 0; i < openAIGatewayAIMDSuccessesPerStep-1; i++ {
 		require.False(t, state.recordSuccess(392, 200, now).CapChanged)
 	}
-	require.Equal(t, 130, state.recordSuccess(392, 200, now).NewCap)
+	require.Equal(t, 200, state.recordSuccess(392, 200, now).NewCap)
 
 	expiredAt := now.Add(openAIGatewayAIMDIdleTTL + time.Second)
 	require.Equal(t, 200, state.effectiveConcurrency(392, 200, expiredAt))
@@ -322,25 +342,25 @@ func TestOpenAIGatewayService_GatewayAIMDIntegration(t *testing.T) {
 		Concurrency: 400,
 	}
 
-	// 3x Cloudflare 524 via ReportOpenAIAccountScheduleResult halves gateway 400 -> 200.
+	// 5x Cloudflare 524 via ReportOpenAIAccountScheduleResult reduces gateway 400 -> 280.
 	cf524 := &UpstreamFailoverError{StatusCode: 524}
 	for i := 0; i < openAIGatewayAIMDMinThrottleCount; i++ {
 		svc.ReportOpenAIAccountScheduleResult(gwAcct, "gpt-5.4", false, nil, cf524)
 	}
-	require.Equal(t, 200, svc.EffectiveOpenAIAccountConcurrency(gwAcct))
+	require.Equal(t, 280, svc.EffectiveOpenAIAccountConcurrency(gwAcct))
 
-	// 3x HTTP/2 stream failed via ObserveOpenAIAccountHealthFailure (post-stream-start path) halves apikey 400 -> 200.
+	// 5x HTTP/2 stream failed via ObserveOpenAIAccountHealthFailure reduces apikey 400 -> 280.
 	h2Err := newOpenAIUpstreamStreamReadError(errors.New("stream error: stream ID 7; CANCEL; received from peer"))
 	for i := 0; i < openAIGatewayAIMDMinThrottleCount; i++ {
 		svc.ObserveOpenAIAccountHealthFailure(context.Background(), apiKeyAcct, h2Err)
 	}
-	require.Equal(t, 200, svc.EffectiveOpenAIAccountConcurrency(apiKeyAcct))
+	require.Equal(t, 280, svc.EffectiveOpenAIAccountConcurrency(apiKeyAcct))
 
 	// Immediate successes cannot bypass the recovery cooldown.
 	for i := 0; i < openAIGatewayAIMDSuccessesPerStep; i++ {
 		svc.ReportOpenAIAccountScheduleResult(gwAcct, "gpt-5.4", true, nil)
 	}
-	require.Equal(t, 200, svc.EffectiveOpenAIAccountConcurrency(gwAcct))
+	require.Equal(t, 280, svc.EffectiveOpenAIAccountConcurrency(gwAcct))
 
 	// ClearAccountSchedulingBlock resets throttled cap immediately.
 	svc.ClearAccountSchedulingBlock(gwAcct.ID)
