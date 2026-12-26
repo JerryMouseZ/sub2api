@@ -374,8 +374,11 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 	}
 	s.recordOpenAIOAuth429()
 	disposition, resetAt := classifyOpenAIOAuth429(headers, responseBody)
-	if disposition == openAIOAuth429Transient && s.openAIOAuth429RetryWindowActive(account) {
-		return
+	if disposition == openAIOAuth429Transient {
+		s.recordOpenAIOAuth429AIMDFailure(account, time.Now())
+		if s.openAIOAuth429RetryWindowActive(account) {
+			return
+		}
 	}
 
 	now := time.Now()
@@ -408,7 +411,7 @@ func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccountWithRespons
 	}
 	// markOpenAIOAuth429RateLimited parks the account once the window expires.
 	// Do not accidentally create a fresh window after that transition.
-	if s.isOpenAIAccountRuntimeBlocked(account) {
+	if s.isOpenAIAccountRuntimeBlocked(account) || s.isOpenAIOAuth429AIMDBlocked(account) {
 		return false
 	}
 	return s.openAIOAuth429RetryWindowActive(account)
@@ -538,6 +541,7 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	defer mu.Unlock()
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
+	s.clearOpenAIOAuth429AIMD(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
@@ -564,6 +568,108 @@ func (s *OpenAIGatewayService) isOpenAIAccountRuntimeBlocked(account *Account) b
 	s.openaiAccountRuntimeBlockUntil.Delete(account.ID)
 	s.openaiAccountRuntimeBlockGeneration.Store(account.ID, s.openaiAccountRuntimeBlockSequence.Add(1))
 	return false
+}
+
+func (s *OpenAIGatewayService) getOpenAIOAuth429AIMDState() *openAIOAuth429AIMDState {
+	if s == nil {
+		return nil
+	}
+	s.openaiOAuth429AIMDOnce.Do(func() {
+		if s.openaiOAuth429AIMD == nil {
+			s.openaiOAuth429AIMD = newOpenAIOAuth429AIMDState(openAIOAuth429AIMDDefaultMaxEntries)
+		}
+	})
+	return s.openaiOAuth429AIMD
+}
+
+// EffectiveOpenAIAccountConcurrency returns the runtime concurrency cap for
+// account after applying in-memory AIMD throttling for OpenAI OAuth transient
+// 429 bursts. Non-OAuth or unthrottled accounts return account.Concurrency.
+func (s *OpenAIGatewayService) EffectiveOpenAIAccountConcurrency(account *Account) int {
+	return s.effectiveOpenAIAccountConcurrency(account)
+}
+
+func (s *OpenAIGatewayService) effectiveOpenAIAccountConcurrency(account *Account) int {
+	if account == nil {
+		return 0
+	}
+	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() || account.Concurrency <= openAIOAuth429AIMDMinConcurrency {
+		return account.Concurrency
+	}
+	state := s.getOpenAIOAuth429AIMDState()
+	if state == nil {
+		return account.Concurrency
+	}
+	return state.effectiveConcurrency(account.ID, account.Concurrency, time.Now())
+}
+
+func (s *OpenAIGatewayService) recordOpenAIOAuth429AIMDFailure(account *Account, now time.Time) openAIOAuth429AIMDDecision {
+	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() {
+		return openAIOAuth429AIMDDecision{}
+	}
+	state := s.getOpenAIOAuth429AIMDState()
+	if state == nil {
+		return openAIOAuth429AIMDDecision{}
+	}
+	decision := state.recordTransient429(account.ID, account.Concurrency, now)
+	if decision.CapChanged {
+		slog.Warn("openai_oauth_429_aimd_throttled",
+			"account_id", account.ID,
+			"configured_concurrency", account.Concurrency,
+			"old_cap", decision.OldCap,
+			"new_cap", decision.NewCap,
+		)
+	}
+	if decision.Blocked {
+		slog.Warn("openai_oauth_429_aimd_backoff",
+			"account_id", account.ID,
+			"configured_concurrency", account.Concurrency,
+			"backoff_step", decision.BackoffStep,
+			"cooldown_ms", decision.Cooldown.Milliseconds(),
+		)
+	}
+	return decision
+}
+
+func (s *OpenAIGatewayService) recordOpenAIOAuth429AIMDSuccess(account *Account, now time.Time) {
+	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() {
+		return
+	}
+	state := s.getOpenAIOAuth429AIMDState()
+	if state == nil {
+		return
+	}
+	decision := state.recordSuccess(account.ID, account.Concurrency, now)
+	if decision.CapChanged {
+		slog.Info("openai_oauth_429_aimd_recovered",
+			"account_id", account.ID,
+			"configured_concurrency", account.Concurrency,
+			"old_cap", decision.OldCap,
+			"new_cap", decision.NewCap,
+		)
+	}
+}
+
+func (s *OpenAIGatewayService) isOpenAIOAuth429AIMDBlocked(account *Account) bool {
+	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() {
+		return false
+	}
+	state := s.getOpenAIOAuth429AIMDState()
+	if state == nil {
+		return false
+	}
+	return state.isBlocked(account.ID, time.Now())
+}
+
+func (s *OpenAIGatewayService) clearOpenAIOAuth429AIMD(accountID int64) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	state := s.getOpenAIOAuth429AIMDState()
+	if state == nil {
+		return
+	}
+	state.clear(accountID)
 }
 
 func (s *OpenAIGatewayService) getOpenAIAccountModelTransientState() *openAIAccountModelTransientState {
@@ -694,6 +800,7 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 	}
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
+	s.clearOpenAIOAuth429AIMD(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
@@ -724,6 +831,9 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Acc
 			return true
 		}
 		s.clearOpenAIAccountRuntimeBlockIfUnchanged(account.ID, snapshot)
+	}
+	if s.isOpenAIOAuth429AIMDBlocked(account) {
+		return true
 	}
 	return s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel)
 }

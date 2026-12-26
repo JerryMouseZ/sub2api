@@ -4332,7 +4332,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "previous_response_not_found")
 			return
 		}
-		accountMaxConcurrency := account.Concurrency
+		accountMaxConcurrency := h.gatewayService.EffectiveOpenAIAccountConcurrency(account)
 		if selection.WaitPlan != nil && selection.WaitPlan.MaxConcurrency > 0 {
 			accountMaxConcurrency = selection.WaitPlan.MaxConcurrency
 		}
