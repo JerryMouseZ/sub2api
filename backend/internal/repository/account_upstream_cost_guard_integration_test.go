@@ -79,8 +79,8 @@ func TestUpstreamCostGuardOwnershipAndStaleWriters(t *testing.T) {
 
 func TestUpstreamCostGuardScanIndexMigration(t *testing.T) {
 	var definition string
-	require.NoError(t, integrationDB.QueryRowContext(context.Background(), `SELECT indexdef FROM pg_indexes WHERE schemaname='public' AND indexname='idx_accounts_upstream_cost_guard_scan'`).Scan(&definition))
+	require.NoError(t, integrationDB.QueryRowContext(context.Background(), `SELECT indexdef FROM pg_indexes WHERE schemaname='public' AND indexname='idx_accounts_upstream_cost_guard_scan_v2'`).Scan(&definition))
 	require.Contains(t, definition, "WHERE")
-	require.Contains(t, definition, "upstream_cost_guard")
-	require.Contains(t, definition, "upstream_cost_guard_state")
+	require.Contains(t, definition, "upstream_cost_guard_scan_due")
+	require.NotContains(t, definition, "extra")
 }

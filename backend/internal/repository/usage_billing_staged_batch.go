@@ -97,6 +97,22 @@ func (r *usageBillingRepository) applyStagedUsageBillingBatch(ctx context.Contex
 			if exists {
 				return nil, service.ErrUsageBillingRequestConflict
 			}
+		}
+		// Match applyWithUsage/commitWalletBatch lock order: insert immutable
+		// quotes and usage_logs (including financial-rollup trigger) BEFORE
+		// acquiring mutable wallet/key/account/platform row locks.
+		for i, row := range pending {
+			if !applied[i] {
+				continue
+			}
+			if err := insertUsageBillingQuote(ctx, tx, cmds[i]); err != nil {
+				return nil, err
+			}
+			if err := execUsageLogInsertNoResult(ctx, tx, prepareUsageLogInsert(&row.recovered.Event.Usage)); err != nil {
+				return nil, err
+			}
+		}
+		if len(fresh) > 0 {
 			if err := r.applyStagedBatchEffects(ctx, tx, user, cmds, applied, outcomes); err != nil {
 				return nil, err
 			}
@@ -107,13 +123,6 @@ func (r *usageBillingRepository) applyStagedUsageBillingBatch(ctx context.Contex
 				row.state = "legacy"
 				updates = append(updates, stagedBillingUpdate{RequestID: row.key.RequestID, APIKeyID: row.key.APIKeyID, State: "legacy", Result: json.RawMessage(`{}`)})
 				continue
-			}
-			cmd := cmds[i]
-			if err := insertUsageBillingQuote(ctx, tx, cmd); err != nil {
-				return nil, err
-			}
-			if err := execUsageLogInsertNoResult(ctx, tx, prepareUsageLogInsert(&row.recovered.Event.Usage)); err != nil {
-				return nil, err
 			}
 			row.recovered.Result = *outcomes[i].Result
 			row.recovered.Settled, row.recovered.NeedsCache = true, true
@@ -302,24 +311,28 @@ func applyBillingBatchQuotas(ctx context.Context, tx *sql.Tx, user int64, cmds [
 	if err := applyUsageBillingBatchAPIKeys(ctx, tx, cmds, applied, outcomes); err != nil {
 		return err
 	}
-	if err := applyUsageBillingBatchAccountQuotas(ctx, tx, cmds, applied, outcomes); err != nil {
-		return err
-	}
+	var quotaIDs map[string]int64
 	for i, c := range cmds {
-		if applied[i] && c.PlatformQuotaCost > 0 && c.PlatformQuotaPlatform != "" {
-			if _, err := tx.ExecContext(ctx, lockActivePlatformQuotasSQL, user); err != nil {
+		if !applied[i] || !(c.PlatformQuotaCost > 0) || c.PlatformQuotaPlatform == "" {
+			continue
+		}
+		if !validBillingPlatformUsage(c) {
+			return service.ErrUsageBillingRequestConflict
+		}
+		if quotaIDs == nil {
+			var err error
+			quotaIDs, err = lockBillingPlatformQuotas(ctx, tx, user)
+			if err != nil {
 				return err
 			}
-			break
 		}
-	}
-	for i, c := range cmds {
-		if applied[i] && c.PlatformQuotaCost > 0 && c.PlatformQuotaPlatform != "" {
-			if err := incrementUsageBillingPlatformQuota(ctx, tx, c); err != nil {
+		if id, ok := quotaIDs[c.PlatformQuotaPlatform]; ok {
+			// Re-read effective windows after each write, even for the same id.
+			if err := incrementLockedPlatformQuota(ctx, tx, c, id); err != nil {
 				return err
 			}
-			outcomes[i].Result.PlatformQuotaApplied = true
 		}
+		outcomes[i].Result.PlatformQuotaApplied = true
 	}
-	return nil
+	return applyUsageBillingBatchAccountQuotas(ctx, tx, cmds, applied, outcomes)
 }

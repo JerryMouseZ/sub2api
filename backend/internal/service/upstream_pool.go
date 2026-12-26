@@ -421,6 +421,17 @@ func (s *UpstreamBillingProbeService) SavePool(ctx context.Context, p *UpstreamP
 			if e != nil {
 				return e
 			}
+			if live {
+				// Pair with account_admission_config FOR SHARE in WithUpstreamPoolAdmission
+				// so no new admission enters under the old pool binding before occupancy check.
+				cfgRows, cfgErr := dbent.TxFromContext(c).Client().QueryContext(c, "SELECT 1 FROM account_admission_config WHERE account_id=$1 FOR UPDATE", id)
+				if cfgErr != nil {
+					return cfgErr
+				}
+				if err := cfgRows.Close(); err != nil {
+					return err
+				}
+			}
 			if old := before.Line(id); live && old != nil && old.Health.Isolated && p.Line(id) == nil {
 				return poolInvalid("请先解除隔离再解绑")
 			}

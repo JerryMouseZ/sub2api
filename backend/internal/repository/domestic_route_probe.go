@@ -10,7 +10,7 @@ func (r *accountRepository) ClaimDomesticRouteProbes(ctx context.Context) ([]ser
 	rows, err := r.sql.QueryContext(ctx, `WITH due AS (
 		SELECT id FROM accounts WHERE deleted_at IS NULL AND status='active' AND type='apikey'
 		AND platform IN ('deepseek','qwen','kimi','zhipu','minimax')
-		AND extra @> '{"domestic_route_auto_schedule":true}'
+		AND domestic_route_auto_schedule_proj = TRUE
 		AND (domestic_route_probe_at IS NULL OR domestic_route_probe_at <= now()-interval '1 hour')
 		ORDER BY domestic_route_probe_at NULLS FIRST,id LIMIT 16 FOR UPDATE SKIP LOCKED
 	) UPDATE accounts a SET domestic_route_probe_at=now() FROM due WHERE a.id=due.id

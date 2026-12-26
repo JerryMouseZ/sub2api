@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,70 +12,223 @@ import (
 	"github.com/lib/pq"
 )
 
-// This window starts AFTER durable intake. No additional worker or unbounded
-// mailbox: the first caller leads, all callers wait for their own receipt.
-const walletReceiptBatchLimit = 64
-const walletReceiptWait = time.Millisecond
+// A receipt arrives here only AFTER durable journal intake. Settle the
+// first request immediately; arrivals during the current transaction form
+// the next cohort. Bound parallel cohorts to reduce hot-wallet stripe and
+// index contention without delaying traffic on other wallets.
+const (
+	walletReceiptBatchLimit       = 128
+	walletReceiptPendingLimit     = 4096
+	walletReceiptTotalLimit       = 8192
+	walletReceiptOwnerParallelism = 2
+)
 
 type walletSettlementBatches struct {
-	mu   sync.Mutex
-	open map[int64]*walletSettlementBatch
+	mu             sync.Mutex
+	owners         map[int64]*walletSettlementOwner
+	ready          []*walletSettlementOwner
+	workers, total int
+	fallbackMu     sync.Mutex
+	fallbackLocks  map[int64]*walletFallbackLock
 }
 
-type walletSettlementBatch struct {
-	calls      []*walletSettlementCall
-	full, done chan struct{}
+type walletFallbackLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockDirectFallback serializes per-wallet direct ApplyUsage fallback calls so
+// disabling merge mid-flight with multiple active cohorts never executes >1
+// concurrent direct-settlement transaction for the same wallet.
+func (b *walletSettlementBatches) lockDirectFallback(userID int64) func() {
+	b.fallbackMu.Lock()
+	if b.fallbackLocks == nil {
+		b.fallbackLocks = make(map[int64]*walletFallbackLock)
+	}
+	entry := b.fallbackLocks[userID]
+	if entry == nil {
+		entry = &walletFallbackLock{}
+		b.fallbackLocks[userID] = entry
+	}
+	entry.refs++
+	b.fallbackMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		b.fallbackMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(b.fallbackLocks, userID)
+		}
+		b.fallbackMu.Unlock()
+	}
+}
+
+type walletSettlementOwner struct {
+	id     int64
+	queue  []*walletSettlementCall
+	active int
+	ready  bool
 }
 
 type walletSettlementCall struct {
 	ctx     context.Context
 	cmd     *service.UsageBillingCommand
 	usage   *service.UsageLog
+	done    chan struct{}
 	receipt *service.UsageBillingRecovery
 	err     error
 }
 
 func (b *walletSettlementBatches) submit(r *usageBillingRepository, call *walletSettlementCall) {
-	user := call.cmd.UserID
-	b.mu.Lock()
-	if b.open == nil {
-		b.open = make(map[int64]*walletSettlementBatch)
-	}
-	group := b.open[user]
-	leader := group == nil
-	if leader {
-		group = &walletSettlementBatch{full: make(chan struct{}), done: make(chan struct{})}
-		b.open[user] = group
-	}
-	group.calls = append(group.calls, call)
-	if len(group.calls) == walletReceiptBatchLimit {
-		delete(b.open, user)
-		close(group.full)
-	}
-	b.mu.Unlock()
-	if !leader {
-		// Never release the caller's input while the leader still owns it.
-		<-group.done
+	b.submitWith(billingSQLLimit(r.db.Stats().MaxOpenConnections), func(calls []*walletSettlementCall) {
+		r.settleWalletCallsWithBatches(b, calls)
+	}, call)
+}
+
+func (b *walletSettlementBatches) submitWith(limit int, settle func([]*walletSettlementCall), call *walletSettlementCall) {
+	if call.err = call.ctx.Err(); call.err != nil {
 		return
 	}
-	defer close(group.done)
-	select {
-	case <-time.After(walletReceiptWait):
-	case <-group.full:
-	}
+	call.done = make(chan struct{})
 	b.mu.Lock()
-	if b.open[user] == group {
-		delete(b.open, user)
+	if b.owners == nil {
+		b.owners = make(map[int64]*walletSettlementOwner)
 	}
+	user := call.cmd.UserID
+	owner := b.owners[user]
+	if b.total >= walletReceiptTotalLimit || (owner != nil && len(owner.queue) >= walletReceiptPendingLimit) {
+		b.mu.Unlock()
+		// The journal ticket remains available for durable recovery.
+		call.err = service.AtBillingStage(service.BillingStageAdmission, errStagedBillingQueueFull)
+		return
+	}
+	if owner == nil {
+		owner = &walletSettlementOwner{id: user}
+		b.owners[user] = owner
+	}
+	owner.queue = append(owner.queue, call)
+	b.total++
+	b.scheduleLocked(owner)
+	b.startLocked(limit, settle)
 	b.mu.Unlock()
 
-	ready := group.calls[:0]
-	for _, c := range group.calls {
-		if c.err = c.ctx.Err(); c.err == nil {
+	select {
+	case <-call.done:
+		return
+	case <-call.ctx.Done():
+		b.mu.Lock()
+		if i := slices.Index(owner.queue, call); i >= 0 {
+			owner.queue = slices.Delete(owner.queue, i, i+1)
+			b.total--
+			if len(owner.queue) == 0 && owner.ready {
+				// Do not retain empty ready entries under canceled fan-out.
+				idx := slices.Index(b.ready, owner)
+				b.ready = slices.Delete(b.ready, idx, idx+1)
+				owner.ready = false
+			}
+			b.removeEmptyLocked(owner)
+			b.mu.Unlock()
+			call.err = call.ctx.Err()
+			return
+		}
+		b.mu.Unlock()
+	}
+	// A claimed cohort owns the original command and usage pointers. Join
+	// the transaction, even after cancellation, to avoid an ambiguous retry.
+	<-call.done
+}
+
+func (b *walletSettlementBatches) scheduleLocked(owner *walletSettlementOwner) {
+	// Only merge-eligible wallets reach this scheduler. Strictly cap
+	// per-owner active cohorts to prevent B-tree latch and accounts lock convoys.
+	if owner.ready || len(owner.queue) == 0 || owner.active >= walletReceiptOwnerParallelism {
+		return
+	}
+	if owner.active > 0 && len(owner.queue) < walletReceiptBatchLimit {
+		return
+	}
+	owner.ready = true
+	b.ready = append(b.ready, owner)
+}
+
+func (b *walletSettlementBatches) removeEmptyLocked(owner *walletSettlementOwner) {
+	if !owner.ready && owner.active == 0 && len(owner.queue) == 0 {
+		delete(b.owners, owner.id)
+	}
+}
+
+func (b *walletSettlementBatches) startLocked(limit int, settle func([]*walletSettlementCall)) {
+	// One shared worker budget (the same limit as the SQL admission
+	// budget). Idle workers exit; sustained work is round-robin by owner.
+	for n := 0; n < len(b.ready) && b.workers < max(1, limit); n++ {
+		b.workers++
+		go b.drain(limit, settle)
+	}
+}
+
+func (b *walletSettlementBatches) drain(limit int, settle func([]*walletSettlementCall)) {
+	for {
+		b.mu.Lock()
+		if len(b.ready) == 0 {
+			b.workers--
+			b.mu.Unlock()
+			return
+		}
+		owner := b.ready[0]
+		b.ready[0] = nil
+		if len(b.ready) == 1 {
+			b.ready = b.ready[:0]
+		} else {
+			b.ready = b.ready[1:]
+		}
+		owner.ready = false
+		n := min(len(owner.queue), walletReceiptBatchLimit)
+		batch := owner.queue[:n:n]
+		owner.queue = owner.queue[n:]
+		owner.active++
+		b.scheduleLocked(owner)
+		b.startLocked(limit, settle)
+		b.mu.Unlock()
+
+		finishWalletSettlementCohort(settle, batch)
+
+		b.mu.Lock()
+		b.total -= len(batch)
+		owner.active--
+		b.scheduleLocked(owner)
+		b.removeEmptyLocked(owner)
+		b.mu.Unlock()
+		clear(batch)
+	}
+}
+
+func finishWalletSettlementCohort(settle func([]*walletSettlementCall), batch []*walletSettlementCall) {
+	defer func() {
+		if recover() != nil {
+			for _, c := range batch {
+				if c.err == nil && c.receipt == nil {
+					c.err = service.ErrUsageBillingOutcomeUnknown
+				}
+			}
+		}
+		for _, c := range batch {
+			close(c.done)
+		}
+	}()
+	ready := batch
+	for i, c := range batch {
+		if c.err = c.ctx.Err(); c.err != nil {
+			if len(ready) == len(batch) {
+				ready = make([]*walletSettlementCall, i, len(batch))
+				copy(ready, batch[:i])
+			}
+		} else if len(ready) < len(batch) {
 			ready = append(ready, c)
 		}
 	}
-	r.settleWalletCalls(ready)
+	settle(ready)
 }
 
 // Only split on a known pre-commit rejection. A database outage must not
@@ -82,6 +236,10 @@ func (b *walletSettlementBatches) submit(r *usageBillingRepository, call *wallet
 var errWalletSingles = errors.New("wallet batch needs individual settlement")
 
 func (r *usageBillingRepository) settleWalletCalls(calls []*walletSettlementCall) {
+	r.settleWalletCallsWithBatches(nil, calls)
+}
+
+func (r *usageBillingRepository) settleWalletCallsWithBatches(b *walletSettlementBatches, calls []*walletSettlementCall) {
 	if len(calls) == 0 {
 		return
 	}
@@ -99,8 +257,13 @@ func (r *usageBillingRepository) settleWalletCalls(calls []*walletSettlementCall
 			return
 		}
 	}
-	// Both rollback and SQL permit release have completed. Use the original
-	// per-request semantics for duplicates, subsite wallets or malformed rows.
+	// Both rollback and SQL permit release have completed. Serialize direct
+	// fallback per wallet so merge-disable transitions never execute >1 active
+	// direct-settlement transaction for the same user.
+	if b != nil {
+		unlock := b.lockDirectFallback(calls[0].cmd.UserID)
+		defer unlock()
+	}
 	for _, c := range calls {
 		c.receipt, c.err = r.ApplyUsage(c.ctx, c.cmd, c.usage)
 	}
@@ -150,26 +313,23 @@ func (r *usageBillingRepository) commitWalletBatch(calls []*walletSettlementCall
 		}
 		out[i].Result = &service.UsageBillingApplyResult{Applied: true, BalanceQueued: true}
 	}
-	ids, err := input.enqueue(ctx, tx, user)
+	pending, err := input.enqueueAndQuote(ctx, tx, user)
 	if err != nil {
 		return service.AtBillingStage(service.BillingStageQueue, err)
-	}
-	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, out); err != nil {
-		return service.AtBillingStage(service.BillingStageEffects, err)
-	}
-	if err := input.insertQuotes(ctx, tx); err != nil {
-		return service.AtBillingStage(service.BillingStageQuote, err)
 	}
 	if err := input.insertUsage(ctx, tx); err != nil {
 		return service.AtBillingStage(service.BillingStageUsage, err)
 	}
+	// Keep mutable quota locks out of both bulk inserts.
+	if err := applyBillingBatchQuotas(ctx, tx, user, cmds, applied, out); err != nil {
+		return service.AtBillingStage(service.BillingStageEffects, err)
+	}
 	// Acquire pending stripes last, in a stable order. Non-contiguous IDs
 	// can collide on one stripe even in a small batch.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO billing_balance_pending AS p(user_id,stripe,amount_usd,event_count)
-		SELECT user_id,id%128,sum(amount_usd),count(*) FROM billing_balance_settlements
-		WHERE id=ANY($1::bigint[]) GROUP BY user_id,id%128 ORDER BY user_id,id%128
+		SELECT $1,s,amt,cnt FROM unnest($2::bigint[],$3::numeric[],$4::bigint[]) AS t(s,amt,cnt) ORDER BY s
 		ON CONFLICT(user_id,stripe) DO UPDATE SET amount_usd=p.amount_usd+EXCLUDED.amount_usd,
-		event_count=p.event_count+EXCLUDED.event_count`, ids); err != nil {
+		event_count=p.event_count+EXCLUDED.event_count`, user, pending.stripes, pending.amounts, pending.counts); err != nil {
 		return service.AtBillingStage(service.BillingStageQueue, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -197,7 +357,6 @@ type walletRows struct {
 	debits, canonical              pq.Float64Array
 	logs                           []service.UsageLog
 	positions                      map[usageBillingRequestKey]int
-	query                          string
 	args                           []any
 }
 
@@ -225,45 +384,63 @@ func prepareWalletRows(calls []*walletSettlementCall) (*walletRows, error) {
 		rows.logs[i].RateMultiplier = prepared[i].rateMultiplier
 		rows.positions[usageBillingRequestKey{requestID: cmd.RequestID, apiKeyID: cmd.APIKeyID}] = i
 	}
-	// Reuse only the column/cast builder, never the best-effort writer.
-	// Every expected key must be returned by this same settlement transaction.
-	rows.query, rows.args = buildUsageLogBestEffortInsertQuery(prepared)
+	// Encode before taking the SQL permit. The financial write is still
+	// performed and checked against every expected key inside this transaction.
+	var err error
+	rows.args, err = walletUsageArrayArgs(prepared)
+	if err != nil {
+		return nil, err
+	}
 	return rows, nil
 }
 
-func (w *walletRows) enqueue(ctx context.Context, tx *sql.Tx, user int64) (pq.Int64Array, error) {
-	var ids pq.Int64Array
-	err := tx.QueryRowContext(ctx, `WITH queued AS (
-		INSERT INTO billing_balance_settlements(request_id,api_key_id,request_fingerprint,user_id,amount_usd)
-		SELECT t.req,t.key_id,t.fp,u.id,t.amount
-		FROM (SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL AND subsite_id IS NULL FOR KEY SHARE) u
-		CROSS JOIN unnest($2::text[],$3::bigint[],$4::text[],$5::numeric[]) AS t(req,key_id,fp,amount)
-		RETURNING id)
-		SELECT array_agg(id) FROM queued`, user, w.requests, w.keys, w.fingerprints, w.debits).Scan(&ids)
-	if err == nil && len(ids) != len(w.keys) {
-		return nil, errWalletSingles
-	}
-	return ids, err
+type walletPendingStripes struct {
+	stripes pq.Int64Array
+	amounts pq.StringArray
+	counts  pq.Int64Array
 }
 
-func (w *walletRows) insertQuotes(ctx context.Context, tx *sql.Tx) error {
+func (w *walletRows) enqueueAndQuote(ctx context.Context, tx *sql.Tx, user int64) (walletPendingStripes, error) {
+	var pending walletPendingStripes
+	var queuedCount, quotedCount int64
 	// Debit evidence stays NULL until FlushBalanceSettlements debits the wallet.
-	res, err := tx.ExecContext(ctx, `INSERT INTO usage_billing_quotes
+	err := tx.QueryRowContext(ctx, `WITH input AS MATERIALIZED (
+		SELECT req,key_id,fp,amount,quoted,canonical
+		FROM unnest($2::text[],$3::bigint[],$4::text[],$5::numeric[],$6::numeric[],$7::numeric[])
+		AS t(req,key_id,fp,amount,quoted,canonical)
+	), owner AS (
+		SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL AND subsite_id IS NULL FOR KEY SHARE
+	), queued AS (
+		INSERT INTO billing_balance_settlements(request_id,api_key_id,request_fingerprint,user_id,amount_usd)
+		SELECT i.req,i.key_id,i.fp,o.id,i.amount
+		FROM owner o CROSS JOIN input i
+		RETURNING id,amount_usd
+	), quoted AS (
+		INSERT INTO usage_billing_quotes
 		(request_id,api_key_id,request_fingerprint,quoted_actual_cost,canonical_actual_cost,quote_encoding_version)
-		SELECT req,key_id,fp,quoted,canonical,1 FROM unnest($1::text[],$2::bigint[],$3::text[],$4::numeric[],$5::numeric[])
-		AS t(req,key_id,fp,quoted,canonical)`, w.requests, w.keys, w.fingerprints, w.quotes, w.canonical)
-	if err != nil {
-		return err
+		SELECT i.req,i.key_id,i.fp,i.quoted,i.canonical,1
+		FROM owner o CROSS JOIN input i
+		RETURNING 1
+	), stripes AS (
+		SELECT id%128 AS stripe,sum(amount_usd)::text AS amount_usd,count(*)::bigint AS event_count
+		FROM queued GROUP BY id%128
+	)
+	SELECT (SELECT count(*) FROM queued),
+		(SELECT count(*) FROM quoted),
+		COALESCE(array_agg(stripe ORDER BY stripe),'{}'::bigint[]),
+		COALESCE(array_agg(amount_usd ORDER BY stripe),'{}'::text[]),
+		COALESCE(array_agg(event_count ORDER BY stripe),'{}'::bigint[])
+	FROM stripes`, user, w.requests, w.keys, w.fingerprints, w.debits, w.quotes, w.canonical).Scan(
+		&queuedCount, &quotedCount, &pending.stripes, &pending.amounts, &pending.counts,
+	)
+	if err == nil && (queuedCount != int64(len(w.keys)) || quotedCount != int64(len(w.keys))) {
+		return walletPendingStripes{}, errWalletSingles
 	}
-	count, err := res.RowsAffected()
-	if err == nil && count != int64(len(w.keys)) {
-		return errWalletSingles
-	}
-	return err
+	return pending, err
 }
 
 func (w *walletRows) insertUsage(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, w.query+" RETURNING request_id,api_key_id,id,created_at", w.args...)
+	rows, err := tx.QueryContext(ctx, walletUsageArrayInsertSQL, w.args...)
 	if err != nil {
 		return err
 	}

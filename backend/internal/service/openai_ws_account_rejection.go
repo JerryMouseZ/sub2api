@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -128,14 +129,134 @@ func PreserveOpenAIWSHandshakeClientSource(c *gin.Context, raw []byte) {
 	}
 }
 
-// Share only validation and the parsed root of this unchanged client body.
+// Only root -> message -> text part can recurse. All other fields are
+// scalars, so neither resource policy can encounter a hidden dependency.
+// Escaped keys, duplicates and unsupported shapes fall back to both policies.
+type openAIWSPlainSource struct {
+	envelopeJSONCursor
+	legacyOnly bool
+}
+
+func (p *openAIWSPlainSource) quotedValue() (string, bool) {
+	if !p.take('"') {
+		return "", false
+	}
+	start := p.envelopeJSONCursor
+	if !p.stringBody(nil) {
+		return "", false
+	}
+	return openAIWSPayloadStringView(start[:len(start)-len(p.envelopeJSONCursor)-1]), true
+}
+
+func (p *openAIWSPlainSource) textOrArray(child int) bool {
+	if p.take('"') {
+		return p.stringBody(nil)
+	}
+	if !p.take('[') {
+		return false
+	}
+	if p.take(']') {
+		return true
+	}
+	for p.object(child) {
+		if p.take(']') {
+			return true
+		}
+		if !p.take(',') {
+			return false
+		}
+	}
+	return false
+}
+
+const (
+	wsPlainRoot = iota
+	wsPlainMessage
+	wsPlainPart
+)
+
+func (p *openAIWSPlainSource) object(kind int) bool {
+	if !p.take('{') {
+		return false
+	}
+	var keys [10]string
+	for i := range keys {
+		key, ok := p.quotedValue()
+		if !ok || slices.Contains(keys[:i], key) || !p.take(':') || !p.field(kind, key) {
+			return false
+		}
+		keys[i] = key
+		if p.take('}') {
+			seen := keys[:i+1]
+			switch kind {
+			case wsPlainRoot:
+				return slices.Contains(seen, "input")
+			case wsPlainMessage:
+				return slices.Contains(seen, "role") && slices.Contains(seen, "content")
+			case wsPlainPart:
+				return slices.Contains(seen, "type") && slices.Contains(seen, "text")
+			}
+		}
+		if !p.take(',') {
+			return false
+		}
+	}
+	return false
+}
+
+func (p *openAIWSPlainSource) field(kind int, key string) bool {
+	switch kind {
+	case wsPlainRoot:
+		switch key {
+		case "input":
+			return p.textOrArray(wsPlainMessage)
+		case "model", "instructions", "prompt_cache_key", "service_tier", "type":
+			return p.take('"') && p.stringBody(nil)
+		case "stream", "store", "parallel_tool_calls":
+			p.envelopeJSONCursor = p.envelopeJSONCursor[skipOpenAIWSJSONSpace(p.envelopeJSONCursor, 0):]
+			raw := openAIWSPayloadStringView(p.envelopeJSONCursor)
+			for _, literal := range []string{"true", "false"} {
+				if strings.HasPrefix(raw, literal) {
+					p.envelopeJSONCursor = p.envelopeJSONCursor[len(literal):]
+					return true
+				}
+			}
+		}
+	case wsPlainMessage:
+		if key == "content" {
+			return p.textOrArray(wsPlainPart)
+		}
+		v, ok := p.quotedValue()
+		switch key {
+		case "type":
+			return ok && v == "message"
+		case "role":
+			p.legacyOnly = p.legacyOnly || v == "assistant"
+			return ok && (v == "user" || v == "developer" || v == "system" || v == "assistant")
+		}
+	case wsPlainPart:
+		if key == "text" {
+			return p.take('"') && p.stringBody(nil)
+		}
+		v, ok := p.quotedValue()
+		p.legacyOnly = p.legacyOnly || v == "output_text"
+		return key == "type" && ok && (v == "text" || v == "input_text" || v == "output_text")
+	}
+	return false
+}
+
+// The plain grammar certifies both policies together on the original bytes.
 // Nothing is cached across calls or retained in context except the two bools.
 // Any rewritten body must enter the byte predicates again, including at send.
 func openAIWSClientSourcePortability(raw []byte) (handshake, fullHistory bool) {
+	p := openAIWSPlainSource{envelopeJSONCursor: raw}
+	if p.object(wsPlainRoot) && skipOpenAIWSJSONSpace(p.envelopeJSONCursor, 0) == len(p.envelopeJSONCursor) {
+		return !p.legacyOnly, true
+	}
 	if !openAIEncryptedJSONUnambiguous(raw) {
 		return false, false
 	}
-	root := gjson.ParseBytes(raw)
+	root := gjson.Parse(openAIWSPayloadStringView(raw))
 	return openAIWSHandshakeRootPortable(root), openAIWSFullHistoryRootPortable(root)
 }
 

@@ -133,3 +133,55 @@ func newBenchmarkRedisClient(b *testing.B) *redis.Client {
 
 	return client
 }
+
+// Count client exchanges without dialing or charging the client for server allocations.
+type slotExchangeCounter struct{ trips int }
+
+func (*slotExchangeCounter) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *slotExchangeCounter) ProcessHook(redis.ProcessHook) redis.ProcessHook {
+	return func(context.Context, redis.Cmder) error { h.trips++; return nil }
+}
+func (h *slotExchangeCounter) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(context.Context, []redis.Cmder) error { h.trips++; return nil }
+}
+
+func BenchmarkInflightAndSlotBookkeeping(b *testing.B) {
+	b.Run("releasePair", func(b *testing.B) {
+		client := redis.NewClient(&redis.Options{})
+		defer client.Close()
+		h := new(slotExchangeCounter)
+		client.AddHook(h)
+		c := NewConcurrencyCache(client, 15, 60).(*concurrencyCache)
+		ctx := b.Context()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := c.ReleaseAccountSlot(ctx, 42, "request"); err != nil {
+				b.Fatal(err)
+			}
+			if err := c.ReleaseUserSlot(ctx, 43, "request"); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(h.trips)/float64(b.N), "trips/op")
+	})
+	b.Run("releaseIndexLua", func(b *testing.B) {
+		step := releaseIndexStep(b)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			step()
+		}
+	})
+	for _, n := range []int{1, 128, 2000, 10000} {
+		for _, kind := range []string{"balance", "scope"} {
+			for _, mode := range []string{"legacy", "warm", "duplicate", "expiry", "lost"} {
+				b.Run(fmt.Sprintf("%s/%s/%d", kind, mode, n), func(b *testing.B) {
+					step := reservationStep(b, n, kind, mode)
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						step()
+					}
+				})
+			}
+		}
+	}
+}

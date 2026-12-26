@@ -2,12 +2,15 @@ package repository
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -163,6 +166,10 @@ func (r *accountRepository) UpdateCodexUsageSnapshot(ctx context.Context, id int
 			return false, err
 		}
 	}
+	// Always publish after a non-transactional UpdateCodexUsageSnapshot: mixed-version
+	// partial updates can accept one window while returning applied=false. Per-account
+	// singleflight+trailing-rerun coalescing in publishSchedulerAccountSnapshot avoids
+	// redundant advisory locks without leaving Redis stale.
 	if dbent.TxFromContext(ctx) == nil {
 		if err := r.publishSchedulerAccountSnapshot(ctx, id); err != nil {
 			return applied, fmt.Errorf("codex snapshot cache publication failed: %w", err)
@@ -291,10 +298,120 @@ FROM (SELECT unnest($1::bigint[]) AS lock_key ORDER BY lock_key) AS ordered_lock
 	return nil
 }
 
+type schedulerPublicationKey struct {
+	cache service.SchedulerCache
+	sql   sqlExecutor
+	id    int64
+}
+
+type schedulerPublication struct {
+	done chan struct{}
+	err  error
+
+	next    *schedulerPublication
+	waiters int
+	started bool
+}
+
+var schedulerPublications = struct {
+	sync.Mutex
+	active map[schedulerPublicationKey]*schedulerPublication
+}{active: make(map[schedulerPublicationKey]*schedulerPublication)}
+
 func (r *accountRepository) publishSchedulerAccountSnapshot(ctx context.Context, id int64) error {
 	if r.schedulerCache == nil || id <= 0 {
 		return nil
 	}
+	key := schedulerPublicationKey{r.schedulerCache, r.sql, id}
+	_, entTx := r.client.Driver().(driver.Tx)
+	_, sqlTx := r.sql.(driver.Tx)
+	if entTx || sqlTx || dbent.TxFromContext(ctx) != nil || !reflect.ValueOf(key).Comparable() {
+		return r.publishSchedulerAccountOnce(ctx, id)
+	}
+	return key.publish(ctx, func() error {
+		// Detach from leader request cancellation so a disconnected caller never
+		// aborts a shared publication flight for live co-waiting callers.
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		return r.publishSchedulerAccountOnce(pubCtx, id)
+	})
+}
+
+func (key schedulerPublicationKey) publish(ctx context.Context, publish func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// A commit may have landed after the current locked read. All arrivals
+	// during that publication need one fresh read, never its old result.
+	p := &schedulerPublications
+	p.Lock()
+	flight := p.active[key]
+	if flight == nil {
+		flight = &schedulerPublication{done: make(chan struct{})}
+		p.active[key] = flight
+	} else if flight.started {
+		previous := flight
+		if previous.next == nil {
+			previous.next = &schedulerPublication{done: make(chan struct{})}
+		}
+		flight = previous.next
+		flight.waiters++
+		p.Unlock()
+		select {
+		case <-previous.done:
+		case <-ctx.Done():
+		}
+		p.Lock()
+		flight.waiters--
+		// Let a live waiter lead the trailing read with its own context.
+		if err := ctx.Err(); err != nil {
+			if !flight.started && flight.waiters == 0 {
+				if p.active[key] == flight {
+					delete(p.active, key)
+				} else {
+					previous.next = nil
+				}
+			}
+			p.Unlock()
+			return err
+		}
+		if flight.started {
+			p.Unlock()
+			select {
+			case <-flight.done:
+				return flight.err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	flight.started = true
+	p.Unlock()
+
+	// If a cache implementation panics, release the cohort without
+	// reporting a successful publication to the other callers.
+	completed := false
+	defer func() {
+		if !completed {
+			flight.err = errors.New("scheduler publication interrupted")
+		}
+		p.Lock()
+		if flight.next != nil {
+			p.active[key] = flight.next
+			flight.next = nil
+		} else {
+			delete(p.active, key)
+		}
+		close(flight.done)
+		p.Unlock()
+	}()
+	flight.err = publish()
+	completed = true
+	return flight.err
+}
+
+func (r *accountRepository) publishSchedulerAccountOnce(ctx context.Context, id int64) error {
 	return r.WithLatestSchedulerAccounts(ctx, []int64{id}, func(accounts []service.Account) error {
 		if len(accounts) == 0 {
 			return r.schedulerCache.DeleteAccount(ctx, id)

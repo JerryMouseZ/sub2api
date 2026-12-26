@@ -22,6 +22,7 @@ type usageBillingRepository struct {
 	admission    billingAdmission
 	stagedLanes  stagedBillingLanes
 	recoveryScan usageBillingRecoveryScan
+	balances     freshPreflightReads[float64]
 }
 
 func NewUsageBillingRepository(_ *dbent.Client, sqlDB *sql.DB) service.UsageBillingBatchRepository {
@@ -124,9 +125,6 @@ func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *servic
 			return nil, nil, service.AtBillingStage(service.BillingStageQueue, err)
 		}
 	}
-	if err := r.applyUsageBillingEffects(ctx, tx, cmd, result); err != nil {
-		return nil, nil, service.AtBillingStage(service.BillingStageEffects, err)
-	}
 	if err := writeUsageBillingQuote(ctx, tx, cmd, result.BalanceQueued); err != nil {
 		return nil, nil, service.AtBillingStage(service.BillingStageQuote, err)
 	}
@@ -141,6 +139,9 @@ func (r *usageBillingRepository) applyWithUsage(ctx context.Context, cmd *servic
 			return nil, nil, service.ErrUsageBillingRequestConflict
 		}
 		usage = &canonical
+	}
+	if err := r.applyUsageBillingEffects(ctx, tx, cmd, result); err != nil {
+		return nil, nil, service.AtBillingStage(service.BillingStageEffects, err)
 	}
 	if result.BalanceQueued {
 		// Last statement: keep stripe contention outside the usage/index writes.
@@ -212,7 +213,8 @@ func writeUsageBillingQuote(ctx context.Context, tx *sql.Tx, cmd *service.UsageB
 	if err != nil {
 		return err
 	}
-	// Both callers have already applied the normalized command's effects in tx.
+	// Direct debit evidence commits atomically with the effects. Queued
+	// debits receive evidence only when the settlement worker charges them.
 	// Quota-only, subscription and legacy quotes carry no wallet-debit evidence.
 	var payer, debit any
 	if cmd.BalanceCost > 0 && !queued {
@@ -436,6 +438,14 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 		}
 	}
 
+	// Match the batch lock order: API keys, platform quotas, then accounts.
+	if cmd.PlatformQuotaCost > 0 && cmd.PlatformQuotaPlatform != "" {
+		if err := incrementUsageBillingPlatformQuota(ctx, tx, cmd); err != nil {
+			return err
+		}
+		result.PlatformQuotaApplied = true
+	}
+
 	// 账号已不存在时跳过其配额计数，其余结算项不受影响。
 	if cmd.AccountQuotaCost > 0 && service.AccountTypeSupportsQuota(cmd.AccountType) {
 		quotaState, err := incrementUsageBillingAccountQuota(ctx, tx, cmd.AccountID, cmd.AccountQuotaCost, cmd.AccountQuotaHasDailyLimit, cmd.AccountQuotaHasWeeklyLimit)
@@ -443,12 +453,6 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 			return err
 		}
 		result.QuotaState = quotaState
-	}
-	if cmd.PlatformQuotaCost > 0 && cmd.PlatformQuotaPlatform != "" {
-		if err := incrementUsageBillingPlatformQuota(ctx, tx, cmd); err != nil {
-			return err
-		}
-		result.PlatformQuotaApplied = true
 	}
 	if cmd.TeamID == nil && cmd.BalanceCost > 0 && !result.BalanceQueued {
 		if err := advanceAutoCreditAfterDebit(ctx, tx, cmd, result); err != nil {

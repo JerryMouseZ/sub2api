@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -69,11 +70,12 @@ const (
 var (
 	// acquireScript 使用有序集合计数并在未达上限时添加槽位
 	// 使用 Redis TIME 命令获取服务器时间，避免多实例时钟不同步问题
-	// KEYS[1] = 普通槽位键，KEYS[2] = 对应 Live 槽位键
+	// KEYS[1] = 普通槽位键，KEYS[2] = 对应 Live 槽位键，可选 KEYS[3] = 活跃索引键
 	// ARGV[1] = maxConcurrency
 	// ARGV[2] = TTL（秒）
 	// ARGV[3] = requestID
-	// 返回 {是否成功, Redis 当前秒}，Go 侧复用同一时间源写活跃索引，省去额外 TIME 往返。
+	// 可选 ARGV[4] = 活跃索引 memberID，可选 ARGV[5] = 活跃索引过期偏移（秒，默认 TTL）
+	// 返回 {是否成功, Redis 当前秒}，非 Cluster 模式可在单次 RTT 内顺带更新活跃索引。
 	acquireScript = redis.NewScript(`
 		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
 		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
@@ -98,6 +100,12 @@ var (
 		if exists ~= false then
 			redis.call('ZADD', key, now, requestID)
 			redis.call('EXPIRE', key, ttl)
+			if KEYS[3] ~= nil and ARGV[4] ~= nil and ARGV[4] ~= '' then
+				local indexTTL = tonumber(ARGV[5]) or ttl
+				if indexTTL > 0 then
+					redis.pcall('ZADD', KEYS[3], now + indexTTL, ARGV[4])
+				end
+			end
 			return {1, now}
 		end
 
@@ -106,6 +114,12 @@ var (
 		if count < maxConcurrency then
 			redis.call('ZADD', key, now, requestID)
 			redis.call('EXPIRE', key, ttl)
+			if KEYS[3] ~= nil and ARGV[4] ~= nil and ARGV[4] ~= '' then
+				local indexTTL = tonumber(ARGV[5]) or ttl
+				if indexTTL > 0 then
+					redis.pcall('ZADD', KEYS[3], now + indexTTL, ARGV[4])
+				end
+			end
 			return {1, now}
 		end
 
@@ -404,9 +418,10 @@ var (
 	`)
 
 	// trackSlotScript 记录 stats-only 槽位，不做并发上限判断。
-	// KEYS[1] = 有序集合键
+	// KEYS[1] = 有序集合键，可选 KEYS[2] = 活跃索引键
 	// ARGV[1] = TTL（秒）
 	// ARGV[2] = requestID
+	// 可选 ARGV[3] = 活跃索引 memberID，可选 ARGV[4] = 活跃索引过期偏移（秒，默认 TTL）
 	trackSlotScript = redis.NewScript(`
 		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
 		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
@@ -422,6 +437,12 @@ var (
 		redis.call('ZREMRANGEBYSCORE', key, '-inf', expireBefore)
 		redis.call('ZADD', key, now, requestID)
 		redis.call('EXPIRE', key, ttl)
+		if KEYS[2] ~= nil and ARGV[3] ~= nil and ARGV[3] ~= '' then
+			local indexTTL = tonumber(ARGV[4]) or ttl
+			if indexTTL > 0 then
+				redis.pcall('ZADD', KEYS[2], now + indexTTL, ARGV[3])
+			end
+		end
 		return now
 	`)
 
@@ -469,10 +490,11 @@ var (
 	`)
 
 	// incrementWaitScript - refreshes TTL on each increment to keep queue depth accurate
-	// KEYS[1] = wait queue key
+	// KEYS[1] = wait queue key, optional KEYS[2] = active index key
 	// ARGV[1] = maxWait
 	// ARGV[2] = TTL in seconds
-	// 返回 {是否成功, Redis 当前秒}，供 Go 侧免额外 TIME 往返写活跃索引。
+	// optional ARGV[3] = active index memberID, optional ARGV[4] = active index expire offset seconds
+	// 返回 {是否成功, Redis 当前秒}，非 Cluster 模式可在单次 RTT 内顺带更新活跃索引。
 	incrementWaitScript = redis.NewScript(`
 		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
 		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
@@ -494,10 +516,19 @@ var (
 		-- Refresh TTL so long-running traffic doesn't expire active queue counters.
 		redis.call('EXPIRE', KEYS[1], ARGV[2])
 
+		if KEYS[2] ~= nil and ARGV[3] ~= nil and ARGV[3] ~= '' then
+			local indexTTL = tonumber(ARGV[4]) or tonumber(ARGV[2])
+			if indexTTL and indexTTL > 0 then
+				redis.pcall('ZADD', KEYS[2], now + indexTTL, ARGV[3])
+			end
+		end
+
 		return {1, now}
 	`)
 
 	// incrementAccountWaitScript - account-level wait queue count (refresh TTL on each increment)
+	// KEYS[1] = account wait queue key, optional KEYS[2] = active index key
+	// ARGV[1] = maxWait, ARGV[2] = TTL in seconds, optional ARGV[3] = memberID, optional ARGV[4] = index expire offset seconds
 	// 返回值同 incrementWaitScript：{是否成功, Redis 当前秒}。
 	incrementAccountWaitScript = redis.NewScript(`
 		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
@@ -519,6 +550,13 @@ var (
 
 		-- Refresh TTL so long-running traffic doesn't expire active queue counters.
 		redis.call('EXPIRE', KEYS[1], ARGV[2])
+
+		if KEYS[2] ~= nil and ARGV[3] ~= nil and ARGV[3] ~= '' then
+			local indexTTL = tonumber(ARGV[4]) or tonumber(ARGV[2])
+			if indexTTL and indexTTL > 0 then
+				redis.pcall('ZADD', KEYS[2], now + indexTTL, ARGV[3])
+			end
+		end
 
 		return {1, now}
 	`)
@@ -556,9 +594,10 @@ var (
 
 type concurrencyCache struct {
 	rdb                  *redis.Client
-	slotTTLSeconds       int // 槽位过期时间（秒）
-	waitQueueTTLSeconds  int // 等待队列过期时间（秒）
-	apiKeySlotTTLSeconds int // 普通 API Key 槽位独立过期时间（秒）；<=0 继承 slotTTLSeconds
+	slotTTLSeconds       int         // 槽位过期时间（秒）
+	waitQueueTTLSeconds  int         // 等待队列过期时间（秒）
+	apiKeySlotTTLSeconds int         // 普通 API Key 槽位独立过期时间（秒）；<=0 继承 slotTTLSeconds
+	crossSlotIndex       atomic.Bool // Redis Cluster 检测到 CROSSSLOT 后降级为分离写活跃索引
 }
 
 // NewConcurrencyCache 创建并发控制缓存
@@ -861,28 +900,79 @@ func runScriptInt64Pair(ctx context.Context, rdb *redis.Client, script *redis.Sc
 
 // Account slot operations
 
-func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
-	key := accountSlotKey(accountID)
+func (c *concurrencyCache) acquireSlotWithIndex(ctx context.Context, key, liveKey, indexKey string, id int64, maxConcurrency int, requestID string) (bool, error) {
 	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取，确保多实例时钟一致
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveAccountSlotKey(accountID)}, maxConcurrency, c.slotTTLSeconds, requestID)
+	if !c.crossSlotIndex.Load() && id > 0 {
+		result, _, err := runScriptInt64Pair(
+			ctx,
+			c.rdb,
+			acquireScript,
+			[]string{key, liveKey, indexKey},
+			maxConcurrency,
+			c.slotTTLSeconds,
+			requestID,
+			strconv.FormatInt(id, 10),
+			c.slotTTLSeconds,
+		)
+		if err == nil {
+			return result == 1, nil
+		}
+		if !redis.HasErrorPrefix(err, "CROSSSLOT") {
+			return false, err
+		}
+		c.crossSlotIndex.Store(true)
+	}
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveKey}, maxConcurrency, c.slotTTLSeconds, requestID)
 	if err != nil {
 		return false, err
 	}
 	if result == 1 {
-		// 成功占槽后标记活跃账号，后台清理即可从索引定位候选账号。
-		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, now+int64(c.slotTTLSeconds))
+		c.touchActiveIndexAt(ctx, indexKey, id, now+int64(c.slotTTLSeconds))
 	}
 	return result == 1, nil
 }
 
-func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {
-	key := accountSlotKey(accountID)
-	if err := c.rdb.ZRem(ctx, key, requestID).Err(); err != nil {
+func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+	return c.acquireSlotWithIndex(ctx, accountSlotKey(accountID), liveAccountSlotKey(accountID), accountActiveIndexKey, accountID, maxConcurrency, requestID)
+}
+
+// Only regular slots and waiters participate in this index. Prune all expired
+// members so Live ownership and capacity checks never observe stale regular slots.
+var releaseSlotScript = redis.NewScript(`
+redis.call('ZREM', KEYS[1], ARGV[1])
+local now = tonumber(redis.call('TIME')[1])
+local cutoff = now - tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cutoff)
+local ttl = 0
+if redis.call('ZCARD', KEYS[1]) > 0 then ttl = tonumber(ARGV[3]) end
+local wait = redis.pcall('GET', KEYS[2])
+if type(wait) == 'table' then return 0 end
+if (tonumber(wait) or 0) > 0 then ttl = math.max(ttl, tonumber(ARGV[4])) end
+if ttl > 0 then redis.pcall('ZADD', KEYS[3], now + ttl, ARGV[2])
+else redis.pcall('ZREM', KEYS[3], ARGV[2]) end
+return 1
+`)
+
+func (c *concurrencyCache) releaseSlot(ctx context.Context, spec slotIndexSpec, id int64, requestID string) error {
+	slot := spec.slotKey(id)
+	if id <= 0 {
+		return c.rdb.ZRem(ctx, slot, requestID).Err()
+	}
+	wait := spec.waitKey(id)
+	err := releaseSlotScript.Run(ctx, c.rdb, []string{slot, wait, spec.indexKey}, requestID, id, c.slotTTLSeconds, c.waitQueueTTLSeconds).Err()
+	if !redis.HasErrorPrefix(err, "CROSSSLOT") {
 		return err
 	}
-	// 释放后用真实负载刷新索引；若没有槽位和等待计数，会移除索引 member。
-	c.refreshAccountActiveIndex(ctx, accountID)
+	// Global indexes cannot share a cluster slot with every per-ID key.
+	if err := c.rdb.ZRem(ctx, slot, requestID).Err(); err != nil {
+		return err
+	}
+	c.refreshActiveIndex(ctx, spec.indexKey, id, slot, wait)
 	return nil
+}
+
+func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {
+	return c.releaseSlot(ctx, accountSlotIndex, accountID, requestID)
 }
 
 func (c *concurrencyCache) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
@@ -940,7 +1030,26 @@ func (c *concurrencyCache) GetAccountConcurrencyBatch(ctx context.Context, accou
 
 // TrackUserSlot reuses the regular user set and its existing stale-slot TTL.
 func (c *concurrencyCache) TrackUserSlot(ctx context.Context, userID int64, requestID string) error {
-	now, err := trackSlotScript.Run(ctx, c.rdb, []string{userSlotKey(userID)}, c.slotTTLSeconds, requestID).Int64()
+	key := userSlotKey(userID)
+	if !c.crossSlotIndex.Load() && userID > 0 {
+		err := trackSlotScript.Run(
+			ctx,
+			c.rdb,
+			[]string{key, userActiveIndexKey},
+			c.slotTTLSeconds,
+			requestID,
+			strconv.FormatInt(userID, 10),
+			c.slotTTLSeconds,
+		).Err()
+		if err == nil {
+			return nil
+		}
+		if !redis.HasErrorPrefix(err, "CROSSSLOT") {
+			return err
+		}
+		c.crossSlotIndex.Store(true)
+	}
+	now, err := trackSlotScript.Run(ctx, c.rdb, []string{key}, c.slotTTLSeconds, requestID).Int64()
 	if err == nil {
 		c.touchActiveIndexAt(ctx, userActiveIndexKey, userID, now+int64(c.slotTTLSeconds))
 	}
@@ -952,27 +1061,11 @@ func (c *concurrencyCache) ReleaseTrackedUserSlot(ctx context.Context, userID in
 }
 
 func (c *concurrencyCache) AcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
-	key := userSlotKey(userID)
-	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取，确保多实例时钟一致
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveUserSlotKey(userID)}, maxConcurrency, c.slotTTLSeconds, requestID)
-	if err != nil {
-		return false, err
-	}
-	if result == 1 {
-		// 成功占槽后标记活跃用户，避免启动清理依赖全量 SCAN。
-		c.touchActiveIndexAt(ctx, userActiveIndexKey, userID, now+int64(c.slotTTLSeconds))
-	}
-	return result == 1, nil
+	return c.acquireSlotWithIndex(ctx, userSlotKey(userID), liveUserSlotKey(userID), userActiveIndexKey, userID, maxConcurrency, requestID)
 }
 
 func (c *concurrencyCache) ReleaseUserSlot(ctx context.Context, userID int64, requestID string) error {
-	key := userSlotKey(userID)
-	if err := c.rdb.ZRem(ctx, key, requestID).Err(); err != nil {
-		return err
-	}
-	// 释放后按 Redis 中剩余负载修正索引状态。
-	c.refreshUserActiveIndex(ctx, userID)
-	return nil
+	return c.releaseSlot(ctx, userSlotIndex, userID, requestID)
 }
 
 func (c *concurrencyCache) GetUserConcurrency(ctx context.Context, userID int64) (int, error) {
@@ -1592,17 +1685,38 @@ func (c *concurrencyCache) GetAPIKeyConcurrencyBatch(ctx context.Context, apiKey
 
 // Wait queue operations
 
-func (c *concurrencyCache) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
-	key := waitQueueKey(userID)
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, incrementWaitScript, []string{key}, maxWait, c.waitQueueTTLSeconds)
+func (c *concurrencyCache) incrementWaitWithIndex(ctx context.Context, script *redis.Script, key, indexKey string, id int64, maxWait int) (bool, error) {
+	if !c.crossSlotIndex.Load() && id > 0 {
+		result, _, err := runScriptInt64Pair(
+			ctx,
+			c.rdb,
+			script,
+			[]string{key, indexKey},
+			maxWait,
+			c.waitQueueTTLSeconds,
+			strconv.FormatInt(id, 10),
+			c.waitQueueTTLSeconds,
+		)
+		if err == nil {
+			return result == 1, nil
+		}
+		if !redis.HasErrorPrefix(err, "CROSSSLOT") {
+			return false, err
+		}
+		c.crossSlotIndex.Store(true)
+	}
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, script, []string{key}, maxWait, c.waitQueueTTLSeconds)
 	if err != nil {
 		return false, err
 	}
 	if result == 1 {
-		// 等待队列也会让用户保持“活跃”，否则槽位为 0 时后台任务可能漏看等待计数。
-		c.touchActiveIndexAt(ctx, userActiveIndexKey, userID, now+int64(c.waitQueueTTLSeconds))
+		c.touchActiveIndexAt(ctx, indexKey, id, now+int64(c.waitQueueTTLSeconds))
 	}
 	return result == 1, nil
+}
+
+func (c *concurrencyCache) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
+	return c.incrementWaitWithIndex(ctx, incrementWaitScript, waitQueueKey(userID), userActiveIndexKey, userID, maxWait)
 }
 
 func (c *concurrencyCache) DecrementWaitCount(ctx context.Context, userID int64) error {
@@ -1618,16 +1732,7 @@ func (c *concurrencyCache) DecrementWaitCount(ctx context.Context, userID int64)
 // Account wait queue operations
 
 func (c *concurrencyCache) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	key := accountWaitKey(accountID)
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, incrementAccountWaitScript, []string{key}, maxWait, c.waitQueueTTLSeconds)
-	if err != nil {
-		return false, err
-	}
-	if result == 1 {
-		// 账号级等待队列同样写入账号活跃索引，供负载查询和清理任务使用。
-		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, now+int64(c.waitQueueTTLSeconds))
-	}
-	return result == 1, nil
+	return c.incrementWaitWithIndex(ctx, incrementAccountWaitScript, accountWaitKey(accountID), accountActiveIndexKey, accountID, maxWait)
 }
 
 func (c *concurrencyCache) DecrementAccountWaitCount(ctx context.Context, accountID int64) error {
@@ -1738,6 +1843,8 @@ func (c *concurrencyCache) getUsersLoadBatchExcluding(ctx context.Context, users
 	type userCmds struct {
 		id             int64
 		maxConcurrency int
+		slotKey        string
+		excludeArgs    []any
 		pruneCmd       *redis.IntCmd
 		pruneLiveCmd   *redis.IntCmd
 		zcardCmd       *redis.IntCmd
@@ -1753,6 +1860,7 @@ func (c *concurrencyCache) getUsersLoadBatchExcluding(ctx context.Context, users
 		uc := userCmds{
 			id:             u.ID,
 			maxConcurrency: u.MaxConcurrency,
+			slotKey:        slotKey,
 			pruneCmd:       pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10)),
 			pruneLiveCmd:   pipe.ZRemRangeByScore(ctx, liveKey, "-inf", strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10)),
 			liveCmd:        pipe.ZCard(ctx, liveKey),
@@ -1763,20 +1871,20 @@ func (c *concurrencyCache) getUsersLoadBatchExcluding(ctx context.Context, users
 			for _, source := range sources {
 				args = append(args, source)
 			}
-			// EVAL works on a cold script cache when queued in a pipeline.
-			uc.countCmd = countUserSlotsExcludingScript.Eval(ctx, pipe, []string{slotKey}, args...)
+			uc.excludeArgs = args
+			uc.countCmd = countUserSlotsExcludingScript.EvalSha(ctx, pipe, []string{slotKey}, args...)
 		} else {
 			uc.zcardCmd = pipe.ZCard(ctx, slotKey)
 		}
 		cmds = append(cmds, uc)
 	}
 
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) && !redis.HasErrorPrefix(err, "NOSCRIPT") {
 		return nil, fmt.Errorf("pipeline exec: %w", err)
 	}
 
-	loadMap := make(map[int64]*service.UserLoadInfo, len(users))
-	for _, uc := range cmds {
+	for i := range cmds {
+		uc := &cmds[i]
 		// Exec reports only the first command error. An earlier missing wait
 		// GET can mask a later WRONGTYPE/ACL error, including pruning failures.
 		for _, cmd := range []*redis.IntCmd{uc.pruneCmd, uc.pruneLiveCmd, uc.zcardCmd, uc.liveCmd} {
@@ -1784,6 +1892,22 @@ func (c *concurrencyCache) getUsersLoadBatchExcluding(ctx context.Context, users
 				return nil, fmt.Errorf("user %d load command: %w", uc.id, cmd.Err())
 			}
 		}
+		if uc.countCmd != nil {
+			if redis.HasErrorPrefix(uc.countCmd.Err(), "NOSCRIPT") {
+				uc.countCmd = countUserSlotsExcludingScript.Eval(ctx, pipe, []string{uc.slotKey}, uc.excludeArgs...)
+			} else if err := uc.countCmd.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if pipe.Len() > 0 {
+		if _, err := pipe.Exec(ctx); err != nil {
+			return nil, fmt.Errorf("reload user slot count script: %w", err)
+		}
+	}
+
+	loadMap := make(map[int64]*service.UserLoadInfo, len(users))
+	for _, uc := range cmds {
 		var currentConcurrency int
 		if uc.countCmd != nil {
 			currentConcurrency, err = uc.countCmd.Int()

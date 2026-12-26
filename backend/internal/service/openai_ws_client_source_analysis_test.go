@@ -152,7 +152,64 @@ func FuzzIssue1160ClientSourcePortability(f *testing.F) {
 
 var issue1160PortabilitySink [2]bool
 
+func TestIssue1160ClientSourcePlainBoundaries(t *testing.T) {
+	for _, raw := range []string{
+		`{"stream": true, "input":[{"content":[{"text":"你好\\\"\u0061","type":"output_text"}],"role":"assistant"},{"role":"user","content":[]}]}`,
+		`{"input":[{"role":"user","role":"assistant","content":"x"}]}`,
+		`{"input":[{"role":"user","content":[{"text":"x","te\u0078t":"y","type":"text"}]}]}`,
+		`{"input":[{"role":"user","content":[{"text":"x","type":"text","type":"text"}]}]}`,
+		`{"input":[{"role":"user","content":"bad\q"}]}`,
+		`{"input":"x","stream":true,}`,
+		`{"input":"x","metadata":{"encrypted_content":"opaque"}}`,
+	} {
+		issue1160CheckPortability(t, []byte(raw))
+	}
+	for _, depth := range []int{63, 64, 127, 128} {
+		issue1160CheckPortability(t, []byte(`{"input":"x","metadata":`+strings.Repeat("[", depth)+"0"+strings.Repeat("]", depth)+"}"))
+	}
+}
+
+// Frozen current arm at 869264ea. The older baseline below validates twice.
+func issue1160BaseSource(raw []byte) (bool, bool) {
+	if !openAIEncryptedJSONUnambiguous(raw) {
+		return false, false
+	}
+	root := gjson.ParseBytes(raw)
+	return openAIWSHandshakeRootPortable(root), openAIWSFullHistoryRootPortable(root)
+}
+
+func benchmarkIssue1160Ingress(b *testing.B) {
+	for _, size := range []int{32 << 10, 1436549} {
+		for _, tc := range []struct{ name, body string }{
+			{"plain", `{"model":"fixture","stream":true,"store":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"%s"}]}]}`},
+			{"escaped", `{"in\u0070ut":"%s"}`},
+			{"duplicate", `{"input":[{"role":"user","content":"%s","cont\u0065nt":"duplicate"}]}`},
+			{"opaque", `{"input":[{"type":"reasoning","encrypted_content":"%s"}]}`},
+			{"rewritten", `{"input":[{"role":"assistant","content":"%s"}]}`},
+		} {
+			raw := []byte(fmt.Sprintf(tc.body, strings.Repeat("x", size-len(tc.body)+2)))
+			strict, legacy := issue1160BaseSource(raw)
+			for _, arm := range []struct {
+				name  string
+				check func([]byte) (bool, bool)
+			}{{"base", issue1160BaseSource}, {"current", openAIWSClientSourcePortability}} {
+				b.Run(fmt.Sprintf("%d/%s/%s", size, tc.name, arm.name), func(b *testing.B) {
+					b.ReportAllocs()
+					b.SetBytes(int64(size))
+					for b.Loop() {
+						s, l := arm.check(raw)
+						if s != strict || l != legacy {
+							b.Fatal("decision mismatch")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 func BenchmarkIssue1160ClientSourcePortability(b *testing.B) {
+	b.Run("ingress", benchmarkIssue1160Ingress)
 	// Same-process synthetic admission checks only, not handler/WS/production CPU.
 	for _, mib := range []int{10, 30, 70} {
 		for _, scenario := range []string{"long_text", "many_messages", "opaque_history"} {

@@ -31,7 +31,7 @@ func (r *accountRepository) SchedulingAccount(ctx context.Context, accountID int
 // rows. A non-nil zero policy ID includes all bound groups for each account.
 func (r *accountRepository) SchedulingAccountWithParent(ctx context.Context, accountID int64) (*service.Account, *service.Account, error) {
 	var zeroGroupID int64
-	entities, err := r.readRouteEntities(ctx, func(s *entsql.Selector) {
+	entities, err := r.readFreshRouteSnapshot(ctx, freshRouteSnapshotKey{kind: "schedule-parent", id: accountID}, func(s *entsql.Selector) {
 		dialect := entsql.Dialect(s.Dialect())
 		target := dialect.Table(dbaccount.Table).As("target")
 		ids := dialect.SelectExpr(entsql.Raw("unnest(ARRAY[target.id, target.parent_account_id])")).
@@ -64,12 +64,13 @@ func (r *accountRepository) SchedulingAccountWithParent(ctx context.Context, acc
 }
 
 func (r *accountRepository) readSchedulingAccount(ctx context.Context, accountID, groupID int64) (*service.Account, *service.Group, error) {
-	a, group, _, err := r.readSchedulingAccountWhere(ctx, accountID, groupID, dbaccount.IDEQ(accountID))
+	a, group, _, err := r.readSchedulingAccountWhere(ctx, freshRouteSnapshotKey{kind: "schedule", id: accountID, groupID: groupID}, dbaccount.IDEQ(accountID))
 	return a, group, err
 }
 
-func (r *accountRepository) readSchedulingAccountWhere(ctx context.Context, accountID, groupID int64, filter predicate.Account) (*service.Account, *service.Group, bool, error) {
-	entities, err := r.readRouteEntities(ctx, filter, &groupID)
+func (r *accountRepository) readSchedulingAccountWhere(ctx context.Context, key freshRouteSnapshotKey, filter predicate.Account) (*service.Account, *service.Group, bool, error) {
+	accountID, groupID := key.id, key.groupID
+	entities, err := r.readFreshRouteSnapshot(ctx, key, filter, &groupID)
 	if err != nil {
 		return nil, nil, false, err
 	}

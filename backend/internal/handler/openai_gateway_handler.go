@@ -3488,7 +3488,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	)
 	if err != nil {
 		reqLog.Warn("openai.account_slot_quick_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-		status, errType, code, message := concurrencyErrorResponse(err, "account")
+		status, errType, code, message := openAIConcurrencyErrorResponse(c, err, "account")
 		writeError(status, errType, code, message)
 		return nil, openAISlotAcquireFailed
 	}
@@ -3522,6 +3522,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 			zap.Int64("account_id", account.ID),
 			zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 		)
+		c.Set(openAIRejectionSource, "account_queue")
 		writeError(http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later")
 		return nil, openAISlotAcquireFailed
 	}
@@ -3545,7 +3546,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	)
 	if err != nil {
 		reqLog.Warn("openai.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-		status, errType, code, message := concurrencyErrorResponse(err, "account")
+		status, errType, code, message := openAIConcurrencyErrorResponse(c, err, "account")
 		writeError(status, errType, code, message)
 		return nil, openAISlotAcquireFailed
 	}
@@ -3627,6 +3628,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	if !ingressLeaseAcquired {
 		reqLog.Info("openai.websocket_ingress_capacity_rejected", zap.Int("max_ingress_connections_per_api_key", maxIngressConnections))
 		c.Header("Retry-After", "5")
+		c.Set(openAIRejectionSource, "websocket_concurrency")
 		h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Too many open WebSocket connections, please retry later")
 		return
 	}
@@ -5475,17 +5477,43 @@ func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, stream
 	if acquired {
 		return release, true
 	}
+	c.Set(openAIRejectionSource, "image_concurrency")
 	h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayConcurrencyLimitCode, "Image generation concurrency limit exceeded, please retry later", streamStarted, false)
 	return nil, false
 }
 
+const openAIRejectionSource = "X-Gateway-Rejection-Source"
+
+func openAIConcurrencyErrorResponse(c *gin.Context, err error, slot string) (int, string, string, string) {
+	status, typ, code, message := concurrencyErrorResponse(err, slot)
+	if status == http.StatusTooManyRequests {
+		c.Set(openAIRejectionSource, concurrencyRejectionSource(err, slot))
+	}
+	return status, typ, code, message
+}
+
+// Set headers only after the compact heartbeat has relinquished the writer.
+// A committed stream can still report the same bounded label in logs.
+func reportOpenAIRejection(c *gin.Context) {
+	source := c.GetString(openAIRejectionSource)
+	if source == "" {
+		source = "policy"
+	}
+	if c.Writer.Written() {
+		logger.L().Info("openai.rate_limited", zap.String("rejection_source", source))
+		return
+	}
+	c.Header(openAIRejectionSource, source)
+}
+
 // handleConcurrencyError handles concurrency-related acquire errors.
 func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotType string, streamStarted bool) {
-	status, errType, code, message := concurrencyErrorResponse(err, slotType)
+	status, errType, code, message := openAIConcurrencyErrorResponse(c, err, slotType)
 	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted, false)
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	c.Set(openAIRejectionSource, "upstream")
 	if gatewayRateLimited(c, failoverErr, h.cfg) {
 		h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", gatewayRateLimitMessage, streamStarted || c.Writer.Written())
 		return
@@ -5724,6 +5752,7 @@ func credentialFailoverClientResponse(failoverErr *service.UpstreamFailoverError
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhaustedSimple(c *gin.Context, statusCode int, streamStarted bool) {
+	c.Set(openAIRejectionSource, "upstream")
 	status, errType, errMsg := h.mapUpstreamError(statusCode)
 	service.SetOpsUpstreamError(c, statusCode, errMsg, "")
 	h.handleStreamingAwareError(c, status, errType, errMsg, streamStarted)
@@ -5764,6 +5793,9 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(
 	// happens-before，接管 ResponseWriter），并升级为流内错误处理。
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
 		streamStarted = true
+	}
+	if status == http.StatusTooManyRequests && (streamStarted || code != "") {
+		reportOpenAIRejection(c)
 	}
 	if streamStarted {
 		if countTowardsSLA {
@@ -5949,7 +5981,11 @@ func openAIFirstOutputFailoverExhausted(failoverErr *service.UpstreamFailoverErr
 func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType, message string) {
 	// body-signal compact 心跳可能已把响应头提交为 200：JSON 错误体会与已
 	// 提交的 SSE 流交错，必须降级为 response.failed 终止事件（#3887）。
-	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+	committed := service.StopOpenAICompactSSEKeepaliveCommitted(c)
+	if status == http.StatusTooManyRequests {
+		reportOpenAIRejection(c)
+	}
+	if committed {
 		service.MarkOpsStreamError(c, errType, message, status)
 		if writeResponsesFailedSSE(c, errType, "", message) {
 			return

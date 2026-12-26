@@ -390,6 +390,19 @@ func captureVideo(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) er
 	if !claimed {
 		return service.ErrUsageBillingRequestConflict
 	}
+	// Insert immutable quote and usage_logs (including financial-rollup trigger)
+	// before acquiring mutable wallet/account row locks, matching direct and staged billing.
+	if err = insertUsageBillingQuote(ctx, tx, c); err != nil {
+		return err
+	}
+	logs := usageLogRepository{sql: tx}
+	inserted, err := logs.createSingle(ctx, tx, u)
+	if err != nil {
+		return err
+	}
+	if !inserted {
+		return service.ErrUsageBillingRequestConflict
+	}
 	if c.SubscriptionID == nil {
 		if err = videoMoney(ctx, tx, v, "capture"); err != nil {
 			return err
@@ -412,17 +425,6 @@ func captureVideo(ctx context.Context, tx *sql.Tx, v *service.VideoPrecharge) er
 		if err = advanceAutoCreditAfterDebit(ctx, tx, c, result); err != nil {
 			return err
 		}
-	}
-	if err = insertUsageBillingQuote(ctx, tx, c); err != nil {
-		return err
-	}
-	logs := usageLogRepository{sql: tx}
-	inserted, err := logs.createSingle(ctx, tx, u)
-	if err != nil {
-		return err
-	}
-	if !inserted {
-		return service.ErrUsageBillingRequestConflict
 	}
 	return nil
 }

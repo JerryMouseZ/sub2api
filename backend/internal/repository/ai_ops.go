@@ -971,6 +971,27 @@ func (r *accountRepository) ListAIOpsActions(ctx context.Context) ([]service.AIO
 }
 
 func (r *accountRepository) AIOpsRuntime(ctx context.Context, ids []int64) (map[int64]service.AIOpsRuntime, error) {
+	if len(ids) == 1 && ids[0] > 0 && r.canShareFreshAuthority(ctx) {
+		id := ids[0]
+		v, err := r.routeSnapshots.runtime.read(ctx, id, func(read context.Context) (optionalAIOpsRuntime, error) {
+			state, err := r.readAIOpsRuntime(read, []int64{id})
+			v, found := state[id]
+			return optionalAIOpsRuntime{v, found}, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[int64]service.AIOpsRuntime)
+		if v.found {
+			v.state.LoadFactor = copyRoutePointer(v.state.LoadFactor)
+			out[id] = v.state
+		}
+		return out, nil
+	}
+	return r.readAIOpsRuntime(ctx, ids)
+}
+
+func (r *accountRepository) readAIOpsRuntime(ctx context.Context, ids []int64) (map[int64]service.AIOpsRuntime, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	out := map[int64]service.AIOpsRuntime{}

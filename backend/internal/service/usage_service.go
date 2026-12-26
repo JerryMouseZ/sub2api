@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"sync"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -56,6 +60,7 @@ type UsageStats struct {
 
 // UsageService 使用统计服务
 type UsageService struct {
+	dashboard            userDashboardCache
 	discountDisabled     bool
 	usageRepo            UsageLogRepository
 	userRepo             UserRepository
@@ -290,13 +295,104 @@ func (s *UsageService) Delete(ctx context.Context, id int64) error {
 	return nil
 }
 
+const (
+	userDashboardTTL      = 5 * time.Second
+	userDashboardMaxUsers = 1024
+)
+
+type userDashboardCache struct {
+	flight  singleflight.Group
+	mu      sync.RWMutex
+	entries map[int64]userDashboardEntry
+	order   []int64
+}
+
+type userDashboardEntry struct {
+	stats   *usagestats.UserDashboardStats
+	expires time.Time
+}
+
+func (c *userDashboardCache) lookup(userID int64) *usagestats.UserDashboardStats {
+	c.mu.RLock()
+	entry := c.entries[userID]
+	c.mu.RUnlock()
+	if time.Now().Before(entry.expires) {
+		return entry.stats
+	}
+	return nil
+}
+
+func (c *userDashboardCache) store(userID int64, stats *usagestats.UserDashboardStats) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[int64]userDashboardEntry)
+	}
+	// Fixed TTL keeps the insertion queue ordered by expiration.
+	now := time.Now()
+	for len(c.order) > 0 && (len(c.order) >= userDashboardMaxUsers || !now.Before(c.entries[c.order[0]].expires)) {
+		delete(c.entries, c.order[0])
+		c.order = c.order[1:]
+	}
+	c.order = append(c.order, userID)
+	c.entries[userID] = userDashboardEntry{stats: stats, expires: now.Add(userDashboardTTL)}
+}
+
+func cloneUserDashboardStats(stats *usagestats.UserDashboardStats) *usagestats.UserDashboardStats {
+	if stats == nil {
+		return nil
+	}
+	out := *stats
+	out.ByPlatform = slices.Clone(stats.ByPlatform)
+	out.UsageDiscountRanks = slices.Clone(stats.UsageDiscountRanks)
+	for i, rank := range out.UsageDiscountRanks {
+		if rank.Chart != nil {
+			chart := *rank.Chart
+			chart.Bars = slices.Clone(chart.Bars)
+			chart.Points = slices.Clone(chart.Points)
+			out.UsageDiscountRanks[i].Chart = &chart
+		}
+	}
+	if stats.YesterdaySiteRank != nil {
+		rank := *stats.YesterdaySiteRank
+		out.YesterdaySiteRank = &rank
+	}
+	return &out
+}
+
 // GetUserDashboardStats returns per-user dashboard summary stats.
 func (s *UsageService) GetUserDashboardStats(ctx context.Context, userID int64) (*usagestats.UserDashboardStats, error) {
-	stats, err := s.usageRepo.GetUserDashboardStats(ctx, userID)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("get user dashboard stats: %w", err)
 	}
-	return stats, nil
+	c := &s.dashboard
+	if stats := c.lookup(userID); stats != nil {
+		return cloneUserDashboardStats(stats), nil
+	}
+	done := c.flight.DoChan(strconv.FormatInt(userID, 10), func() (any, error) {
+		if stats := c.lookup(userID); stats != nil {
+			return stats, nil
+		}
+		// A disconnected poll must not cancel other callers' shared read.
+		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		stats, err := s.usageRepo.GetUserDashboardStats(queryCtx, userID)
+		if err == nil && stats != nil {
+			stats = cloneUserDashboardStats(stats)
+			c.store(userID, stats)
+		}
+		return stats, err
+	})
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("get user dashboard stats: %w", ctx.Err())
+	case result := <-done:
+		if result.Err != nil {
+			return nil, fmt.Errorf("get user dashboard stats: %w", result.Err)
+		}
+		stats, _ := result.Val.(*usagestats.UserDashboardStats)
+		return cloneUserDashboardStats(stats), nil
+	}
 }
 
 // GetAPIKeyDashboardStats returns dashboard summary stats filtered by API Key.

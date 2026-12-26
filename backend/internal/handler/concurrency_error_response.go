@@ -155,3 +155,44 @@ func concurrencyErrorResponse(err error, slotType string) (int, string, string, 
 
 	return http.StatusServiceUnavailable, "api_error", "", "Service temporarily unavailable, please retry later"
 }
+
+// Only fixed labels may reach the response, even for wrapped slot errors.
+func concurrencyRejectionSource(err error, slot string) string {
+	var key *service.APIKeyQueueError
+	if errors.As(err, &key) {
+		switch key.Kind {
+		case service.APIKeyQueueErrorFull, service.APIKeyQueueErrorTimeout:
+			return "key_queue"
+		default:
+			return "policy"
+		}
+	}
+	var queue *WaitQueueFullError
+	var limit *ConcurrencyError
+	if errors.As(err, &queue) {
+		if queue.SlotType != "" {
+			slot = queue.SlotType
+		}
+		switch slot {
+		case "user":
+			return "user_queue"
+		case "account":
+			return "account_queue"
+		case "API key":
+			return "key_queue"
+		}
+		return "queue"
+	}
+	if errors.As(err, &limit) && limit.SlotType != "" {
+		slot = limit.SlotType
+	}
+	switch slot {
+	case "API key":
+		return "key_concurrency"
+	case "user":
+		return "user_concurrency"
+	case "account":
+		return "account_concurrency"
+	}
+	return "concurrency"
+}

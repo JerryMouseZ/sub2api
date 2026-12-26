@@ -146,6 +146,18 @@ func (s *ContentModerationService) ManageModerationUser(ctx context.Context, use
 // Capture before any external or asynchronous work. A missing version fails closed
 // for account mutations while the original content review continues normally.
 func (s *ContentModerationService) CaptureModerationUserVersion(ctx context.Context, id int64) *int64 {
+	if id <= 0 || s == nil {
+		return nil
+	}
+	if repo, ok := s.repo.(interface {
+		GetModerationUserVersion(context.Context, int64) (int64, error)
+	}); ok {
+		version, err := repo.GetModerationUserVersion(ctx, id)
+		if err != nil {
+			return nil
+		}
+		return &version
+	}
 	state := s.captureModerationUserState(ctx, id)
 	if state == nil {
 		return nil

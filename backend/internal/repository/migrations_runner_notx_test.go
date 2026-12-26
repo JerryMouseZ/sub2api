@@ -450,3 +450,27 @@ func prepareMigrationsBootstrapExpectations(mock sqlmock.Sqlmock) {
 	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM atlas_schema_revisions").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 }
+
+func TestMigrationsRunnerAccountExtraIndexesRetry(t *testing.T) {
+	content, err := migrations.FS.ReadFile(accountExtraIndexesMigration)
+	require.NoError(t, err)
+	nonTx, err := validateMigrationExecutionMode(accountExtraIndexesMigration, string(content))
+	require.NoError(t, err)
+	require.True(t, nonTx)
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	for _, name := range []string{
+		"idx_accounts_upstream_cost_guard_scan_v2",
+		"idx_accounts_upstream_pool_v2",
+		"accounts_domestic_route_probe_due_v2",
+	} {
+		require.Contains(t, string(content), "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+name+"\n")
+		mock.ExpectQuery("SELECT EXISTS").WithArgs(name).
+			WillReturnRows(sqlmock.NewRows([]string{"invalid"}).AddRow(true))
+		mock.ExpectExec("DROP INDEX CONCURRENTLY IF EXISTS " + name).WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+	require.NoError(t, prepareNonTransactionalMigration(t.Context(), db, accountExtraIndexesMigration))
+	require.NoError(t, mock.ExpectationsWereMet())
+}

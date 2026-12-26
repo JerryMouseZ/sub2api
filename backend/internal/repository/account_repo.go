@@ -51,9 +51,11 @@ import (
 //   - sql: 原生 SQL 执行器，用于复杂查询和批量操作
 //   - schedulerCache: 调度器缓存，用于在账号状态变更时同步快照
 type accountRepository struct {
-	routeReads chan struct{} // shared across transaction-scoped repository copies
-	client     *dbent.Client // Ent ORM 客户端
-	sql        sqlExecutor   // 原生 SQL 执行接口
+	routeReads     chan struct{}               // shared across transaction-scoped repository copies
+	poolAdmission  *upstreamPoolAdmissionLanes // committed primary reads only
+	routeSnapshots *freshRouteSnapshotLanes    // no completed-result cache
+	client         *dbent.Client               // Ent ORM 客户端
+	sql            sqlExecutor                 // 原生 SQL 执行接口
 	// schedulerCache 用于在账号状态变更时主动同步快照到缓存，
 	// 确保粘性会话能及时感知账号不可用状态。
 	// Used to proactively sync account snapshot to cache when status changes,
@@ -152,7 +154,7 @@ func NewAdminAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCac
 // newAccountRepositoryWithSQL 是内部构造函数，支持依赖注入 SQL 执行器。
 // 这种设计便于单元测试时注入 mock 对象。
 func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedulerCache service.SchedulerCache) *accountRepository {
-	r := &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache, oauth429RoutingModel: new(atomic.Pointer[string])}
+	r := &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache, oauth429RoutingModel: new(atomic.Pointer[string]), poolAdmission: &upstreamPoolAdmissionLanes{}, routeSnapshots: &freshRouteSnapshotLanes{}}
 	if db, ok := sqlq.(*sql.DB); ok && db != nil {
 		if n := db.Stats().MaxOpenConnections; n >= 4 {
 			// Bound read snapshots before they borrow a connection. Leave at
@@ -433,14 +435,26 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 	return nil
 }
 
-// WithUpstreamPoolAdmission holds a shared row lock until admission completes.
+// WithUpstreamPoolAdmission locks only the admission config through slot acquisition.
 func (r *accountRepository) WithUpstreamPoolAdmission(ctx context.Context, id int64, fn func(*service.Account) error) error {
+	// Transaction-local or alternate executors cannot share a committed snapshot.
+	if r.poolAdmission == nil || dbent.TxFromContext(ctx) != nil {
+		return r.withLockedUpstreamPoolAdmission(ctx, id, fn)
+	}
+	if _, ok := r.sql.(*sql.DB); !ok {
+		return r.withLockedUpstreamPoolAdmission(ctx, id, fn)
+	}
+	return r.poolAdmission.apply(ctx, id, r.withLockedUpstreamPoolAdmission, fn)
+}
+
+func (r *accountRepository) withLockedUpstreamPoolAdmission(ctx context.Context, id int64, fn func(*service.Account) error) error {
 	tx, err := r.client.Tx(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.Client().QueryContext(ctx, `SELECT concurrency,COALESCE(extra->>'upstream_pool_id','0')::bigint,COALESCE(extra->>'upstream_pool_concurrency','0')::bigint FROM accounts WHERE id=$1 AND deleted_at IS NULL FOR SHARE`, id)
+	rows, err := tx.Client().QueryContext(ctx, `SELECT concurrency, upstream_pool_id, upstream_pool_concurrency
+		FROM account_admission_config WHERE account_id=$1 AND deleted_at IS NULL FOR SHARE`, id)
 	if err != nil {
 		return err
 	}

@@ -67,6 +67,12 @@ var lastBalanceLagWarning atomic.Int64
 // Both terms use one MVCC snapshot, including rows in retry backoff. A pending
 // credit receivable has already increased users.balance, so never add it again.
 func (r *usageBillingRepository) EffectiveBillingBalance(ctx context.Context, userID int64) (float64, error) {
+	// Eligibility and reservation are separate reads. A debit committed in
+	// between must be visible: never reuse an earlier request/status result.
+	return r.balances.read(ctx, userID, r.readEffectiveBillingBalance)
+}
+
+func (r *usageBillingRepository) readEffectiveBillingBalance(ctx context.Context, userID int64) (float64, error) {
 	start := time.Now()
 	var balance float64
 	var pending int64
@@ -266,14 +272,19 @@ func applyBalanceGroup(ctx context.Context, tx *sql.Tx, ids []int64) ([]service.
 	}
 	// Release only these exact events, after all credit work. Conditional
 	// count checks and the nonnegative constraints guard against ledger drift.
+	// Lock the pending rows in producer order before updating each stripe.
 	err = tx.QueryRowContext(ctx, `WITH removed AS (
         DELETE FROM billing_balance_settlements WHERE id=ANY($1::bigint[])
         RETURNING user_id,id%128 AS stripe,amount_usd
     ), totals AS (
         SELECT user_id,stripe,sum(amount_usd) AS amount,count(*) AS n FROM removed GROUP BY user_id,stripe
+    ), locked AS (
+        SELECT p.user_id,p.stripe,t.amount,t.n FROM billing_balance_pending p
+        JOIN totals t ON p.user_id=t.user_id AND p.stripe=t.stripe
+        ORDER BY p.user_id,p.stripe FOR NO KEY UPDATE OF p
     ), adjusted AS (
         UPDATE billing_balance_pending p SET amount_usd=p.amount_usd-t.amount,event_count=p.event_count-t.n
-        FROM totals t WHERE p.user_id=t.user_id AND p.stripe=t.stripe RETURNING t.n
+        FROM locked t WHERE p.user_id=t.user_id AND p.stripe=t.stripe RETURNING t.n
     ) SELECT COALESCE(sum(n),0) FROM adjusted`, pq.Array(ids)).Scan(&n)
 	if err != nil {
 		return nil, err

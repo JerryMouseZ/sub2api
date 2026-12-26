@@ -1,10 +1,12 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -57,6 +59,10 @@ func (j *postgresWalletJournal) Close() error {
 }
 func (j *postgresWalletJournal) ApplyUsage(ctx context.Context, c *service.UsageBillingCommand, u *service.UsageLog) (*service.UsageBillingRecovery, error) {
 	if c == nil || !canQueueBalance(c, u) || !j.settlement.balanceMergeEnabled(c.UserID) {
+		if c != nil && c.UserID > 0 {
+			unlock := j.batches.lockDirectFallback(c.UserID)
+			defer unlock()
+		}
 		return j.settlement.ApplyUsage(ctx, c, u)
 	}
 	c.Normalize()
@@ -198,9 +204,13 @@ func insertWalletTickets(ctx context.Context, tx *sql.Tx, ops []service.WalletMu
 // Recovery and normal ACKs use immutable insertion IDs. Only pending rows
 // may advance, and a cache-only retry can never become a debit retry.
 func finishWalletTickets(ctx context.Context, tx *sql.Tx, ops []service.WalletMutation, out []service.WalletMutationResult) error {
-	ids := make([]int64, 0, len(ops))
-	states := make([]int64, 0, len(ops))
-	times := make([]int64, 0, len(ops))
+	type retryOp struct {
+		id    int64
+		state int64
+		dueMS int64
+	}
+	var doneIDs []int64
+	var retries []retryOp
 	byID := make(map[int64]int, len(ops))
 	for i, op := range ops {
 		if op.ID <= 0 || op.State < -1 || op.State > 2 {
@@ -214,35 +224,61 @@ func finishWalletTickets(ctx context.Context, tx *sql.Tx, ops []service.WalletMu
 			return finishWalletTickets(ctx, tx, ops[i:], out[i:])
 		}
 		byID[op.ID] = i
-		ids = append(ids, op.ID)
-		states = append(states, int64(op.State))
-		times = append(times, op.DueMS)
+		if op.State == -1 {
+			if doneIDs == nil {
+				doneIDs = make([]int64, 0, len(ops))
+			}
+			doneIDs = append(doneIDs, op.ID)
+		} else {
+			retries = append(retries, retryOp{id: op.ID, state: int64(op.State), dueMS: op.DueMS})
+		}
 	}
-	rows, err := tx.QueryContext(ctx, `WITH v AS (
-        SELECT * FROM unnest($1::bigint[],$2::smallint[],$3::bigint[]) a(id,state,due_ms)
-    ), done AS (
-        DELETE FROM billing_wallet_journal j USING v
-         WHERE j.id=v.id AND j.state IN (0,1) AND v.state=-1 RETURNING j.id
-    ), retry AS (
-        UPDATE billing_wallet_journal j SET state=greatest(j.state,v.state),attempts=j.attempts+1,due_ms=v.due_ms
-          FROM v WHERE j.id=v.id AND j.state IN (0,1) AND v.state>=0 RETURNING j.id
-    ) SELECT id FROM done UNION ALL SELECT id FROM retry`, pq.Array(ids), pq.Array(states), pq.Array(times))
-	if err != nil {
-		return err
+	markChanged := func(rows *sql.Rows) error {
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			i, ok := byID[id]
+			if !ok {
+				return errors.New("unexpected wallet journal transition result")
+			}
+			out[i] = service.WalletMutationResult{ID: id, Changed: true}
+		}
+		return rows.Err()
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		if err = rows.Scan(&id); err != nil {
+	if len(doneIDs) > 0 {
+		slices.Sort(doneIDs)
+		rows, err := tx.QueryContext(ctx, `DELETE FROM billing_wallet_journal
+        WHERE id = ANY($1::bigint[]) AND state IN (0,1) RETURNING id`, pq.Array(doneIDs))
+		if err != nil {
 			return err
 		}
-		i, ok := byID[id]
-		if !ok {
-			return errors.New("unexpected wallet journal transition result")
+		if err = markChanged(rows); err != nil {
+			return err
 		}
-		out[i] = service.WalletMutationResult{ID: id, Changed: true}
 	}
-	return rows.Err()
+	if len(retries) > 0 {
+		slices.SortFunc(retries, func(a, b retryOp) int { return cmp.Compare(a.id, b.id) })
+		ids := make([]int64, len(retries))
+		states := make([]int64, len(retries))
+		times := make([]int64, len(retries))
+		for i, r := range retries {
+			ids[i], states[i], times[i] = r.id, r.state, r.dueMS
+		}
+		rows, err := tx.QueryContext(ctx, `UPDATE billing_wallet_journal j
+        SET state=greatest(j.state,v.state),attempts=j.attempts+1,due_ms=v.due_ms
+        FROM unnest($1::bigint[],$2::smallint[],$3::bigint[]) AS v(id,state,due_ms)
+        WHERE j.id=v.id AND j.state IN (0,1) RETURNING j.id`, pq.Array(ids), pq.Array(states), pq.Array(times))
+		if err != nil {
+			return err
+		}
+		if err = markChanged(rows); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (j *postgresWalletJournal) ClaimWalletBatch(ctx context.Context, limit int) ([]service.WalletTicket, error) {

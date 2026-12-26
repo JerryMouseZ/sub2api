@@ -56,7 +56,7 @@ const (
 // InflightReservation 一次请求的在途预留句柄。
 //
 // 生命周期（引用计数，归零时释放一次）：
-//   - 创建时持有 1 个「handler」引用，并启动续期协程（每 ttl/3 续期一次）。
+//   - 创建时持有 1 个「handler」引用，并设置续期定时器（每 ttl/3 续期一次）。
 //   - handler 提交计费任务时通过 Acquire 再取一个引用，由计费任务在余额缓存
 //     实际扣减之后归还（任务被丢弃时由提交方立即归还）。
 //   - handler 返回时调用 HandlerDone：停止续期并归还 handler 引用。
@@ -80,9 +80,7 @@ type InflightReservation struct {
 	holdUntilExpiry atomic.Bool
 	releaseOnce     sync.Once
 	stopOnce        sync.Once
-	closeOnce       sync.Once
-	stopRenew       chan struct{}
-	renewDone       chan struct{}
+	renewal         *inflightHoldRenewal
 }
 
 // Amount 预留金额。
@@ -164,12 +162,35 @@ func (r *InflightReservation) decRef() {
 	}
 }
 
+// Short requests finish before the first TTL/3 renewal. Arm a timer without
+// starting a goroutine, allocating coordination channels, or requiring a
+// goroutine handoff on release. A long-lived handler uses the original
+// periodic Redis renewal with at most one call in flight.
+type inflightHoldRenewal struct {
+	mu         sync.Mutex
+	timer      *time.Timer
+	stopped    bool
+	stop, done chan struct{} // allocated only when the first refresh starts
+}
+
 func (r *InflightReservation) stopRenewal() {
-	if r.stopRenew == nil {
+	h := r.renewal
+	if h == nil {
 		return
 	}
-	r.closeOnce.Do(func() { close(r.stopRenew) })
-	<-r.renewDone
+	h.mu.Lock()
+	if !h.stopped {
+		h.stopped = true
+		h.timer.Stop()
+		if h.stop != nil {
+			close(h.stop)
+		}
+	}
+	done := h.done
+	h.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (r *InflightReservation) startRenewal(renewer InflightBalanceReservationRenewer) {
@@ -177,30 +198,45 @@ func (r *InflightReservation) startRenewal(renewer InflightBalanceReservationRen
 	if interval < 10*time.Millisecond {
 		interval = 10 * time.Millisecond
 	}
-	r.stopRenew = make(chan struct{})
-	r.renewDone = make(chan struct{})
-	go func() {
-		defer close(r.renewDone)
+	h := new(inflightHoldRenewal)
+	r.renewal = h
+	h.mu.Lock()
+	h.timer = time.AfterFunc(interval, func() {
+		h.mu.Lock()
+		if h.stopped {
+			h.mu.Unlock()
+			return
+		}
+		stop, done := make(chan struct{}), make(chan struct{})
+		h.stop, h.done = stop, done
+		h.mu.Unlock()
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
+			// Prefer a pending stop over a buffered tick. The wait in
+			// stopRenewal fences even a refresh already inside Redis.
 			select {
-			case <-r.stopRenew:
+			case <-stop:
+				return
+			default:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), inflightReservationRenewTimeout)
+			alive, err := renewer.RenewInflightBalance(ctx, r.userID, r.requestID, r.ttl)
+			cancel()
+			if err != nil {
+				logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation renew failed for user %d: %v", r.userID, err)
+			} else if !alive {
+				return
+			}
+			select {
+			case <-stop:
 				return
 			case <-ticker.C:
-				ctx, cancel := context.WithTimeout(context.Background(), inflightReservationRenewTimeout)
-				alive, err := renewer.RenewInflightBalance(ctx, r.userID, r.requestID, r.ttl)
-				cancel()
-				if err != nil {
-					logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation renew failed for user %d: %v", r.userID, err)
-					continue
-				}
-				if !alive {
-					return
-				}
 			}
 		}
-	}()
+	})
+	h.mu.Unlock()
 }
 
 type inflightReservationCtxKey struct{}

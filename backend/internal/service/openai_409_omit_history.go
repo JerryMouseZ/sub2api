@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
-	"time"
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -24,13 +23,11 @@ const openAIHistoricalCiphertextOmitted = "[Historical encrypted content omitted
 // This rare refusal path reads the persisted switch directly. A missing value,
 // unavailable store or canceled request never opts a request into data loss.
 func (s *SettingService) IsOpenAI409OmitEncryptedHistoryEnabled(ctx context.Context) bool {
-	if s == nil || s.settingRepo == nil || ctx.Err() != nil {
+	if s == nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
-	return err == nil && strings.TrimSpace(value) == "true"
+	value := s.omitHistoryReads.read(ctx, s.settingRepo, SettingKeyOpenAI409OmitEncryptedHistoryEnabled)
+	return strings.TrimSpace(value) == "true"
 }
 
 // TryOmitOpenAI409History retains the original pre-send compatibility API.
@@ -236,7 +233,7 @@ func openAI409ReadableText(value gjson.Result) bool {
 }
 
 func openAI409HasReadableIntent(body []byte) bool {
-	input := gjson.GetBytes(body, "input")
+	input := gjson.Get(openAIWSPayloadStringView(body), "input")
 	return openAI409InputHasReadableIntent(body, input, input.Array())
 }
 
@@ -246,48 +243,55 @@ func openAI409InputHasReadableIntent(body []byte, input gjson.Result, items []gj
 	if input.Type == gjson.String {
 		return openAI409ReadableText(input)
 	}
-	var latestUser gjson.Result
-	summaryIntent := false
-	for _, item := range items {
-		kind := item.Get("type").String()
-		if (kind == "message" || kind == "") && item.Get("role").String() == "user" {
-			content := item.Get("content")
-			empty := openAI409EmptyTextPlaceholder(content)
-			if !empty || openAI409ReadableText(item.Get("summary")) {
-				latestUser = item
-				summaryIntent = false
+	// Walk backwards so an opaque user blocks all earlier tasks and summaries.
+	// A readable agent summary after that boundary is sufficient on its own.
+	for i := len(items) - 1; i >= 0; i-- {
+		item := items[i]
+		switch item.Get("type").String() {
+		case "agent_message":
+			if openAI409ReadableText(item.Get("summary")) {
+				return true
+			}
+		case "message", "":
+			if item.Get("role").String() != "user" {
+				continue
+			}
+			readable, blank := openAI409UserContent(item.Get("content"))
+			if readable || openAI409ReadableText(item.Get("summary")) {
+				return true
+			}
+			if !blank {
+				return false
 			}
 		}
-		if kind == "agent_message" {
-			summaryIntent = summaryIntent || openAI409ReadableText(item.Get("summary"))
-		}
 	}
-	if latestUser.Exists() {
-		// A later entirely opaque user request must not be replaced by an older
-		// user's unrelated task. Opaque agent envelopes do not reset this intent.
-		return openAI409ReadableText(latestUser.Get("content")) || openAI409ReadableText(latestUser.Get("summary")) || summaryIntent
-	}
-	return summaryIntent || openAI409ReadableText(gjson.GetBytes(body, "instructions"))
+	return openAI409ReadableText(gjson.Get(openAIWSPayloadStringView(body), "instructions"))
 }
 
-func openAI409EmptyTextPlaceholder(content gjson.Result) bool {
-	if !content.Exists() || content.Type == gjson.Null {
-		return true
-	}
-	if content.Type == gjson.String {
-		return strings.TrimSpace(content.String()) == ""
-	}
+// Only blank text placeholders can be skipped. Opaque parts still allow
+// readable text later in the same message.
+func openAI409UserContent(content gjson.Result) (readable, blank bool) {
 	if !content.IsArray() {
-		return false
+		return openAI409ReadableText(content), !content.Exists() || content.Type == gjson.Null ||
+			(content.Type == gjson.String && strings.TrimSpace(content.String()) == "")
 	}
+	blank = true
 	for _, part := range content.Array() {
 		kind := part.Get("type").String()
-		text := part.Get("text")
-		if (kind != "input_text" && kind != "text" && kind != "output_text") || text.Type != gjson.String || strings.TrimSpace(text.String()) != "" {
-			return false // Opaque/media/unknown parts may be a new task.
+		switch kind {
+		case "input_text", "text", "output_text", "summary_text":
+			text := part.Get("text")
+			if openAI409ReadableText(text) {
+				return true, false
+			}
+			if kind == "summary_text" || text.Type != gjson.String || strings.TrimSpace(text.String()) != "" {
+				blank = false
+			}
+		default:
+			blank = false
 		}
 	}
-	return true
+	return false, blank
 }
 
 // The latest available readable task, not the last opaque item's position,

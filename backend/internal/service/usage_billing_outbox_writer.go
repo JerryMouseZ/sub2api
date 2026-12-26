@@ -13,6 +13,10 @@ import (
 const (
 	outboxBatchLimit = 128
 	outboxBatchWait  = 5 * time.Millisecond
+
+	pgWritersPerLane = 2
+	pgCoalesceLimit  = outboxBatchLimit
+	pgBatchWait      = 2 * time.Millisecond
 )
 
 // Senders transfer immutable data, never pointers into the caller's usage log.
@@ -30,13 +34,32 @@ type outboxWrite struct {
 type outboxWriter struct {
 	mu                                sync.RWMutex
 	closed                            bool
-	in                                chan *outboxWrite
+	in                                chan *outboxWrite // SQLite writes or PostgreSQL intake
+	transitions                       chan *outboxWrite
+	pgWorkers                         sync.WaitGroup
+	inCollectSem                      chan struct{}
+	transCollectSem                   chan struct{}
 	stopped                           chan struct{}
+	closeOnce                         sync.Once
+	closeErr                          error
 	transactions, operations, largest atomic.Uint64
 }
 
 func (o *usageOutbox) startWriter() {
 	w := &o.writer
+	if o.pg != nil {
+		w.in = make(chan *outboxWrite, pgWritersPerLane*outboxBatchLimit)
+		w.transitions = make(chan *outboxWrite, pgWritersPerLane*outboxBatchLimit)
+		w.inCollectSem = make(chan struct{}, 1)
+		w.inCollectSem <- struct{}{}
+		w.transCollectSem = make(chan struct{}, 1)
+		w.transCollectSem <- struct{}{}
+		for range pgWritersPerLane {
+			w.pgWorkers.Go(func() { o.writePostgresLoop(w.in, w.inCollectSem) })
+			w.pgWorkers.Go(func() { o.writePostgresLoop(w.transitions, w.transCollectSem) })
+		}
+		return
+	}
 	w.in = make(chan *outboxWrite)
 	w.stopped = make(chan struct{})
 	go o.writeLoop()
@@ -51,10 +74,14 @@ func (o *usageOutbox) write(x *outboxWrite) error {
 		w.mu.RUnlock()
 		return sql.ErrConnDone
 	}
+	in := w.in
+	if x.insert == nil && w.transitions != nil {
+		in = w.transitions
+	}
 	x.done = make(chan struct{})
 	timer := time.NewTimer(outboxWriteTimeout)
 	select {
-	case w.in <- x:
+	case in <- x:
 		w.mu.RUnlock()
 		timer.Stop()
 	case <-timer.C:
@@ -63,6 +90,78 @@ func (o *usageOutbox) write(x *outboxWrite) error {
 	}
 	<-x.done
 	return x.err
+}
+
+// Leader-coalesced per-lane collection: only one worker per lane collects at a
+// time (serialized via a 1-token channel semaphore so synctest virtual time
+// treats waiting workers as durably blocked) so concurrent bursts pack into full
+// batches while the other worker commits.
+func (o *usageOutbox) writePostgresLoop(in <-chan *outboxWrite, collectSem chan struct{}) {
+	var buf [outboxBatchLimit]*outboxWrite
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		<-collectSem
+		first, ok := <-in
+		if !ok {
+			collectSem <- struct{}{}
+			return
+		}
+		batch := append(buf[:0], first)
+		closed := false
+	drainInitial:
+		for len(batch) < outboxBatchLimit {
+			select {
+			case x, ok := <-in:
+				if !ok {
+					closed = true
+					break drainInitial
+				}
+				batch = append(batch, x)
+			default:
+				break drainInitial
+			}
+		}
+		if !closed && len(batch) < pgCoalesceLimit {
+			if timer == nil {
+				timer = time.NewTimer(pgBatchWait)
+			} else {
+				timer.Reset(pgBatchWait)
+			}
+		collect:
+			for len(batch) < outboxBatchLimit {
+				select {
+				case x, ok := <-in:
+					if !ok {
+						break collect
+					}
+					batch = append(batch, x)
+				case <-timer.C:
+					break collect
+				}
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		collectSem <- struct{}{}
+
+		err := o.commitWrites(batch)
+		for _, x := range batch {
+			if err != nil {
+				x.id, x.changed, x.err = 0, false, err
+			}
+			close(x.done)
+		}
+		clear(batch)
+	}
 }
 
 func (o *usageOutbox) writeLoop() {
@@ -99,17 +198,26 @@ func (o *usageOutbox) close() error {
 	currentUsageOutbox.CompareAndSwap(o, nil)
 	currentWalletJournal.CompareAndSwap(o, nil)
 	w := &o.writer
-	w.mu.Lock()
-	if !w.closed {
+	w.closeOnce.Do(func() {
+		w.mu.Lock()
 		w.closed = true
 		close(w.in)
-	}
-	w.mu.Unlock()
-	<-w.stopped
-	if o.pg != nil {
-		return o.pg.Close()
-	}
-	return o.db.Close()
+		if w.transitions != nil {
+			close(w.transitions)
+		}
+		w.mu.Unlock()
+		if w.stopped != nil {
+			<-w.stopped
+		} else {
+			w.pgWorkers.Wait()
+		}
+		if o.pg != nil {
+			w.closeErr = o.pg.Close()
+		} else {
+			w.closeErr = o.db.Close()
+		}
+	})
+	return w.closeErr
 }
 
 // SQL failures abort the entire transaction. A duplicate key is a logical

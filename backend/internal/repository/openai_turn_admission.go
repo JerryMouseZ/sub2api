@@ -9,6 +9,7 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
+	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -104,7 +105,8 @@ func (r *accountRepository) GetOpenAITurnAdmissionSnapshotWithAffinity(ctx conte
 		}
 		// Only native OpenAI parents can own managed connections. A gateway
 		// with a conflicting policy must never fall back to its relay key.
-		snapshot.Account, snapshot.LiveGroup, snapshot.RequiresIndependentPauseCheck, err = r.readSchedulingAccountWhere(ctx, accountID, gatewayGroupID, func(s *entsql.Selector) {
+		key := freshRouteSnapshotKey{kind: "gateway-exclude-managed", id: accountID, groupID: gatewayGroupID}
+		snapshot.Account, snapshot.LiveGroup, snapshot.RequiresIndependentPauseCheck, err = r.readSchedulingAccountWhere(ctx, key, func(s *entsql.Selector) {
 			dbaccount.IDEQ(accountID)(s)
 			policy := entsql.Dialect(s.Dialect()).Table("openai_auth_connection_policies").As("policy")
 			enabled := entsql.Dialect(s.Dialect()).Select(policy.C("account_id")).From(policy).
@@ -131,16 +133,46 @@ func (r *accountRepository) GetOpenAITurnAdmission(ctx context.Context, id int64
 }
 
 func (r *accountRepository) readOpenAITurnAdmission(ctx context.Context, id int64, snapshot *service.OpenAITurnAdmissionSnapshot, apiKeyID int64, sessionHash string) (*service.Account, *service.Account, error) {
-	entities, err := r.readRouteEntities(ctx, func(s *entsql.Selector) {
-		if snapshot != nil {
-			projectTurnAuth(s, id, apiKeyID, sessionHash)
+	// No cached authorization: the selected account, its parent, pause flags,
+	// links, policy and registration revisions still come from a fresh primary
+	// statement. Session affinity is only meaningful for a managed OpenAI
+	// parent. Do not split that decision across snapshots: refresh the entire
+	// original projection, including the caller's own pin, if policy is managed.
+	projection := func(keyID int64, session string) predicate.Account {
+		return func(s *entsql.Selector) {
+			if snapshot != nil {
+				projectTurnAuth(s, id, keyID, session)
+			}
+			dialect := entsql.Dialect(s.Dialect())
+			target := dialect.Table(dbaccount.Table).As("target")
+			ids := dialect.SelectExpr(entsql.Raw("unnest(ARRAY[target.id, target.parent_account_id])")).
+				From(target).Where(entsql.And(entsql.EQ(target.C(dbaccount.FieldID), id), entsql.IsNull(target.C(dbaccount.FieldDeletedAt))))
+			s.Where(entsql.In(s.C(dbaccount.FieldID), ids))
 		}
-		dialect := entsql.Dialect(s.Dialect())
-		target := dialect.Table(dbaccount.Table).As("target")
-		ids := dialect.SelectExpr(entsql.Raw("unnest(ARRAY[target.id, target.parent_account_id])")).
-			From(target).Where(entsql.And(entsql.EQ(target.C(dbaccount.FieldID), id), entsql.IsNull(target.C(dbaccount.FieldDeletedAt))))
-		s.Where(entsql.In(s.C(dbaccount.FieldID), ids))
-	}, nil)
+	}
+	var entities []*dbent.Account
+	var err error
+	if snapshot == nil {
+		entities, err = r.readFreshRouteSnapshot(ctx, freshRouteSnapshotKey{kind: "openai-turn-membership", id: id}, projection(0, ""), nil)
+	} else if !r.canShareFreshAuthority(ctx) {
+		entities, err = r.readRouteEntities(ctx, projection(apiKeyID, sessionHash), nil)
+	} else {
+		entities, err = r.readFreshRouteSnapshot(ctx, freshRouteSnapshotKey{kind: "openai-turn", id: id}, projection(0, ""), nil)
+		if err == nil && sessionHash != "" {
+			for _, m := range entities {
+				if m.ID != id {
+					continue
+				}
+				v, _ := m.Value(routeAuthManaged)
+				// An unprojected or unknown policy is not evidence for sharing a
+				// caller-specific authorization decision. Use the original read.
+				if managed, valid := v.(bool); !valid || managed {
+					entities, err = r.readRouteEntities(ctx, projection(apiKeyID, sessionHash), nil)
+				}
+				break
+			}
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
